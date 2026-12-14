@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectCodexHookReadiness } from '../adapters/codex-capabilities.js';
@@ -16,7 +16,7 @@ interface InboxFilePayload {
   readonly agentId: string;
   readonly agentName: string;
   readonly items: InboxItem[];
-  readonly stopCount?: number;
+  readonly format: 'maildir';
 }
 
 interface ManagedTurnInbox {
@@ -28,9 +28,7 @@ interface ManagedTurnInbox {
   readonly claudeSettingsPath?: string;
   readonly hookSupported: boolean;
   readonly hookStatus?: CodexHookStatus;
-  readonly knownDeliveredIds: Set<string>;
   readonly deliveredSeqs: Set<number>;
-  stopCount?: number;
   items: InboxItem[];
 }
 
@@ -96,12 +94,8 @@ function writeFileAtomic(filePath: string, content: string): void {
   try {
     renameSync(tmp, filePath);
   } catch {
-    writeFileSync(filePath, content, 'utf-8');
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // ignore
-    }
+    try { unlinkSync(tmp); } catch { /* best effort */ }
+    throw new Error('无法发布信箱文件');
   }
 }
 
@@ -152,7 +146,7 @@ export class TurnInboxManager {
 
     try {
       mkdirSync(inboxDir, { recursive: true });
-      const initial: InboxFilePayload = { turnId, agentId, agentName, items: [] };
+      const initial: InboxFilePayload = { format: 'maildir', turnId, agentId, agentName, items: [] };
       writeFileSync(filePath, JSON.stringify(initial, null, 2), 'utf-8');
 
       if (adapter === 'claude' && existsSync(this.hookScriptPath)) {
@@ -184,7 +178,6 @@ export class TurnInboxManager {
       claudeSettingsPath,
       hookSupported,
       ...(hookStatus ? { hookStatus } : {}),
-      knownDeliveredIds: new Set(),
       deliveredSeqs: new Set(),
       items: [],
     };
@@ -235,7 +228,6 @@ export class TurnInboxManager {
       return { ok: false, reason: '目标回合已结束，无法投递信箱。' };
     }
 
-    // Re-sync from disk first so we don't clobber any delivery status just written by the hook script
     this.syncFromDisk(managed);
 
     if (managed.items.length >= MAX_INBOX_ITEMS_PER_TURN) {
@@ -255,7 +247,19 @@ export class TurnInboxManager {
     };
 
     managed.items.push(item);
-    this.flushToDisk(managed);
+    if (managed.hookSupported && managed.filePath) {
+      try {
+        // The manager alone publishes the manifest. Hooks own separate claim and receipt files.
+        const dir = managed.filePath + '.mail';
+        mkdirSync(dir, { recursive: true });
+        const manifest: InboxFilePayload = {
+          format: 'maildir', turnId, agentId: managed.agentId, agentName: managed.agentName, items: managed.items,
+        };
+        writeFileAtomic(managed.filePath, JSON.stringify(manifest));
+      } catch {
+        item.deliveryState = 'fallback_pending';
+      }
+    }
     if (managed.hookSupported) {
       this.ensurePolling();
     }
@@ -302,15 +306,30 @@ export class TurnInboxManager {
    * and the items/seqs that WERE already emitted mid-turn via Hook.
    */
   closeTurn(turnId: string): {
+    readonly unknown: InboxItem[];
     readonly undelivered: InboxItem[];
     readonly deliveredItems: InboxItem[];
     readonly deliveredSeqs: number[];
   } {
     const managed = this.turns.get(turnId);
-    if (!managed) return { undelivered: [], deliveredItems: [], deliveredSeqs: [] };
+    if (!managed) return { unknown: [], undelivered: [], deliveredItems: [], deliveredSeqs: [] };
 
+    // Arbitrate close vs Hook via exclusive creation. A claimed message with
+    // no stdout receipt has an unknown outcome and must not be blindly replayed.
+    const unknown: InboxItem[] = [];
+    for (const item of managed.items) {
+      if (!managed.hookSupported || item.status !== 'pending' || item.deliveryState === 'fallback_pending') continue;
+      const path = join(managed.filePath + '.mail', item.id);
+      try { writeFileSync(path + '.claim', '', {flag: 'wx'}); }
+      catch {
+        if (!existsSync(path + '.ack')) {
+          item.deliveryState = 'delivery_unknown';
+          unknown.push(item);
+        }
+      }
+    }
     this.syncFromDisk(managed);
-    const undelivered = managed.items.filter((it) => it.status === 'pending');
+    const undelivered = managed.items.filter(it => it.status === 'pending' && it.deliveryState !== 'delivery_unknown');
     const deliveredItems = managed.items.filter((it) => it.status === 'delivered');
     const deliveredSeqs = [...managed.deliveredSeqs];
 
@@ -318,7 +337,7 @@ export class TurnInboxManager {
     this.cleanupFiles(managed);
     this.maybeStopPolling();
 
-    return { undelivered, deliveredItems, deliveredSeqs };
+    return { unknown: unknown.filter(it => it.status !== 'delivered'), undelivered, deliveredItems, deliveredSeqs };
   }
 
   disposeAll(): void {
@@ -333,62 +352,19 @@ export class TurnInboxManager {
   }
 
   private syncFromDisk(managed: ManagedTurnInbox): void {
-    if (!managed.filePath || !existsSync(managed.filePath)) return;
-    try {
-      const raw = readFileSync(managed.filePath, 'utf-8');
-      const parsed = JSON.parse(raw) as Partial<InboxFilePayload>;
-      if (!Array.isArray(parsed.items)) return;
-      if (typeof parsed.stopCount === 'number') {
-        managed.stopCount = Math.max(managed.stopCount ?? 0, parsed.stopCount);
-      }
-
-      const diskById = new Map<string, InboxItem>();
-      for (const it of parsed.items) {
-        if (it && typeof it.id === 'string') diskById.set(it.id, it);
-      }
-
-      const newlyDelivered: InboxItem[] = [];
-      for (const item of managed.items) {
-        const diskItem = diskById.get(item.id);
-        if (diskItem?.status === 'delivered' && item.status !== 'delivered') {
-          item.status = 'delivered';
-          item.deliveryState = diskItem.deliveryState ?? 'hook_emitted';
-          item.deliveredAt = diskItem.deliveredAt ?? Date.now();
-          if (!managed.knownDeliveredIds.has(item.id)) {
-            managed.knownDeliveredIds.add(item.id);
-            if (typeof item.seq === 'number') managed.deliveredSeqs.add(item.seq);
-            newlyDelivered.push({ ...item });
-          }
-        }
-      }
-
-      if (newlyDelivered.length > 0) {
-        this.onDelivered?.({
-          turnId: managed.turnId,
-          agentId: managed.agentId,
-          agentName: managed.agentName,
-          items: newlyDelivered,
-        });
-      }
-    } catch {
-      // Transient partial write by hook script; next poll will read cleanly
+    if (!managed.hookSupported || !managed.filePath) return;
+    const items: InboxItem[] = [];
+    for (const item of managed.items) {
+      if (item.status !== 'pending' || !existsSync(join(managed.filePath + '.mail', item.id + '.ack'))) continue;
+      item.status = 'delivered';
+      item.deliveryState = 'hook_emitted';
+      item.deliveredAt = Date.now();
+      if (typeof item.seq === 'number') managed.deliveredSeqs.add(item.seq);
+      items.push({ ...item });
     }
-  }
-
-  private flushToDisk(managed: ManagedTurnInbox): void {
-    if (!managed.filePath) return;
-    try {
-      const payload: InboxFilePayload = {
-        turnId: managed.turnId,
-        agentId: managed.agentId,
-        agentName: managed.agentName,
-        items: managed.items,
-        ...(typeof managed.stopCount === 'number' ? { stopCount: managed.stopCount } : {}),
-      };
-      writeFileAtomic(managed.filePath, JSON.stringify(payload, null, 2));
-    } catch {
-      // ignore write failure in restricted envs
-    }
+    if (items.length) this.onDelivered?.({
+      turnId: managed.turnId, agentId: managed.agentId, agentName: managed.agentName, items,
+    });
   }
 
   private cleanupFiles(managed: ManagedTurnInbox): void {
@@ -398,6 +374,17 @@ export class TurnInboxManager {
       } catch {
         // ignore
       }
+    }
+    if (managed.filePath && managed.items.length) {
+      const dir = managed.filePath + '.mail';
+      try {
+        for (const name of readdirSync(dir)) {
+          if (/^(?:[a-f0-9-]{36}\.(?:claim|ack)|stop-\d+)$/.test(name)) {
+            try { unlinkSync(join(dir, name)); } catch { /* Hook may have just exited */ }
+          }
+        }
+        rmdirSync(dir);
+      } catch { /* no mailbox or still in use */ }
     }
     if (managed.claudeSettingsPath) {
       try {

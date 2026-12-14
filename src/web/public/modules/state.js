@@ -360,68 +360,6 @@ export function formatTokenCount(n) {
   return String(num);
 }
 
-export function computeTokenSummary(messages) {
-  const buckets = new Map();
-  let totalTokens = 0;
-
-  for (const m of messages || []) {
-    if (m.role !== 'agent') continue;
-    const model = typeof m.meta?.model === 'string' && m.meta.model.trim() ? m.meta.model.trim() : '';
-    const avatar = typeof m.meta?.avatar === 'string' && m.meta.avatar.trim() ? m.meta.avatar.trim() : '';
-    const key = `${m.senderId}::${model}`;
-    let entry = buckets.get(key);
-    if (!entry) {
-      entry = {
-        key,
-        senderId: m.senderId,
-        senderName: m.senderName,
-        avatar,
-        model,
-        turns: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        thinkingTokens: 0,
-        totalTokens: 0,
-        durationMs: 0,
-        ttftSumMs: 0,
-        ttftCount: 0,
-        hasUsage: false,
-      };
-      buckets.set(key, entry);
-    }
-    entry.turns += 1;
-    if (typeof m.meta?.durationMs === 'number') {
-      entry.durationMs += m.meta.durationMs;
-    }
-    const diagTtft = m.meta?.diagnostics?.ttftMs;
-    if (typeof diagTtft === 'number' && Number.isFinite(diagTtft)) {
-      entry.ttftSumMs += diagTtft;
-      entry.ttftCount += 1;
-    }
-    const u = m.meta?.usage;
-    if (u) {
-      const inp = typeof u.inputTokens === 'number' ? u.inputTokens : 0;
-      const out = typeof u.outputTokens === 'number' ? u.outputTokens : 0;
-      const think = typeof u.thinkingTokens === 'number' ? u.thinkingTokens : 0;
-      const msgTotal = typeof u.totalTokens === 'number' ? u.totalTokens : inp + out;
-      if (inp > 0 || out > 0 || think > 0 || msgTotal > 0) entry.hasUsage = true;
-      entry.inputTokens += inp;
-      entry.outputTokens += out;
-      entry.thinkingTokens += think;
-      entry.totalTokens += msgTotal;
-      totalTokens += msgTotal;
-    }
-  }
-
-  const byModel = [...buckets.values()]
-    .map((entry) => ({
-      ...entry,
-      ...(entry.ttftCount > 0 ? { avgTtftMs: Math.round(entry.ttftSumMs / entry.ttftCount) } : {}),
-    }))
-    .sort((a, b) => b.totalTokens - a.totalTokens || b.durationMs - a.durationMs || b.turns - a.turns);
-  return { totalTokens, byModel };
-}
-
 export function computePendingAgents() {
   const agents = state.config?.agents || [];
   return state.pendingTargets.map(id => agents.find(a => a.enabled && a.id === id)).filter(Boolean);

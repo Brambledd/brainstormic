@@ -269,6 +269,60 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
+  it('requires one-time login on remote bindings, including SSE, and rejects replay', async () => {
+    const handle = await startWebServer({ config:testConfig(), adapters:testAdapters(), cwd:newDir(), host:'0.0.0.0', port:0 });
+    handles.push(handle);
+    const base = 'http://127.0.0.1:' + handle.port;
+    expect(await (await fetch(base)).text()).toContain('一次性登录码');
+    for (const path of ['/api/state', '/api/events', '/api/events?compact=1']) {
+      expect((await fetch(base + path)).status).toBe(401);
+    }
+    expect((await json(base + '/api/message','POST',{text:'test'})).status).toBe(401);
+    const code = handle.issueLoginCode!();
+    const login = () => json(base+'/api/login','POST',{code});
+    const results = await Promise.all([login(),login()]);
+    expect(results.map(r=>r.status).sort()).toEqual([200,401]);
+    const cookie = results.find(r=>r.ok)!.headers.get('set-cookie')!;
+    expect(cookie).toContain('HttpOnly');
+    expect(cookie).toContain('SameSite=Strict');
+    const headers = {cookie:cookie.split(';')[0]!};
+    expect((await fetch(base+'/api/state',{headers})).status).toBe(200);
+    expect((await json(base+'/api/message','POST',{text:'test'},{...headers,Origin:'https://foreign.example'})).status).toBe(403);
+  });
+
+  it('keeps an unsaved room open after failed deletion, rejects malformed requests and honors ETags', async () => {
+    const {url} = await open(newDir(),testConfig(),testAdapters());
+    const {sessionId} = await (await fetch(url+'/api/state')).json();
+    expect((await json(url+'/api/sessions/'+sessionId,'DELETE')).status).toBe(404);
+    expect((await json(url+'/api/roundtable','POST',{topic:'topic',crossRounds:1.5})).status).toBe(400);
+    for (const [body, status] of [['{',400],['[]',400],['x'.repeat(1048577),413]] as const) {
+      const res = await fetch(url+'/api/message',{method:'POST',body,headers:{'Content-Type':'application/json'}});
+      expect(res.status).toBe(status);
+    }
+    expect((await json(url+'/api/message','POST',{text:'@claude test'})).status).toBe(202);
+    await waitIdle(url);
+    const etag = (await fetch(url)).headers.get('etag')!;
+    expect(etag).toBeTruthy();
+    expect((await fetch(url,{headers:{'If-None-Match':etag}})).status).toBe(304);
+  });
+
+  it('restores admission when a preflighted session disappears during drain', async () => {
+    const cwd = newDir();
+    const store = new SessionStore(cwd);
+    store.createSession({id:'target',createdAt:1,updatedAt:1,cwd});
+    const handle = await startWebServer({cwd,store,config:testConfig(),adapters:testAdapters(),newSession:true,port:0});
+    handles.push(handle);
+    const load = store.loadSession.bind(store);
+    store.loadSession = id => {
+      const data = load(id);
+      if (id === 'target' && data) store.deleteSession(id);
+      return data;
+    };
+    expect((await json(handle.url+'/api/sessions/target/load','POST')).status).toBe(404);
+    expect((await json(handle.url+'/api/message','POST',{text:'@claude welcome'})).status).toBe(202);
+    await waitIdle(handle.url);
+  });
+
   it('PATCH /api/config never echoes raw API keys', async () => {
     const { url } = await open(newDir(), testConfig(), testAdapters());
 

@@ -191,6 +191,7 @@ export type InboxPriority = 'normal' | 'urgent';
 
 export type InboxDeliveryState =
   | 'queued'
+  | 'delivery_unknown'
   | 'hook_emitted'
   | 'fallback_pending'
   | 'followup_started'
@@ -470,7 +471,7 @@ export type RoomEvent =
       readonly hop: number;
     }
   | { readonly type: 'ping_pong_warning'; readonly agentId: string; readonly warning: PingPongWarning }
-  | { readonly type: 'phase_change'; readonly mode: RoomMode; readonly phase: string; readonly detail: string }
+  | { readonly type: 'phase_change'; readonly strictBlind?: boolean; readonly mode: RoomMode; readonly phase: string; readonly detail: string }
   | { readonly type: 'protocol_state'; readonly protocol: ActiveProtocol | null }
   | { readonly type: 'vote_result'; readonly result: VoteResult }
   | { readonly type: 'ledger_update'; readonly ledger: DecisionLedger | null }

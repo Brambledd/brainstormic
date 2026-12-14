@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, parse, resolve } from 'node:path';
 import type { CodexCapabilities, CodexHookStatus } from '../core/types.js';
-import { probeCliVersion, resolveSpawnPlan } from './process.js';
+import { execAsync, probeCliVersionAsync, probeCliVersion, resolveSpawnPlan } from './process.js';
 
 export type { CodexCapabilities, CodexHookStatus } from '../core/types.js';
 
@@ -211,15 +211,31 @@ export function probeCodexExecHelpFlags(command = 'codex', commandPath?: string)
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const flags: CodexExecHelpFlags = {
-      supportsSkipGitRepoCheck: out.includes('--skip-git-repo-check'),
-      supportsSandbox: out.includes('--sandbox'),
-      supportsFullBypass: out.includes('--dangerously-bypass-approvals-and-sandbox'),
-      supportsBypassHookTrust: out.includes('--dangerously-bypass-hook-trust'),
-      supportsNativeResume: /\bresume\b/.test(out),
-    };
-    execFlagsCache.set(cacheKey, flags);
-    return flags;
+    return parseHelp(out, cacheKey);
+  } catch {
+    return DEFAULT_EXEC_FLAGS;
+  }
+}
+
+function parseHelp(out: string, cacheKey: string) {
+  const flags: CodexExecHelpFlags = {
+    supportsSkipGitRepoCheck: out.includes('--skip-git-repo-check'),
+    supportsSandbox: out.includes('--sandbox'),
+    supportsFullBypass: out.includes('--dangerously-bypass-approvals-and-sandbox'),
+    supportsBypassHookTrust: out.includes('--dangerously-bypass-hook-trust'),
+    supportsNativeResume: /\bresume\b/.test(out),
+  };
+  execFlagsCache.set(cacheKey, flags);
+  return flags;
+}
+
+export async function probeHelpAsync(command: string) {
+  const cached = execFlagsCache.get(command);
+  if (cached) return cached;
+  const plan = resolveSpawnPlan(command, ['exec', '--help']);
+  try {
+    const {stdout} = await execAsync(plan.command, plan.args, {timeout: 5000, windowsHide: true});
+    return parseHelp(stdout, command);
   } catch {
     return DEFAULT_EXEC_FLAGS;
   }
@@ -292,51 +308,15 @@ export function detectCodexHookReadiness(
   };
 }
 
-export function probeCodexCapabilities(options: {
-  readonly command?: string;
-  readonly cwd?: string;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly verifiedHookRuntime?: boolean;
-  readonly skipSpawnProbe?: boolean;
-} = {}): CodexCapabilities {
+export function probeCodexCapabilities(options: Parameters<typeof probeCodexDoctorHealth>[0] = {}): CodexCapabilities {
+  return probeCodexDoctorHealth(options).codexCapabilities;
+}
+
+export async function checkCodexHealth(options: NonNullable<Parameters<typeof probeCodexDoctorHealth>[0]>) {
   const command = options.command ?? 'codex';
-  const cwd = options.cwd ?? process.cwd();
-  const env = options.env ?? process.env;
-
-  const isGitRepo = isInsideGitRepository(cwd);
-  const projectHooksFileExists = existsSync(join(cwd, '.codex', 'hooks.json'));
-  const userCfg = readCodexUserConfig(resolveCodexHome(env));
-  const projectTrustState = checkCodexProjectTrust(cwd, userCfg.projectTrustMap);
-
-  const cliHealth = options.skipSpawnProbe ? { ok: true, version: 'mock', path: command } : probeCliVersion(command);
-  const execFlags =
-    cliHealth.ok && !options.skipSpawnProbe ? probeCodexExecHelpFlags(command, cliHealth.path) : DEFAULT_EXEC_FLAGS;
-
-  const { hookStatus, inboxModeLabel } = resolveCodexHookStatus({
-    cliAvailable: cliHealth.ok,
-    projectHooksFileExists,
-    hooksFeatureEnabled: userCfg.hooksFeatureEnabled,
-    projectTrustState,
-    verifiedHookRuntime: options.verifiedHookRuntime,
-  });
-
-  return {
-    cliAvailable: cliHealth.ok,
-    ...(cliHealth.version ? { version: cliHealth.version } : {}),
-    ...(cliHealth.path ? { commandPath: cliHealth.path } : {}),
-    isGitRepo,
-    supportsSkipGitRepoCheck: execFlags.supportsSkipGitRepoCheck,
-    supportsSandboxReadOnly: execFlags.supportsSandbox,
-    supportsSandboxWorkspaceWrite: execFlags.supportsSandbox,
-    supportsFullBypass: execFlags.supportsFullBypass,
-    supportsBypassHookTrust: execFlags.supportsBypassHookTrust,
-    supportsNativeResume: execFlags.supportsNativeResume,
-    hooksFeatureEnabled: userCfg.hooksFeatureEnabled,
-    projectHooksFileExists,
-    projectTrustState,
-    hookStatus,
-    inboxModeLabel,
-  };
+  const health = await probeCliVersionAsync(command);
+  const flags = health.ok ? await probeHelpAsync(health.path ?? command) : DEFAULT_EXEC_FLAGS;
+  return probeCodexDoctorHealth(options, {health, flags});
 }
 
 export function formatCodexDoctorDetail(caps: CodexCapabilities): string {
@@ -359,7 +339,7 @@ export function probeCodexDoctorHealth(options: {
   readonly env?: NodeJS.ProcessEnv;
   readonly verifiedHookRuntime?: boolean;
   readonly skipSpawnProbe?: boolean;
-} = {}): {
+} = {}, probed?: { health: ReturnType<typeof probeCliVersion>; flags: CodexExecHelpFlags }): {
   readonly ok: boolean;
   readonly version?: string;
   readonly path?: string;
@@ -376,9 +356,9 @@ export function probeCodexDoctorHealth(options: {
   const userCfg = readCodexUserConfig(resolveCodexHome(env));
   const projectTrustState = checkCodexProjectTrust(cwd, userCfg.projectTrustMap);
 
-  const cliHealth = options.skipSpawnProbe ? { ok: true, version: 'mock', path: command } : probeCliVersion(command);
-  const execFlags =
-    cliHealth.ok && !options.skipSpawnProbe ? probeCodexExecHelpFlags(command, cliHealth.path) : DEFAULT_EXEC_FLAGS;
+  const cliHealth = probed?.health ?? (options.skipSpawnProbe ? { ok: true, version: 'mock', path: command } : probeCliVersion(command));
+  const execFlags = probed?.flags ?? (
+    cliHealth.ok && !options.skipSpawnProbe ? probeCodexExecHelpFlags(command, cliHealth.path) : DEFAULT_EXEC_FLAGS);
 
   const { hookStatus, inboxModeLabel } = resolveCodexHookStatus({
     cliAvailable: cliHealth.ok,

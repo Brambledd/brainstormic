@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
@@ -8,7 +8,7 @@ import { createDefaultAdapters, EFFORT_OPTIONS_BY_ADAPTER, PROVIDER_TEMPLATES, r
 import { loadConfig, sanitizeAgentForClient, saveConfig } from '../core/config.js';
 import { TEAM_PRESETS } from '../core/presets.js';
 import { BrainstormRoom, TaskNotAcceptedError } from '../core/room.js';
-import { SessionStore, summarizeTokenBreakdown } from '../core/store.js';
+import { SessionStore, createTokenSummary } from '../core/store.js';
 import type {
   AdapterKind,
   AgentAdapter,
@@ -47,6 +47,7 @@ export interface WebServerOptions {
 export interface WebServerHandle {
   readonly server: Server;
   readonly url: string;
+  readonly issueLoginCode?: () => string;
   readonly port: number;
   readonly host: string;
   close(): Promise<void>;
@@ -118,13 +119,16 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
     total += buf.length;
     if (total > MAX_BYTES) {
-      throw new Error('Request payload too large');
+      throw new RequestError(413, 'Request payload too large');
     }
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString('utf-8').trim();
   if (!text) return {};
-  return JSON.parse(text) as Record<string, unknown>;
+  let body;
+  try { body = JSON.parse(text); } catch { throw new RequestError(400, 'JSON 格式错误'); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new RequestError(400, '请求体必须是 JSON 对象');
+  return body;
 }
 
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
@@ -246,8 +250,11 @@ const isPermissionMode = (value: unknown): value is PermissionMode =>
   value === 'read-only' || value === 'edit' || value === 'full';
 
 class WebController {
+  private tokens = createTokenSummary();
   private room: BrainstormRoom;
   private unsubscribeRoom: () => void;
+  private readonly pendingSnapshot = new WeakMap<ServerResponse, number>();
+  private readonly compactClients = new WeakSet<ServerResponse>();
   private readonly sseClients = new Set<ServerResponse>();
   private readonly adapters: ReadonlyMap<AdapterKind, AgentAdapter>;
   private readonly store: SessionStore;
@@ -294,7 +301,7 @@ class WebController {
 
   getSnapshot() {
     const messages = this.room.getMessages();
-    const { totalTokens, byModel } = summarizeTokenBreakdown(messages);
+    const { totalTokens, byModel } = this.tokens(messages);
     const cfg = this.room.getConfig();
     const decisionLedger = this.room.getDecisionLedger();
     return {
@@ -303,6 +310,7 @@ class WebController {
       cwd: this.cwd,
       isBusy: this.room.isBusy,
       activeProtocol: this.room.getActiveProtocol(),
+      strictBlind: this.room.strictBlind,
       pinnedBrief: this.room.getPinnedBrief(),
       ...(decisionLedger ? { decisionLedger } : {}),
       activeTurns: this.room.getActiveTurns(),
@@ -316,7 +324,7 @@ class WebController {
         agents: cfg.agents.map((a) => sanitizeAgentForClient(a)),
       },
       messages,
-      sessions: this.store.listSessions(),
+      sessions: this.store.listSessions(500),
     };
   }
 
@@ -496,42 +504,71 @@ class WebController {
     return adapter.checkAvailable(draft.command ?? adapterKind, draft, this.cwd);
   }
 
-  addSseClient(res: ServerResponse): void {
+  addSseClient(res: ServerResponse, compact: boolean): void {
+    const initial = 'data: ' + JSON.stringify({ type: 'state_sync', state: this.getSnapshot() }) + '\n\n';
+    if (compact) this.compactClients.add(res);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
     });
-    res.write(`data: ${JSON.stringify({ type: 'state_sync', state: this.getSnapshot() })}\n\n`);
     this.sseClients.add(res);
+    this.writeEvent(res, initial, true);
     res.on('close', () => {
       this.sseClients.delete(res);
     });
   }
 
-  heartbeat(): void {
-    for (const client of this.sseClients) {
-      try {
-        client.write(': ping\n\n');
-      } catch {
-        this.sseClients.delete(client);
-      }
+  private writeEvent(client: ServerResponse, payload: string, snapshot = false): void {
+    // Reconnect with a full snapshot instead of indefinitely buffering slow clients.
+    const limit = 2 * 1024 * 1024;
+    const size = snapshot ? Buffer.byteLength(payload) : 0;
+    const large = size > limit;
+    if (client.destroyed || (large && this.pendingSnapshot.has(client)) ||
+        client.writableLength > limit + (this.pendingSnapshot.get(client) ?? 0)) {
+      this.sseClients.delete(client);
+      client.destroy();
+      return;
     }
+    try {
+      if (large) {
+        this.pendingSnapshot.set(client, size);
+        client.write(payload, () => this.pendingSnapshot.delete(client));
+      } else {
+        client.write(payload);
+      }
+    } catch {
+      this.sseClients.delete(client);
+      client.destroy();
+    }
+  }
+
+  heartbeat(): void {
+    for (const client of this.sseClients) this.writeEvent(client, ': ping\n\n');
   }
 
   broadcast(event: WireEvent): void {
-    const payload = `data: ${JSON.stringify(event)}\n\n`;
-    for (const client of this.sseClients) {
-      try {
-        client.write(payload);
-      } catch {
-        this.sseClients.delete(client);
-      }
-    }
+    if (!this.sseClients.size) return;
+    const wire = event.type === 'message' && event.message.role === 'agent'
+      ? { ...event, tokens: this.tokens(this.room.getMessages()) } : event;
+    const payload = 'data: ' + JSON.stringify(wire) + '\n\n';
+    for (const client of this.sseClients) this.writeEvent(client, payload);
   }
 
-  broadcastStateSync(): void {
-    this.broadcast({ type: 'state_sync', state: this.getSnapshot() });
+  broadcastStateSync(full = false): void {
+    if (!this.sseClients.size) return;
+    const snapshot = this.getSnapshot();
+    const { messages, ...state } = snapshot;
+    let complete, compact;
+    for (const client of this.sseClients) {
+      if (!full && this.compactClients.has(client)) {
+        compact ??= JSON.stringify({ type: 'state_patch', state, count: messages.length, lastId: messages.at(-1)?.id });
+        this.writeEvent(client, 'data: ' + compact + '\n\n');
+      } else {
+        complete ??= JSON.stringify({ type: 'state_sync', state: snapshot });
+        this.writeEvent(client, 'data: ' + complete + '\n\n', true);
+      }
+    }
   }
 
   /**
@@ -539,7 +576,14 @@ class WebController {
    * replaces the current room before the next one may start.
    */
   private async withRoomSwitch<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.roomSwitch.then(fn);
+    const run = this.roomSwitch.then(async () => {
+      const previous = this.room;
+      try {
+        return await fn();
+      } finally {
+        if (this.room === previous) previous.resumeAfterFailedSwitch();
+      }
+    });
     this.roomSwitch = run.catch(() => undefined);
     return run;
   }
@@ -559,16 +603,18 @@ class WebController {
 
   /** Install a new room as the current one. The caller must have drained the previous room. */
   private swapRoom(existingSession?: SessionRecord): void {
-    this.unsubscribeRoom();
-    this.room = new BrainstormRoom({
+    const next = new BrainstormRoom({
       config: this.config,
       adapters: this.adapters,
       cwd: this.cwd,
       store: this.store,
       existingSession,
     });
-    this.unsubscribeRoom = this.room.onEvent((ev) => this.broadcast(ev));
-    this.broadcastStateSync();
+    this.unsubscribeRoom();
+    this.tokens = createTokenSummary();
+    this.room = next;
+    this.unsubscribeRoom = next.onEvent((ev) => this.broadcast(ev));
+    this.broadcastStateSync(true);
   }
 
   async replaceRoom(existingSession?: SessionRecord): Promise<void> {
@@ -580,13 +626,12 @@ class WebController {
 
   async loadSessionById(id: string): Promise<boolean> {
     return this.withRoomSwitch(async () => {
-      // Only tear the current room down once the target is known to exist…
-      if (!this.store.loadSession(id)) return false;
+      const version = this.store.version(id);
+      const initial = this.store.loadSession(id);
+      if (!initial) return false;
       await this.drainRoom();
-      // …and read it again afterwards. Draining appends the canceled turn's trace, and
-      // when the session being loaded is the current one, building the room from the
-      // earlier snapshot would reuse sequence numbers that are already on disk.
-      const record = this.store.loadSession(id);
+      // Draining a busy room may have appended cancellation records.
+      const record = version && version === this.store.version(id) ? initial : this.store.loadSession(id);
       if (!record) return false;
       this.swapRoom(record);
       return true;
@@ -607,18 +652,22 @@ class WebController {
 
   async deleteSessionById(id: string): Promise<boolean> {
     return this.withRoomSwitch(async () => {
-      // When the current room is busy, let its aborted wave finish writing its traces
-      // before the journal disappears — otherwise it would recreate the deleted file.
-      if (id === this.room.sessionId) await this.drainRoom();
-      const deleted = this.store.deleteSession(id);
-      if (!deleted) return false;
-      if (id === this.room.sessionId) {
-        const remaining = this.store.listSessions();
-        this.swapRoom(remaining[0] ? (this.store.loadSession(remaining[0].id) ?? undefined) : undefined);
-      } else {
+      if (id !== this.room.sessionId) {
+        if (!this.store.deleteSession(id)) return false;
         this.broadcastStateSync();
+        return true;
       }
-      return true;
+      await this.drainRoom();
+      let deleted = false;
+      try {
+        deleted = this.store.deleteSession(id);
+        if (!deleted) return false;
+        const [latest] = this.store.listSessions();
+        this.swapRoom(latest ? this.store.loadSession(latest.id) ?? undefined : undefined);
+        return true;
+      } finally {
+        if (deleted && this.room.sessionId === id) this.swapRoom();
+      }
     });
   }
 
@@ -644,7 +693,17 @@ class WebController {
 export async function startWebServer(options: WebServerOptions): Promise<WebServerHandle> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 3737;
+  const authority = isIP(host) === 6 ? '[' + host + ']' : host;
   const publicDir = resolvePublicDir();
+  const remote = !['localhost', '127.0.0.1', '::1'].includes(host);
+  const cookieName = 'bs_' + randomBytes(10).toString('hex');
+  const sessions = new Map<string, number>();
+  let loginCode: Buffer | undefined;
+  const issueLoginCode = () => {
+    loginCode = randomBytes(32);
+    return loginCode.toString('hex');
+  };
+  const assets = new Map<string, { version: string; body: Buffer; etag: string }>();
   const controller = new WebController(options);
   // Bound replay state to this server and session. Never cache message plaintext.
   const admissions = new Map<string, { digest: string; receipt: object }>();
@@ -657,13 +716,25 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     return true;
   };
 
+  const requireIdleRoom = () => {
+    if (controller.currentRoom.isBusy) throw new RequestError(409, '当前有讨论回合进行中，请先等待或中止。');
+    if (!controller.currentRoom.isAcceptingWork) throw new RequestError(409, '房间正在切换或关闭，请稍后重试。');
+  };
+
+  const startProtocol = (res: ServerResponse, run: () => Promise<unknown>) => {
+    sendJson(res, 202, { ok: true });
+    void run().catch(err => {
+      controller.broadcast({ type: 'notice', level: 'error', text: err instanceof Error ? err.message : String(err) });
+    }).finally(() => controller.broadcastStateSync());
+  };
+
   const heartbeatTimer = setInterval(() => controller.heartbeat(), 20_000);
   heartbeatTimer.unref();
 
   const server = createServer(async (req, res) => {
     try {
       const method = req.method ?? 'GET';
-      const parsedUrl = new URL(req.url ?? '/', `http://${host}:${port}`);
+      const parsedUrl = new URL(req.url ?? '/', `http://${authority}:${port}`);
       const pathname = parsedUrl.pathname;
 
       // ── Request guard (cross-site requests / DNS rebinding) ───────────────
@@ -675,9 +746,42 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         }
       }
 
+      if (remote) {
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader('Cache-Control', 'no-store');
+        if (method === 'POST' && pathname === '/api/login') {
+          const { code } = await readJsonBody(req);
+          if (!loginCode || typeof code !== 'string' || !/^[0-9a-f]{64}$/.test(code) ||
+              !timingSafeEqual(Buffer.from(code, 'hex'), loginCode)) {
+            throw new RequestError(401, '登录码错误或已使用');
+          }
+          loginCode = undefined;
+          const key = randomBytes(32).toString('hex');
+          for (const [k, expiry] of sessions) if (expiry <= Date.now()) sessions.delete(k);
+          sessions.set(key, Date.now() + 12 * 3600_000);
+          res.setHeader('Set-Cookie', cookieName + '=' + key + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200');
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        const cookie = req.headers.cookie?.split(/;\s*/).find(v => v.startsWith(cookieName + '='));
+        const expiry = sessions.get(cookie?.slice(cookieName.length + 1) ?? '') ?? 0;
+        if (expiry <= Date.now()) {
+          if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.end(readFileSync(join(publicDir, 'login.html')));
+            return;
+          }
+          throw new RequestError(401, '请使用启动终端中的一次性登录码登录。');
+        }
+        if (pathname === '/api/events') {
+          const timer = setTimeout(() => res.end(), Math.max(0, expiry - Date.now()));
+          res.on('close', () => clearTimeout(timer));
+        }
+      }
+
       // ── SSE Stream ────────────────────────────────────────────────────────
       if (method === 'GET' && pathname === '/api/events') {
-        controller.addSseClient(res);
+        controller.addSseClient(res, parsedUrl.searchParams.get('compact') === '1');
         return;
       }
 
@@ -796,6 +900,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         sendJson(res, 202, receipt);
         void completion
           .catch((err) => {
+            if (err instanceof TaskNotAcceptedError && admissions.get(key)?.receipt === receipt) admissions.delete(key);
             const reason = err instanceof Error ? err.message : String(err);
             controller.broadcast({
               type: 'notice',
@@ -820,28 +925,14 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 400, { error: '请输入圆桌脑暴议题' });
           return;
         }
-        if (controller.currentRoom.isBusy) {
-          sendJson(res, 409, { error: '当前有讨论回合进行中，请先等待或中止。' });
-          return;
-        }
-        if (notAcceptingWork(res)) return;
-        const crossRounds = typeof body.crossRounds === 'number' ? body.crossRounds : 1;
+        requireIdleRoom();
+        const crossRounds = body.crossRounds === undefined ? 1 : body.crossRounds;
+        if (crossRounds !== 1 && crossRounds !== 2) throw new RequestError(400, '交叉质询轮数必须为 1 或 2。');
+        if (body.strict !== undefined && typeof body.strict !== 'boolean') throw new RequestError(400, 'strict 必须是布尔值');
         const synthesizerId = typeof body.synthesizerId === 'string' ? body.synthesizerId : undefined;
         const strict = body.strict === true;
         controller.currentRoom.protocolRoster('roundtable');
-        sendJson(res, 202, { ok: true });
-        void controller.currentRoom
-          .runRoundtable(topic, { crossRounds, synthesizerId, strict })
-          .catch((err) => {
-            controller.broadcast({
-              type: 'notice',
-              level: 'error',
-              text: err instanceof Error ? err.message : String(err),
-            });
-          })
-          .finally(() => {
-            controller.broadcastStateSync();
-          });
+        startProtocol(res, () => controller.currentRoom.runRoundtable(topic, { crossRounds, synthesizerId, strict }));
         return;
       }
 
@@ -855,49 +946,17 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 400, { error: '投票需要问题和至少 2 个选项' });
           return;
         }
-        if (controller.currentRoom.isBusy) {
-          sendJson(res, 409, { error: '当前有讨论回合进行中，请先等待或中止。' });
-          return;
-        }
-        if (notAcceptingWork(res)) return;
+        requireIdleRoom();
         controller.currentRoom.protocolRoster('vote');
-        sendJson(res, 202, { ok: true });
-        void controller.currentRoom
-          .runVote(question, optionsList)
-          .catch((err) => {
-            controller.broadcast({
-              type: 'notice',
-              level: 'error',
-              text: err instanceof Error ? err.message : String(err),
-            });
-          })
-          .finally(() => {
-            controller.broadcastStateSync();
-          });
+        startProtocol(res, () => controller.currentRoom.runVote(question, optionsList));
         return;
       }
 
       if (method === 'POST' && pathname === '/api/summarize') {
         const body = await readJsonBody(req);
-        if (controller.currentRoom.isBusy) {
-          sendJson(res, 409, { error: '当前有讨论回合进行中，请先等待或中止。' });
-          return;
-        }
-        if (notAcceptingWork(res)) return;
+        requireIdleRoom();
         const agentId = typeof body.agentId === 'string' ? body.agentId : undefined;
-        sendJson(res, 202, { ok: true });
-        void controller.currentRoom
-          .summarize(agentId)
-          .catch((err) => {
-            controller.broadcast({
-              type: 'notice',
-              level: 'error',
-              text: err instanceof Error ? err.message : String(err),
-            });
-          })
-          .finally(() => {
-            controller.broadcastStateSync();
-          });
+        startProtocol(res, () => controller.currentRoom.summarize(agentId));
         return;
       }
 
@@ -912,30 +971,14 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
       if (method === 'POST' && pathname === '/api/continue') {
         const body = await readJsonBody(req);
-        if (controller.currentRoom.isBusy) {
-          sendJson(res, 409, { error: '当前有讨论回合进行中，请先等待或中止。' });
-          return;
-        }
-        if (notAcceptingWork(res)) return;
+        requireIdleRoom();
         const agentIds = Array.isArray(body.agentIds)
           ? body.agentIds.map((x) => String(x).trim()).filter(Boolean)
           : undefined;
         controller.currentRoom.validateContinue(agentIds,
           typeof body.replyToSeq === 'number' ? body.replyToSeq : undefined,
           typeof body.messageId === 'string' ? body.messageId : undefined);
-        sendJson(res, 202, { ok: true });
-        void controller.currentRoom
-          .continuePendingTargets(agentIds)
-          .catch((err) => {
-            controller.broadcast({
-              type: 'notice',
-              level: 'error',
-              text: err instanceof Error ? err.message : String(err),
-            });
-          })
-          .finally(() => {
-            controller.broadcastStateSync();
-          });
+        startProtocol(res, () => controller.currentRoom.continuePendingTargets(agentIds));
         return;
       }
 
@@ -1161,17 +1204,23 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         }
         const ext = extname(filePath).toLowerCase();
         const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
-        res.writeHead(200, {
-          'Content-Type': mime,
-          'Cache-Control': 'no-cache',
-        });
-        res.end(readFileSync(filePath));
+        const st = statSync(filePath);
+        const version = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join('/');
+        let asset = assets.get(filePath);
+        if (asset?.version !== version) {
+          const body = readFileSync(filePath);
+          asset = { version, body, etag: '"' + createHash('sha256').update(body).digest('hex') + '"' };
+          assets.set(filePath, asset);
+        }
+        const cached = req.headers['if-none-match'] === asset.etag;
+        res.writeHead(cached ? 304 : 200, { 'Content-Type': mime, 'Cache-Control': 'no-cache', ETag: asset.etag });
+        res.end(cached ? undefined : asset.body);
         return;
       }
 
       sendJson(res, 405, { error: 'Method Not Allowed' });
     } catch (err) {
-      sendJson(res, err instanceof RequestError ? err.status : err instanceof TaskNotAcceptedError ? 409 : 500, {
+      sendJson(res, err instanceof RequestError ? err.status : err instanceof TaskNotAcceptedError ? 409 : err instanceof URIError ? 400 : 500, {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -1187,11 +1236,12 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-  const url = `http://${host}:${actualPort}`;
+  const url = `http://${authority}:${actualPort}`;
 
   return {
     server,
     url,
+    ...(remote ? { issueLoginCode } : {}),
     port: actualPort,
     host,
     async close() {

@@ -6,7 +6,7 @@ import type {
   AgentEvent,
   TokenUsage,
 } from '../core/types.js';
-import { normalizeCodexProjectPath, probeCodexDoctorHealth, probeCodexExecHelpFlags } from './codex-capabilities.js';
+import { normalizeCodexProjectPath, checkCodexHealth, probeHelpAsync } from './codex-capabilities.js';
 import { buildCodexInvocationArgs, formatCodexFailureMessage, type CodexInvocationOptions } from './codex-policy.js';
 import { formatAdapterTimeoutError, spawnNdjsonCli } from './process.js';
 
@@ -130,7 +130,7 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async checkAvailable(command = 'codex', agent?: Partial<AgentConfig>, cwd = process.cwd()): Promise<AdapterHealth> {
-    return probeCodexDoctorHealth({
+    return checkCodexHealth({
       command,
       cwd,
       env: agent?.env,
@@ -140,7 +140,7 @@ export class CodexAdapter implements AgentAdapter {
 
   async *invoke(req: AdapterInvokeRequest): AsyncIterable<AgentEvent> {
     const command = req.agent.command ?? 'codex';
-    const capabilities = probeCodexExecHelpFlags(command);
+    const capabilities = await probeHelpAsync(command);
     const args = buildCodexArgs(req, { capabilities });
 
     const state = createCodexParseState();

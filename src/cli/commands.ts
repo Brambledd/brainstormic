@@ -1,6 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { runDoctor } from '../adapters/registry.js';
+import { parseUserMentions } from '../core/mention.js';
 import { TEAM_PRESETS } from '../core/presets.js';
 import type { BrainstormRoom } from '../core/room.js';
 import type { FallbackTargetPolicy } from '../core/types.js';
@@ -12,9 +13,12 @@ export interface CommandResult {
 
 export function printHelp(): void {
   console.log(`
-${ansi.bold('可用命令：')}
+${ansi.bold('可用命令（成员与执行设置仅当前进程生效）：')}
   ${ansi.cyan('@claude / @codex / @gemini / @all')}   在消息中指定目标；模型行首 @ 队友会自动传球接力
-  ${ansi.cyan('/roundtable <议题>')} (或 ${ansi.cyan('/rt')})        启动三阶段圆桌脑暴（盲发思考 → 交叉质询 → 扇入综合）
+  ${ansi.cyan('/roundtable [--strict] <议题>')} (或 ${ansi.cyan('/rt')})        启动三阶段圆桌脑暴（盲发思考 → 交叉质询 → 扇入综合）
+  ${ansi.cyan('/steer @成员 指令')}                       立即纠偏并重新执行目标回合
+  ${ansi.cyan('/urgent @成员 消息')}                      递交紧急纸条，空闲成员并发回答
+  ${ansi.cyan('/stop [成员ID]')}                         停止指定成员或全部回合
   ${ansi.cyan('/vote <问题> | 选项A | 选项B ...')}    发起独立投票并自动计票
   ${ansi.cyan('/summarize [@成员]')}                   让指定成员总结当前讨论室（共识/分歧/下一步）
   ${ansi.cyan('/agents')}                              查看房间成员、别名与启用状态
@@ -41,6 +45,9 @@ export async function handleSlashCommand(
   const cmd = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
   const rest = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
 
+  if (room.isBusy && ['/permission','/perm','/allow-edit','/toggle','/preset','/hops','/fallback'].includes(cmd)) {
+    throw new Error('请在当前讨论结束后修改成员或执行设置。');
+  }
   switch (cmd) {
     case '/help':
     case '/h':
@@ -82,13 +89,28 @@ export async function handleSlashCommand(
       return {};
     }
 
+    case '/steer':
+    case '/urgent':
+      if (!parseUserMentions(rest, room.getAgents()).targets.length) throw new Error('请用 @ 指定已启用的成员和消息。');
+      await room.dispatchUserMessage(rest, cmd === '/steer' ? { mode: 'steer' } : { priority: 'urgent' });
+      return {};
+
+    case '/stop':
+      if (!room.abortCurrentWave(rest ? {agentId: rest.replace(/^@/, '')} : undefined)) {
+        console.log(ansi.yellow('没有匹配的运行中回合。'));
+      }
+      return {};
+
     case '/roundtable':
     case '/rt': {
       if (!rest) {
         console.log(ansi.yellow('用法：/roundtable <脑暴议题>'));
         return {};
       }
-      await room.runRoundtable(rest);
+      const strict = /^--strict(?:\s|$)/.test(rest);
+      const topic = strict ? rest.slice(8).trim() : rest;
+      if (!topic) throw new Error('请输入议题。');
+      await room.runRoundtable(topic, { strict });
       return {};
     }
 

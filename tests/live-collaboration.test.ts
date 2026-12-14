@@ -1039,6 +1039,7 @@ describe('Roundtable concurrent aside collaboration & inbox relay', () => {
       await rtPromise;
 
       expect(room.getActiveProtocol()).toBeNull();
+      expect(room.getMessages().some(m => m.role === 'system' && m.content.includes('跨成员介入'))).toBe(true);
       expect(claudePhase1ReceivedWhisper).toContain('请补充边界条件处理');
 
       // Aside messages must be excluded from roundtable Phase 2 / Phase 3 prompts
@@ -1191,4 +1192,23 @@ describe('Roundtable concurrent aside collaboration & inbox relay', () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+});
+
+it('does not auto-replay a claimed inbox item after a Hook exits without acknowledgement', async () => {
+  const { TurnInboxManager } = await import('../src/core/inbox.js');
+  const cwd = mkdtempSync(join(tmpdir(), 'bs-claim-'));
+  const manager = new TurnInboxManager(cwd,'session');
+  try {
+    const box = manager.openTurn({turnId:'turn',agentId:'a',agentName:'A',adapter:'claude'})!;
+    const result = manager.enqueue('turn',{seq:2,fromId:'user',fromName:'You',content:'note'});
+    if (!result.ok) throw Error(result.reason);
+    writeFileSync(join(box.inboxFile+'.mail',result.item.id+'.claim'),'');
+    const closed = manager.closeTurn('turn');
+    expect(closed.unknown[0]?.deliveryState).toBe('delivery_unknown');
+    expect(closed.undelivered).toHaveLength(0);
+    expect(closed.deliveredItems).toHaveLength(0);
+  } finally {
+    manager.disposeAll();
+    rmSync(cwd,{recursive:true,force:true});
+  }
 });

@@ -1,4 +1,5 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { promisify } from 'node:util';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -141,13 +142,13 @@ export function parseWindowsCmdShim(cmdPath: string): string | null {
   }
 
   // Absolute quoted paths like "C:\Users\...\agy.exe" %*
-  for (const match of content.matchAll(/"([A-Za-z]:\\[^"\r\n]+\.(?:js|exe))"/gi)) {
+  for (const match of content.matchAll(/"([A-Za-z]:\\[^"\r\n]+\.(?:[cm]?js|exe))"/gi)) {
     if (match[1]) candidates.push(match[1]);
   }
 
   // Prefer .js entrypoint (runs cleanly under Node without cmd.exe)
   for (const candidate of candidates) {
-    if (/\.js$/i.test(candidate) && existsSync(candidate)) return candidate;
+    if (/\.[cm]?js$/i.test(candidate) && existsSync(candidate)) return candidate;
   }
 
   // Fallback to native .exe entrypoint
@@ -159,6 +160,23 @@ export function parseWindowsCmdShim(cmdPath: string): string | null {
   }
 
   return null;
+}
+
+function selectCommand(output: string): string | null {
+  const lines = output
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (process.platform === 'win32') {
+    // Prefer .exe or .cmd over bare unix shims or .ps1
+    const exe = lines.find((l) => /\.exe$/i.test(l) && existsSync(l));
+    if (exe) return exe;
+    const cmd = lines.find((l) => /\.(cmd|bat)$/i.test(l) && existsSync(l));
+    if (cmd) return cmd;
+  }
+
+  return lines.find((l) => existsSync(l)) ?? null;
 }
 
 export function locateCommandPath(command: string): string | null {
@@ -173,20 +191,7 @@ export function locateCommandPath(command: string): string | null {
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const lines = output
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-
-    if (process.platform === 'win32') {
-      // Prefer .exe or .cmd over bare unix shims or .ps1
-      const exe = lines.find((l) => /\.exe$/i.test(l) && existsSync(l));
-      if (exe) return exe;
-      const cmd = lines.find((l) => /\.(cmd|bat)$/i.test(l) && existsSync(l));
-      if (cmd) return cmd;
-    }
-
-    return lines.find((l) => existsSync(l)) ?? null;
+    return selectCommand(output);
   } catch {
     return null;
   }
@@ -210,14 +215,11 @@ export function resolveSpawnPlan(command: string, args: readonly string[]): Reso
   }
 
   if (!resolvedTarget) {
-    return {
-      command: process.env.ComSpec ?? 'cmd.exe',
-      args: ['/d', '/s', '/c', command, ...args],
-      shell: false,
-    };
+    // Let spawn report ENOENT. Never hand an unresolved command to the shell.
+    return { command, args: [...args], shell: false };
   }
 
-  if (/\.js$/i.test(resolvedTarget)) {
+  if (/\.[cm]?js$/i.test(resolvedTarget)) {
     return {
       command: process.execPath,
       args: [resolvedTarget, ...args],
@@ -233,6 +235,9 @@ export function resolveSpawnPlan(command: string, args: readonly string[]): Reso
     };
   }
 
+  if ([resolvedTarget, ...args].some(arg => /[&|<>^%!\r\n"]/.test(arg) || (/[()]/.test(arg) && !/[ \t]/.test(arg)))) {
+    throw new Error('批处理参数含有不安全的控制字符，请配置原生可执行文件或 Node 入口。');
+  }
   return {
     command: process.env.ComSpec ?? 'cmd.exe',
     args: ['/d', '/s', '/c', resolvedTarget, ...args],
@@ -268,17 +273,46 @@ export function killProcessTree(child: ChildProcess): void {
     }
   }
 
-  try {
-    child.kill('SIGTERM');
-    setTimeout(() => {
-      try {
-        if (!child.killed) child.kill('SIGKILL');
-      } catch {
-        // ignore
+  const signalGroup = (signal: NodeJS.Signals) => {
+    try { process.kill(-pid, signal); }
+    catch {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill(signal); } catch { /* already exited */ }
       }
-    }, 1500).unref();
-  } catch {
-    // ignore
+    }
+  };
+  signalGroup('SIGTERM');
+  setTimeout(() => signalGroup('SIGKILL'), 1500).unref();
+}
+
+export const execAsync = promisify(execFile);
+type Health = ReturnType<typeof probeCliVersion>;
+const probes = new Map<string, { expires: number; result: Promise<Health> }>();
+
+/** Async doctor path. Keep the synchronous public helper for existing SDK clients. */
+export function probeCliVersionAsync(command: string): Promise<Health> {
+  const key = JSON.stringify([command, process.cwd(), process.env.PATH, process.env.PATHEXT]);
+  const cached = probes.get(key);
+  if (cached && cached.expires > Date.now()) return cached.result;
+  if (probes.size >= 128) probes.delete(probes.keys().next().value!);
+  const result = checkVersion(command);
+  probes.set(key, { expires: Date.now() + 30_000, result });
+  return result;
+}
+
+async function checkVersion(command: string): Promise<Health> {
+  let path: string | null = null;
+  try {
+    path = /[/\\]/.test(command) && existsSync(command) ? command :
+      selectCommand((await execAsync(process.platform === 'win32' ? 'where.exe' : 'which', [command],
+        { timeout: 5000, windowsHide: true })).stdout);
+    if (!path) return { ok: false, error: '未找到命令 ' + command };
+    const plan = resolveSpawnPlan(path, ['--version']);
+    const {stdout} = await execAsync(plan.command, plan.args, { timeout: 8000, windowsHide: true });
+    return { ok: true, path, version: stdout.trim().split(/\r?\n/)[0] || 'installed' };
+  } catch (err) {
+    if (!path) return { ok: false, error: '未找到命令 ' + command };
+    return versionError(path, err);
   }
 }
 
@@ -308,20 +342,24 @@ export function probeCliVersion(command: string): {
       .find(Boolean);
     return { ok: true, path, version: firstLine ?? 'installed' };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    // Some CLIs print version to stdout even with non-zero exit under restricted home dirs
-    const maybeStdout =
-      typeof err === 'object' && err !== null && 'stdout' in err && typeof err.stdout === 'string'
-        ? err.stdout
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .find((l) => /\d+\.\d+/.test(l))
-        : undefined;
-    if (maybeStdout) {
-      return { ok: true, path, version: maybeStdout };
-    }
-    return { ok: false, path, error: msg.split(/\r?\n/)[0] };
+    return versionError(path, err);
   }
+}
+
+function versionError(path: string, err: unknown): Health {
+  const msg = err instanceof Error ? err.message : String(err);
+  // Some CLIs print version to stdout even with non-zero exit under restricted home dirs
+  const maybeStdout =
+    typeof err === 'object' && err !== null && 'stdout' in err && typeof err.stdout === 'string'
+      ? err.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => /\d+\.\d+/.test(l))
+      : undefined;
+  if (maybeStdout) {
+    return { ok: true, path, version: maybeStdout };
+  }
+  return { ok: false, path, error: msg.split(/\r?\n/)[0] };
 }
 
 /**
@@ -333,6 +371,7 @@ export async function* spawnNdjsonCli(options: NdjsonSpawnOptions): AsyncGenerat
   const plan = resolveSpawnPlan(options.command, options.args);
   const child = spawn(plan.command, plan.args, {
     cwd: options.cwd,
+    detached: process.platform !== 'win32',
     env: options.env ?? process.env,
     shell: plan.shell,
     stdio: ['pipe', 'pipe', 'pipe'],

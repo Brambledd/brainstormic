@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { CodexAdapter } from '../adapters/codex.js';
 import { assembleTurnPrompts, type PromptScenario } from './context.js';
 import { resolveSecretValue } from './config.js';
-import { PassLoopTracker, PingPongTracker } from './guards.js';
+import { PassLoopTracker } from './guards.js';
 import { TurnInboxManager } from './inbox.js';
 import { extractDecisionLedger, mergeLedgerIntoPinnedBrief } from './ledger.js';
 import { parseA2AMentions, parseUserMentions } from './mention.js';
@@ -280,7 +280,6 @@ export class BrainstormRoom {
   private readonly adapters: ReadonlyMap<AdapterKind, AgentAdapter>;
   private readonly cwd: string;
   private readonly store?: SessionStore;
-  private readonly pingPong: PingPongTracker;
   private readonly loopTracker: PassLoopTracker;
 
   private readonly meta: SessionMeta;
@@ -288,6 +287,7 @@ export class BrainstormRoom {
   private readonly agentStates = new Map<string, AgentRuntimeState>();
   /** Ephemeral per-roundtable side-chat session slots (isolated from primary & observer slots). */
   private readonly asideSessions = new Map<string, AgentSessionSlot>();
+  private blindPhase: 'strict' | 'collaborative' | null = null;
   private activeProtocol: ActiveProtocol | null = null;
   /** Every agent turn started in this room, in start order — the room's execution history. */
   private readonly turns: TurnRecord[] = [];
@@ -325,7 +325,6 @@ export class BrainstormRoom {
     this.adapters = options.adapters;
     this.cwd = options.cwd;
     this.store = options.store;
-    this.pingPong = new PingPongTracker(options.config.pingPongThreshold);
     this.loopTracker = new PassLoopTracker(options.config.pingPongThreshold);
 
     if (options.existingSession) {
@@ -385,6 +384,10 @@ export class BrainstormRoom {
 
   get isBusy(): boolean {
     return this.activeWaves.size > 0;
+  }
+
+  get strictBlind(): boolean {
+    return this.blindPhase === 'strict';
   }
 
   getActiveProtocol(): ActiveProtocol | null {
@@ -451,7 +454,7 @@ export class BrainstormRoom {
   private lastUserMessage(): Message | undefined {
     for (let i = this.messages.length - 1; i >= 0; i -= 1) {
       const msg = this.messages[i];
-      if (msg?.role === 'user') return msg;
+      if (msg?.role === 'user' && msg.phase !== 'roundtable:aside') return msg;
     }
     return undefined;
   }
@@ -571,9 +574,9 @@ export class BrainstormRoom {
 
     const derived = deriveSessionTitle(userText);
     if (!derived) return;
-    this.meta.title = derived;
     this.ensurePersisted();
-    this.store?.appendMeta({ ...this.meta, updatedAt: Date.now() });
+    this.store?.appendMeta({ ...this.meta, title: derived, updatedAt: Date.now() });
+    this.meta.title = derived;
   }
 
   setPinnedBrief(brief: string): void {
@@ -737,15 +740,21 @@ export class BrainstormRoom {
   private addMessage(params: Omit<Message, 'id' | 'seq' | 'timestamp'>): Message {
     const msg: Message = {
       id: randomUUID(),
-      seq: this.nextSeq++,
+      seq: this.nextSeq,
       timestamp: Date.now(),
       ...params,
     };
-    this.messages.push(msg);
     this.ensurePersisted();
     this.store?.appendMessage(this.meta.id, msg);
+    this.messages.push(msg);
+    this.nextSeq += 1;
     if (msg.role === 'user') {
-      this.maybeAutoTitle(msg.content);
+      try {
+        this.maybeAutoTitle(msg.content);
+      } catch {
+        // The user message has committed. A derived title failure must not hide it or trigger a retry.
+        this.emit({ type: 'notice', level: 'warn', text: '消息已保存，自动标题未能写入。' });
+      }
     }
     this.emit({ type: 'message', message: msg });
     return msg;
@@ -935,6 +944,11 @@ export class BrainstormRoom {
     }
   }
 
+  /** Only the controller that just drained this room can roll back a failed switch. */
+  resumeAfterFailedSwitch(): void {
+    if (this.lifecycle === 'closed') this.lifecycle = 'active';
+  }
+
   /** Wait for all active waves (if any) to finish settling after an abort. */
   private async waitForActiveWaves(): Promise<void> {
     const waves = [...this.activeWaves.values()].map((w) => w.promise.catch(() => undefined));
@@ -1089,7 +1103,12 @@ export class BrainstormRoom {
     });
 
     if (this.config.permissionMode === 'read-only' || options?.forceReadOnly) {
-      return Promise.all(batch.map((turn) => turn.run(queuedAt)));
+      // Keep the protocol lock until all siblings settle, including on journal errors.
+      const results = await Promise.allSettled(batch.map((turn) => turn.run(queuedAt)));
+      return results.map(result => {
+        if (result.status === 'rejected') throw result.reason;
+        return result.value;
+      });
     }
 
     if (batch.length > 1) {
@@ -1185,7 +1204,6 @@ export class BrainstormRoom {
 
     return {
       durationMs,
-      sessionSlot: cfgPerm !== effPerm && effPerm === 'read-only' ? 'observer' : 'primary',
       ...(status && status !== 'completed' ? { status } : {}),
       ...(error ? { error } : {}),
       ...(agent.avatar ? { avatar: agent.avatar } : {}),
@@ -1227,8 +1245,8 @@ export class BrainstormRoom {
       status: 'running',
       toolsUsed: [],
     };
-    this.turns.push(turn);
     if (this.persisted) this.store?.appendTurn(this.meta.id, turn);
+    this.turns.push(turn);
 
     const turnController = new AbortController();
     const live: MutableActiveTurn = {
@@ -1319,7 +1337,12 @@ export class BrainstormRoom {
     const adapter = this.adapters.get(agent.adapter);
     const queuedAt = opts.queuedAt ?? Date.now();
     const capabilities = resolveAdapterCapabilities(adapter, agent.adapter);
-    const forceReadOnly = Boolean(opts.forceReadOnly && capabilities.supportsReadOnly);
+    const forceReadOnly = opts.forceReadOnly || this.config.permissionMode === 'read-only';
+    if (forceReadOnly && !capabilities.supportsReadOnly) {
+      const error = agent.name + ' 不支持只读隔离，已拒绝执行。';
+      this.emit({ type: 'notice', level: 'warn', text: error });
+      return { agent, status: 'failed', error };
+    }
 
     // Atomic single-agent mutex + adapter read-only capability admission barrier:
     // While waiting we hold NEITHER an agent slot NOR the write lease, so deadlocks are
@@ -1417,14 +1440,6 @@ export class BrainstormRoom {
       signal.addEventListener('abort', onWaveAbort, { once: true });
     }
 
-    if (downgradedToReadOnly && writeLeaseHolderName) {
-      this.emit({
-        type: 'notice',
-        level: 'info',
-        text: `🔒 ${writeLeaseHolderName} 正在持有工作区写锁，${agent.name} 本轮自动以只读参谋视角并发参与。`,
-      });
-    }
-
     let resolveTurnPromise = () => {};
     const turnSettled = new Promise<void>((resolve) => {
       resolveTurnPromise = resolve;
@@ -1440,8 +1455,7 @@ export class BrainstormRoom {
       finished = true;
       signal.removeEventListener('abort', onWaveAbort);
       this.finishTurn(turn, status, { error: detail.error, messageId: detail.message?.id });
-      this.activeTurnPromises.delete(turn.id);
-      resolveTurnPromise();
+
       this.emit({
         type: 'turn_end',
         agentId: agent.id,
@@ -1476,28 +1490,31 @@ export class BrainstormRoom {
     };
 
     try {
+      if (downgradedToReadOnly && writeLeaseHolderName) {
+        this.emit({
+          type: 'notice',
+          level: 'info',
+          text: `🔒 ${writeLeaseHolderName} 正在持有工作区写锁，${agent.name} 本轮自动以只读参谋视角并发参与。`,
+        });
+      }
+      const slotKind = scenario === 'roundtable-aside' ? 'aside' : downgradedToReadOnly ? 'observer' : 'primary';
+      const startEvent = {
+        type: 'turn_start' as const, startedAt,
+        agentId: agent.id, agentName: agent.name, hop, phase,
+        ...(opts.isAside ? { isAside: true } : {}),
+        fromName: directMessageFrom, turnId: turn.id, waveId: turn.waveId,
+        configuredPermissionMode, effectivePermissionMode, hasWriteLease,
+      };
       if (!adapter) {
         const err = `未注册适配器：${agent.adapter}`;
-        this.emit({
-          type: 'turn_start', startedAt,
-          agentId: agent.id,
-          agentName: agent.name,
-          hop,
-          phase,
-          fromName: directMessageFrom,
-          turnId: turn.id,
-          waveId: turn.waveId,
-          configuredPermissionMode,
-          effectivePermissionMode,
-          hasWriteLease,
-        });
+        this.emit(startEvent);
         const saved = this.addMessage({
           role: 'agent',
           senderId: agent.id,
           senderName: agent.name,
           content: `⚠️ 回合失败：${err}`,
-          phase,
-          meta: this.buildTurnMeta({
+          phase: opts.messagePhase ?? phase,
+          meta: { ...opts.messageMeta, sessionSlot: slotKind, ...this.buildTurnMeta({
             agent,
             durationMs: Date.now() - startedAt,
             timing: timing.snapshot(Date.now()),
@@ -1509,13 +1526,11 @@ export class BrainstormRoom {
             configuredPermissionMode,
             effectivePermissionMode,
             hasWriteLease,
-          }),
+          }) },
         });
         return finish('failed', { error: err, message: saved });
       }
 
-      const slotKind: 'primary' | 'observer' | 'aside' =
-        scenario === 'roundtable-aside' ? 'aside' : downgradedToReadOnly ? 'observer' : 'primary';
       const persistedRoot = this.getAgentState(agent.id);
       let runtimeState: AgentSessionSlot =
         slotKind === 'aside'
@@ -1559,18 +1574,7 @@ export class BrainstormRoom {
       let latestVisibleSeq = 0;
 
       this.emit({
-        type: 'turn_start', startedAt,
-        agentId: agent.id,
-        agentName: agent.name,
-        hop,
-        phase,
-        ...(opts.isAside ? { isAside: true } : {}),
-        fromName: directMessageFrom,
-        turnId: turn.id,
-        waveId: turn.waveId,
-        configuredPermissionMode,
-        effectivePermissionMode,
-        hasWriteLease,
+        ...startEvent,
         hookSupported: hookInfo.hookSupported,
         ...(hookInfo.hookStatus ? { hookStatus: hookInfo.hookStatus } : {}),
       });
@@ -1781,7 +1785,14 @@ export class BrainstormRoom {
         break;
       }
 
-      const { undelivered, deliveredItems, deliveredSeqs } = this.inboxManager.closeTurn(turn.id);
+      const { unknown, undelivered, deliveredItems, deliveredSeqs } = this.inboxManager.closeTurn(turn.id);
+      if (unknown.length) {
+        const seqs = unknown.flatMap(item => item.seq === undefined ? [] : [item.seq]);
+        this.emit({ type: 'inbox_status', turnId: turn.id, agentId: agent.id, agentName: agent.name,
+          itemIds: unknown.map(item => item.id), seqs, deliveryState: 'delivery_unknown' });
+        this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', phase: 'inbox:unknown',
+          content: agent.name + ' 的纸条投递结果不明（' + seqs.join('、') + '），请核对后决定是否补发。' });
+      }
       const durationMs = Date.now() - startedAt;
       const partialContent = (accumulated || finalOverride || '').trim();
 
@@ -1791,95 +1802,11 @@ export class BrainstormRoom {
         sessionSlot: slotKind,
       };
 
-      if (turnSignal.aborted) {
-        const cancelReason =
-          activeEntry.abortReason ??
-          waveContext?.abortReason ??
-          waveContext?.budget.trippedReason ??
-          '回合被外部中止信号取消';
-        const canceledContent = partialContent
-          ? `${partialContent}\n\n> ⏹ **回合已中止**：${cancelReason}`
-          : thinkingBuf.trim() || processSteps.length > 0
-            ? `⏹ **回合在完成正文前已中止**：${cancelReason}\n\n（上方保留了已产出的思考与工具轨迹）`
-            : `⏹ **回合已中止（尚未产生输出）**：${cancelReason}`;
-        const saved = this.addMessage({
-          role: 'agent',
-          senderId: agent.id,
-          senderName: agent.name,
-          content: canceledContent,
-          phase: persistedPhase,
-          meta: {
-            ...extraMeta,
-            ...this.buildTurnMeta({
-              agent,
-              durationMs,
-              timing: timing.snapshot(startedAt + durationMs),
-              ttftMs,
-              status: 'canceled',
-              error: cancelReason,
-              usage,
-              thinkingBuf,
-              thinkingChannel,
-              processSteps,
-              diagCommand,
-              diagArgs,
-              diagExitCode,
-              diagStderr,
-              toolsUsed,
-              promptSummary,
-              configuredPermissionMode,
-              effectivePermissionMode,
-              hasWriteLease,
-            }),
-          },
-        });
-        return finish('canceled', { error: cancelReason, message: saved });
-      }
-
-      if (errorMessage || !partialContent) {
-        const finalErr = errorMessage || '模型未返回任何内容';
-        const failedContent = partialContent
-          ? `${partialContent}\n\n> ⚠️ **回合异常中断**：${finalErr}`
-          : `⚠️ **回合执行失败**：${finalErr}`;
-        const saved = this.addMessage({
-          role: 'agent',
-          senderId: agent.id,
-          senderName: agent.name,
-          content: failedContent,
-          phase: persistedPhase,
-          meta: {
-            ...extraMeta,
-            ...this.buildTurnMeta({
-              agent,
-              durationMs,
-              timing: timing.snapshot(startedAt + durationMs),
-              ttftMs,
-              status: 'failed',
-              error: finalErr,
-              usage,
-              thinkingBuf,
-              thinkingChannel,
-              processSteps,
-              diagCommand,
-              diagArgs,
-              diagExitCode,
-              diagStderr,
-              toolsUsed,
-              promptSummary,
-              configuredPermissionMode,
-              effectivePermissionMode,
-              hasWriteLease,
-            }),
-          },
-        });
-        return finish('failed', { error: finalErr, message: saved });
-      }
-
-      const saved = this.addMessage({
+      const saveReply = (content: string, status?: TurnStatus, error?: string) => this.addMessage({
         role: 'agent',
         senderId: agent.id,
         senderName: agent.name,
-        content: partialContent,
+        content,
         phase: persistedPhase,
         meta: {
           ...extraMeta,
@@ -1888,6 +1815,8 @@ export class BrainstormRoom {
             durationMs,
             timing: timing.snapshot(startedAt + durationMs),
             ttftMs,
+            status,
+            error,
             usage,
             thinkingBuf,
             thinkingChannel,
@@ -1905,6 +1834,31 @@ export class BrainstormRoom {
         },
       });
 
+      if (turnSignal.aborted) {
+        const cancelReason =
+          activeEntry.abortReason ??
+          waveContext?.abortReason ??
+          waveContext?.budget.trippedReason ??
+          '回合被外部中止信号取消';
+        const canceledContent = partialContent
+          ? `${partialContent}\n\n> ⏹ **回合已中止**：${cancelReason}`
+          : thinkingBuf.trim() || processSteps.length > 0
+            ? `⏹ **回合在完成正文前已中止**：${cancelReason}\n\n（上方保留了已产出的思考与工具轨迹）`
+            : `⏹ **回合已中止（尚未产生输出）**：${cancelReason}`;
+        const saved = saveReply(canceledContent, 'canceled', cancelReason);
+        return finish('canceled', { error: cancelReason, message: saved });
+      }
+
+      if (errorMessage || !partialContent) {
+        const finalErr = errorMessage || '模型未返回任何内容';
+        const failedContent = partialContent
+          ? `${partialContent}\n\n> ⚠️ **回合异常中断**：${finalErr}`
+          : `⚠️ **回合执行失败**：${finalErr}`;
+        const saved = saveReply(failedContent, 'failed', finalErr);
+        return finish('failed', { error: finalErr, message: saved });
+      }
+
+      const saved = saveReply(partialContent);
       const consumed = [...new Set([...deliveredSeqs, ...(opts.inboxRelaySource?.seqs ?? [])])];
       if (consumed.length) turn.consumedMessageSeqs = consumed;
       const outstandingReceipts = [...new Set([...(runtimeState.deliveredSeqs ?? []), ...deliveredSeqs])]
@@ -1951,10 +1905,16 @@ export class BrainstormRoom {
 
       return finish('completed', { message: saved, undeliveredInbox: undelivered });
     } finally {
-      if (!finished) {
-        this.inboxManager.closeTurn(turn.id);
-        signal.removeEventListener('abort', onWaveAbort);
-        this.finishTurn(turn, 'failed', { error: 'Unexpected turn termination' });
+      try {
+        if (!finished) {
+          signal.removeEventListener('abort', onWaveAbort);
+          try {
+            this.inboxManager.closeTurn(turn.id);
+          } finally {
+            this.finishTurn(turn, 'failed', { error: 'Unexpected turn termination' });
+          }
+        }
+      } finally {
         this.activeTurnPromises.delete(turn.id);
         resolveTurnPromise();
       }
@@ -1973,10 +1933,15 @@ export class BrainstormRoom {
   ): boolean {
     const busyTurnId = this.busyTurnByAgent.get(agent.id);
     if (!busyTurnId) return false;
+    if (this.blindPhase === 'strict' && msg.fromId !== 'user') return false;
     const res = this.inboxManager.enqueue(busyTurnId, msg);
     if (!res.ok) {
       this.emit({ type: 'notice', level: 'warn', text: `${agent.name}：${res.reason}` });
       return false;
+    }
+    if (this.blindPhase === 'collaborative' && msg.fromId !== 'user') {
+      this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', phase: 'roundtable:disclosure',
+        content: '阶段 1 跨成员介入：' + msg.fromName + ' 向 ' + agent.name + ' 递交了纸条，实际采纳情况未知。' });
     }
     const deliveryState: InboxDeliveryState = res.item.deliveryState ?? (res.hookSupported ? 'queued' : 'fallback_pending');
     const preview = msg.content.replace(/\s+/g, ' ').trim().slice(0, 90);
@@ -2055,8 +2020,9 @@ export class BrainstormRoom {
 
       if (wave.signal.aborted || wave.budget.trippedReason) break;
 
-      const nextBatch: PendingPass[] = [];
+      const nextBatch = new Map<string, PendingPass>();
       const queuedTargetIds = new Set<string>();
+      const relays = new Map<string, PendingPass>();
 
       for (const outcome of outcomes) {
         if (outcome.status !== 'completed' || !outcome.message) continue;
@@ -2064,24 +2030,24 @@ export class BrainstormRoom {
         // 1. Auto-relay any undelivered inbox messages that arrived during this turn
         //    (e.g., pure thinking with no tool step, or adapters without Hook support).
         if (outcome.undeliveredInbox && outcome.undeliveredInbox.length > 0 && hop < maxHops) {
-          if (!queuedTargetIds.has(outcome.agent.id)) {
-            const notes = outcome.undeliveredInbox
-              .map((it) => `- 来自 ${it.fromName}${it.priority === 'urgent' ? '（紧急）' : ''}：${it.content}`)
-              .join('\n');
-            queuedTargetIds.add(outcome.agent.id);
-            nextBatch.push({
-              target: outcome.agent,
-              chain: chainByAgent.get(outcome.agent.id) ?? [outcome.agent.id],
-              fromName: outcome.undeliveredInbox[outcome.undeliveredInbox.length - 1]?.fromName,
-              taskInstruction: `在你刚完成上一轮期间，收到以下尚未读取的补充消息，请直接吸收并回应或修正：\n${notes}`,
-              parentTurnId: outcome.turn?.id,
-              inboxRelaySource: {
-                turnId: outcome.turn?.id ?? '',
-                itemIds: outcome.undeliveredInbox.map((it) => it.id),
-                seqs: outcome.undeliveredInbox.map((it) => it.seq).filter((s): s is number => typeof s === 'number'),
-              },
-            });
-          }
+          const notes = outcome.undeliveredInbox
+            .map((it) => `- 来自 ${it.fromName}${it.priority === 'urgent' ? '（紧急）' : ''}：${it.content}`)
+            .join('\n');
+          relays.set(outcome.agent.id, {
+            target: outcome.agent,
+            chain: chainByAgent.get(outcome.agent.id) ?? [outcome.agent.id],
+            fromName: outcome.undeliveredInbox[outcome.undeliveredInbox.length - 1]?.fromName,
+            taskInstruction: `在你刚完成上一轮期间，收到以下尚未读取的补充消息，请直接吸收并回应或修正：\n${notes}`,
+            parentTurnId: outcome.turn?.id,
+            inboxRelaySource: {
+              turnId: outcome.turn?.id ?? '',
+              itemIds: outcome.undeliveredInbox.map((it) => it.id),
+              seqs: outcome.undeliveredInbox.map((it) => it.seq).filter((s): s is number => typeof s === 'number'),
+            },
+          });
+        } else if (outcome.undeliveredInbox?.length) {
+          this.emit({ type: 'notice', level: 'warn',
+            text: outcome.agent.name + ' 已达接力上限，仍有 ' + outcome.undeliveredInbox.length + ' 条未读纸条，请手动补发。'});
         }
 
         // 2. Process explicit line-start A2A @mentions
@@ -2099,7 +2065,7 @@ export class BrainstormRoom {
             level: 'warn',
             text: `已达到单轮最大自动传球深度 (${maxHops} 跳)，球权交回给你。可继续回复或 @ 任意成员推进。`,
           });
-          return;
+          continue;
         }
 
         const chain = chainByAgent.get(outcome.agent.id) ?? [outcome.agent.id];
@@ -2109,9 +2075,12 @@ export class BrainstormRoom {
           if (queuedTargetIds.has(targetId)) continue;
           const targetAgent = enabled.find((a) => a.id === targetId);
           if (!targetAgent) continue;
+          if ((asideOptions || this.config.permissionMode === 'read-only') && !this.supportsReadOnly(targetAgent)) {
+            this.emit({ type: 'notice', level: 'warn', text: targetAgent.name + ' 不支持只读隔离，已阻止传球。' });
+            continue;
+          }
 
           const decision = this.loopTracker.evaluatePass(chain, outcome.agent.id, targetId, this.config.agents);
-          this.pingPong.recordPass(outcome.agent.id, targetAgent.id, this.config.agents);
           if (decision.action === 'break') {
             this.emit({
               type: 'notice',
@@ -2145,7 +2114,7 @@ export class BrainstormRoom {
 
           acceptedTargetIds.push(targetId);
           queuedTargetIds.add(targetId);
-          nextBatch.push({
+          nextBatch.set(targetId, {
             target: targetAgent,
             chain: [...chain, targetId],
             fromId: outcome.agent.id,
@@ -2166,7 +2135,13 @@ export class BrainstormRoom {
         }
       }
 
-      currentBatch = nextBatch;
+      for (const [id, relay] of relays) {
+        const pass = nextBatch.get(id);
+        nextBatch.set(id, pass ? {
+          ...pass, taskInstruction: relay.taskInstruction, inboxRelaySource: relay.inboxRelaySource,
+        } : relay);
+      }
+      currentBatch = [...nextBatch.values()];
       hop += 1;
     }
   }
@@ -2205,8 +2180,6 @@ export class BrainstormRoom {
       () => {
         // Recorded only once the room lock is held: a message the busy (or closing) room
         // rejects must never land in the timeline as an orphan that nobody answers.
-        // Human speaking resets the ping-pong streak between agents.
-        this.pingPong.reset();
         requestSeq = this.addMessage({
           role: 'user',
           senderId: 'user',
@@ -2259,7 +2232,7 @@ export class BrainstormRoom {
   /** All capacity checks precede the first mutation, in the same JS tick. */
   acceptUserMessage(text: string, options: { mode?: 'auto' | 'steer'; priority?: InboxPriority; quote?: MessageQuote } = {}) {
     const mode = options.mode ?? 'auto';
-    this.assertFreePassAllowed(mode === 'steer' ? 'auto' : 'auto');
+    this.assertFreePassAllowed('auto');
     const trimmed = text.trim();
     const enabled = this.getEnabledAgents();
     const parsed = parseUserMentions(trimmed, this.config.agents);
@@ -2276,6 +2249,13 @@ export class BrainstormRoom {
     }
     const busyTargets = resolvedTargets.filter(a => mode === 'auto' && this.busyTurnByAgent.has(a.id));
     const idleTargets = resolvedTargets.filter(a => !busyTargets.includes(a));
+    if (this.blindPhase === 'strict' && (idleTargets.length || options.quote || !parsed.targets.length)) {
+      throw new TaskNotAcceptedError('严格盲发期间仅支持直接 @ 正在思考的成员递纸条，旁路与引用请等到交叉质询。');
+    }
+    if (this.hasRoundtableRunning() || this.config.permissionMode === 'read-only') {
+      const unsafe = resolvedTargets.find(a => !this.supportsReadOnly(a));
+      if (unsafe) throw new TaskNotAcceptedError(unsafe.name + ' 不支持只读隔离，消息未发送。');
+    }
     for (const target of busyTargets) {
       const turnId = this.busyTurnByAgent.get(target.id);
       if (!turnId || !this.inboxManager.canEnqueue(turnId)) {
@@ -2348,7 +2328,6 @@ export class BrainstormRoom {
               );
             },
             () => {
-              this.pingPong.reset();
               requestSeq = this.addMessage({
                 role: 'user',
                 senderId: 'user',
@@ -2388,7 +2367,6 @@ export class BrainstormRoom {
     // Room is busy in free-pass or roundtable mode: record the user message once,
     // whisper to busy targets, and launch a concurrent side wave for idle targets.
     const isRoundtableAside = this.hasRoundtableRunning();
-    this.pingPong.reset();
     const busyMeta =
       busyTargets.length > 0
         ? {
@@ -2520,15 +2498,16 @@ export class BrainstormRoom {
           { ...wave, replyToSeq: requestSeq },
         );
       },
-      () => {
-        this.pingPong.reset();
-      },
     );
+  }
+
+  private supportsReadOnly(agent: AgentConfig): boolean {
+    return resolveAdapterCapabilities(this.adapters.get(agent.adapter), agent.adapter).supportsReadOnly;
   }
 
   protocolRoster(kind: 'roundtable' | 'vote') {
     const all = this.getEnabledAgents();
-    const participants = all.filter(a => resolveAdapterCapabilities(this.adapters.get(a.adapter), a.adapter).supportsReadOnly);
+    const participants = all.filter(a => this.supportsReadOnly(a));
     const excluded = all.filter(a => !participants.includes(a));
     const exclusion = excluded.length ? '不支持只读隔离，已排除：' + excluded.map(a => a.name).join('、') : '';
     const minimum = kind === 'roundtable' ? 2 : 1;
@@ -2550,6 +2529,9 @@ export class BrainstormRoom {
     const trimmed = topic.trim();
     if (!trimmed) return;
 
+    const crossRounds = options?.crossRounds === undefined ? 1 : options.crossRounds;
+    if (crossRounds !== 1 && crossRounds !== 2) throw new TaskNotAcceptedError('交叉质询轮数必须为 1 或 2。');
+    const strict = options?.strict === true;
     const { participants, exclusion } = this.protocolRoster('roundtable');
     const isProtocolMsg = (m: Message) => m.phase !== 'roundtable:aside' && m.meta?.aside !== true;
     const carriedInboxByAgent = new Map<string, { turnId: string; agentName: string; items: InboxItem[] }>();
@@ -2602,9 +2584,10 @@ export class BrainstormRoom {
       async (wave) => {
         const { waveId, signal, budget } = wave;
         this.asideSessions.clear();
+        this.blindPhase = strict ? 'strict' : 'collaborative';
         this.activeProtocol = 'roundtable';
-        this.emit({ type: 'protocol_state', protocol: 'roundtable' });
         try {
+          this.emit({ type: 'protocol_state', protocol: 'roundtable' });
           if (exclusion) this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', content: exclusion, phase: 'roundtable:excluded' });
           const parallelHint = this.config.permissionMode !== 'read-only' ? '，只读并发' : '';
           // Phase 1: Blind Parallel Ideation
@@ -2612,7 +2595,8 @@ export class BrainstormRoom {
             type: 'phase_change',
             mode: 'roundtable',
             phase: 'phase-1-blind',
-            detail: `阶段 1/3：${participants.map((p) => p.name).join(' / ')} 独立盲发思考（互不可见，防锚定${parallelHint}）${exclusion}`,
+            strictBlind: strict,
+            detail: `阶段 1/3：${participants.map((p) => p.name).join(' / ')} 独立盲发思考（${strict ? '严格隔离，禁止旁路' : '允许旁路协作'}${parallelHint}）${exclusion}`,
           });
 
           const blindSnapshot = this.messages.filter(isProtocolMsg);
@@ -2642,6 +2626,16 @@ export class BrainstormRoom {
             { forceReadOnly: true },
           );
 
+          this.blindPhase = null;
+          const interventions = this.messages.filter(m => m.seq > requestSeq! && m.role === 'user' && m.phase === 'roundtable:aside');
+          if (interventions.length) {
+            this.addMessage({
+              role: 'system', senderId: 'system', senderName: 'System', phase: 'roundtable:disclosure',
+              content: '阶段 1 介入记录：' + interventions.map(m =>
+                '#' + m.seq + ' ' + (m.meta?.delivery === 'inbox' ? '用户递纸条' : '旁路协作') +
+                ' → ' + m.targets?.join('、')).join('；') + '。评估独立性时请考虑这些介入。',
+            });
+          }
           if (signal.aborted || budget.trippedReason) return;
           stashUndelivered(phase1Outcomes, '阶段 1');
 
@@ -2661,8 +2655,7 @@ export class BrainstormRoom {
           }
 
           // Phase 2: Cross-Examination
-          const crossRounds = Math.max(1, Math.min(2, options?.crossRounds ?? 1));
-          const strict = Boolean(options?.strict);
+
           const roundFailures: Array<{ readonly round: number; readonly failed: TurnOutcome[] }> = [];
           let lastRoundOutcomes: TurnOutcome[] = [];
           for (let round = 1; round <= crossRounds; round += 1) {
@@ -2881,6 +2874,7 @@ export class BrainstormRoom {
             );
           }
         } finally {
+          this.blindPhase = null;
           this.activeProtocol = null;
           this.emit({ type: 'protocol_state', protocol: null });
         }
@@ -2888,7 +2882,6 @@ export class BrainstormRoom {
       () => {
         // Recorded only once the room lock is held, so a roundtable the busy (or closing)
         // room rejects leaves no topic message behind.
-        this.pingPong.reset();
         requestSeq = this.addMessage({
           role: 'user',
           senderId: 'user',

@@ -1,5 +1,5 @@
 import type { AdapterHealth, AdapterInvokeRequest, AgentAdapter, AgentEvent, TokenUsage } from '../core/types.js';
-import { formatAdapterTimeoutError, probeCliVersion, spawnNdjsonCli } from './process.js';
+import { formatAdapterTimeoutError, probeCliVersionAsync, spawnNdjsonCli } from './process.js';
 
 function parseAgyUsage(raw: unknown): TokenUsage | undefined {
   const u = asRecord(raw);
@@ -217,7 +217,7 @@ export class AgyAdapter implements AgentAdapter {
   } as const;
 
   async checkAvailable(command = 'agy'): Promise<AdapterHealth> {
-    return probeCliVersion(command);
+    return probeCliVersionAsync(command);
   }
 
   async *invoke(req: AdapterInvokeRequest): AsyncIterable<AgentEvent> {

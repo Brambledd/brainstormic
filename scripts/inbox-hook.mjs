@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 
 const inboxFile = process.env.BRAINSTORMIC_INBOX_FILE;
 const dialect = (process.env.BRAINSTORMIC_HOOK_DIALECT || '').trim().toLowerCase();
@@ -95,31 +96,7 @@ function buildDialectResponse(dialectName, eventName, noticeText, isUrgentBlock)
     return {};
   }
 
-  if (dialectName === 'claude') {
-    if (eventName === 'PreToolUse' && isUrgentBlock) {
-      return {
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'deny',
-          permissionDecisionReason: noticeText,
-        },
-      };
-    }
-    if (eventName === 'PostToolUse') {
-      return {
-        hookSpecificOutput: {
-          hookEventName: 'PostToolUse',
-          additionalContext: noticeText,
-        },
-      };
-    }
-    if (eventName === 'Stop') {
-      return { decision: 'block', reason: noticeText };
-    }
-    return {};
-  }
-
-  if (dialectName === 'codex') {
+  if (dialectName === 'codex' || dialectName === 'claude') {
     if (eventName === 'PreToolUse' && isUrgentBlock) {
       return {
         hookSpecificOutput: {
@@ -175,51 +152,65 @@ async function main() {
     return;
   }
 
-  // PreToolUse only intercepts for urgent messages; normal messages wait for PreInvocation / PostToolUse / Stop
-  if (eventName === 'PreToolUse') {
-    const urgent = pending.filter((it) => it.priority === 'urgent');
-    if (urgent.length === 0) {
-      process.stdout.write('{}');
-      return;
-    }
-    const now = Date.now();
-    for (const it of urgent) {
-      it.status = 'delivered';
-      it.deliveryState = 'hook_emitted';
-      it.deliveredAt = now;
-    }
-    writeInboxAtomic(inboxFile, inbox);
-    const out = buildDialectResponse(dialect, 'PreToolUse', formatInboxNotice(urgent, true), true);
-    process.stdout.write(JSON.stringify(out));
-    return;
-  }
+  const urgent = eventName === 'PreToolUse';
+  const candidates = urgent ? pending.filter(it => it.priority === 'urgent') : pending;
+  const response = items => buildDialectResponse(dialect, eventName, formatInboxNotice(items, urgent), urgent);
+  if (!candidates.length || !Object.keys(response(candidates)).length) return process.stdout.write('{}');
 
+  const dir = inboxFile + '.mail';
+  const managed = inbox.format === 'maildir';
   if (eventName === 'Stop') {
-    const rawLimit = Number(process.env.BRAINSTORMIC_MAX_STOP_HOOKS);
-    const maxStopHooks = Number.isInteger(rawLimit) && rawLimit > 0 ? rawLimit : 3;
-    const stopCount = Number(inbox.stopCount) || 0;
-    if (stopCount >= maxStopHooks) {
-      // Leave remaining pending items untouched so Brainstormic's post-turn auto-relay takes over safely.
-      process.stdout.write('{}');
-      return;
+    const raw = Number(process.env.BRAINSTORMIC_MAX_STOP_HOOKS);
+    const limit = Number.isInteger(raw) && raw > 0 ? raw : 3;
+    if (managed) {
+      let slot = 0;
+      for (; slot < limit; slot++) {
+        try {
+          writeFileSync(join(dir, 'stop-' + slot), '', {flag: 'wx'});
+          break;
+        } catch (err) {
+          if (err.code !== 'EEXIST') return process.stdout.write('{}');
+        }
+      }
+      if (slot === limit) return process.stdout.write('{}');
+    } else {
+      if ((inbox.stopCount || 0) >= limit) return process.stdout.write('{}');
+      inbox.stopCount = (inbox.stopCount || 0) + 1;
     }
-    inbox.stopCount = stopCount + 1;
   }
 
-  if (eventName === 'PreInvocation' || eventName === 'PostToolUse' || eventName === 'Stop') {
-    const now = Date.now();
-    for (const it of pending) {
-      it.status = 'delivered';
-      it.deliveryState = 'hook_emitted';
-      it.deliveredAt = now;
-    }
-    writeInboxAtomic(inboxFile, inbox);
-    const out = buildDialectResponse(dialect, eventName, formatInboxNotice(pending, false), false);
-    process.stdout.write(JSON.stringify(out));
-    return;
-  }
+  const claimed = managed ? candidates.filter(item => {
+    if (item.deliveryState === 'fallback_pending' || !/^[a-f0-9-]{36}$/.test(item.id)) return false;
+    const path = join(dir, item.id);
+    try {
+      // Concurrent Windows renames can both succeed. Keep the exclusive marker
+      // until the manager retires the manifest, including after acknowledgement.
+      writeFileSync(path + '.claim', '', {flag: 'wx'});
+      if (!existsSync(inboxFile)) {
+        unlinkSync(path + '.claim');
+        return false;
+      }
+      return true;
+    } catch { return false; }
+  }) : candidates;
+  if (!claimed.length) return process.stdout.write('{}');
 
-  process.stdout.write('{}');
+  // The callback only establishes stdout emission, never model consumption.
+  process.stdout.write(JSON.stringify(response(claimed)), err => {
+    if (err) return;
+    for (const item of claimed) {
+      if (managed) {
+        const path = join(dir, item.id);
+        try { writeFileSync(path + '.ack', '', {flag: 'wx'}); } catch { /* uncertain */ }
+      } else {
+        item.status = 'delivered';
+        item.deliveryState = 'hook_emitted';
+        item.deliveredAt = Date.now();
+      }
+    }
+    // Existing hosts may still have an in-flight legacy single-file inbox.
+    if (!managed) writeInboxAtomic(inboxFile, inbox);
+  });
 }
 
 main().catch(() => {

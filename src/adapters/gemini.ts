@@ -1,5 +1,5 @@
 import type { AdapterHealth, AdapterInvokeRequest, AgentAdapter, AgentEvent, TokenUsage } from '../core/types.js';
-import { formatAdapterTimeoutError, probeCliVersion, spawnNdjsonCli } from './process.js';
+import { formatAdapterTimeoutError, probeCliVersionAsync, spawnNdjsonCli } from './process.js';
 
 export interface GeminiParseState {
   emittedAnyDelta: boolean;
@@ -124,7 +124,7 @@ export class GeminiAdapter implements AgentAdapter {
   } as const;
 
   async checkAvailable(command = 'gemini'): Promise<AdapterHealth> {
-    return probeCliVersion(command);
+    return probeCliVersionAsync(command);
   }
 
   async *invoke(req: AdapterInvokeRequest): AsyncIterable<AgentEvent> {

@@ -728,6 +728,7 @@ export function scheduleLiveBayRender() {
 
 const INBOX_BADGE_META = {
   queued: { icon: '📤', label: '等待步间投递', cls: 'badge-inbox-pending' },
+  delivery_unknown: { icon: '⚠', label: '投递结果不明', cls: 'badge-inbox-pending' },
   hook_emitted: { icon: '📬', label: 'Hook 已转交', cls: 'badge-inbox-delivered' },
   fallback_pending: { icon: '⏳', label: '等待本轮结束后接力', cls: 'badge-inbox-pending' },
   followup_started: { icon: '🔄', label: '正在接力处理', cls: 'badge-inbox-pending' },
@@ -853,8 +854,17 @@ function createLiveCardDom(turn) {
   };
 }
 
+let compactKey = '';
+let asideKey = '';
+
 function renderLiveCompactBar() {
   if (!el.liveCompactBar) return;
+  const key = JSON.stringify([...state.activeTurns.values()].map(t => {
+    const { name, color } = resolveAgentVisual(t.agentId, { senderName: t.agentName });
+    return [t.turnId, t.tool, name, color];
+  }));
+  if (key === compactKey) return;
+  compactKey = key;
   el.liveCompactBar.innerHTML = '';
   for (const turn of state.activeTurns.values()) {
     const visual = resolveAgentVisual(turn.agentId, { senderName: turn.agentName });
@@ -895,6 +905,7 @@ export function renderLiveBay() {
     }
     el.liveGrid.innerHTML = '';
     if (el.liveCompactBar) el.liveCompactBar.innerHTML = '';
+    compactKey = asideKey = '';
     liveCardRegistry.clear();
     clearInterval(liveClock);
     liveClock = null;
@@ -920,8 +931,10 @@ export function renderLiveBay() {
     }
   }
 
-  const idleAsideAgents = state.activeProtocol === 'roundtable' ? getIdleEnabledAgents() : [];
-  if (el.liveAsideBar) {
+  const idleAsideAgents = state.activeProtocol === 'roundtable' && !state.strictBlind ? getIdleEnabledAgents() : [];
+  const key = JSON.stringify(idleAsideAgents.map(a => [a.id, a.name, a.avatar, a.color]));
+  if (el.liveAsideBar && key !== asideKey) {
+    asideKey = key;
     if (idleAsideAgents.length > 0) {
       el.liveAsideBar.classList.remove('hidden');
       el.liveAsideBar.innerHTML = '<span class="live-aside-label">👀 空闲可旁路协作：</span>';

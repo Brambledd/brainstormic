@@ -743,6 +743,10 @@ body {
   position: relative;
   transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
+.msg-card:nth-child(n + 501) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
 .msg-card.role-user {
   background: #131720;
   border-color: rgba(249, 115, 22, 0.28);

@@ -5,9 +5,6 @@ import { handleSlashCommand } from './commands.js';
 import { TerminalRenderer } from './renderer.js';
 
 export async function startRepl(room: BrainstormRoom, cwd: string): Promise<void> {
-  const renderer = new TerminalRenderer();
-  const unsubscribe = room.onEvent(renderer.handleEvent);
-
   const enabledSummary = room
     .getEnabledAgents()
     .map((a) => `${colorAgent(a.id, a.name)}${ansi.dim(`(${a.aliases[0] ?? `@${a.id}`})`)}`)
@@ -31,7 +28,7 @@ ${ansi.bold(ansi.cyan('╰──────────────────
   在线成员: ${enabledSummary || ansi.red('无')}
   默认路由: ${ansi.dim(`${room.getConfig().fallbackTarget} | 自动传球上限 ${room.getConfig().maxAutoHops} 跳`)}
 
-  ${ansi.dim('提示：直接输入开始讨论，或用 @claude @codex / @all / /roundtable <议题> / /help')}
+  ${ansi.dim('提示：直接输入开始讨论，或用 @claude @codex / @all / /rt --strict <议题> / /help；运行中可直接 @ 递纸条或旁路提问')}
 `);
 
   const rl = createInterface({
@@ -41,7 +38,23 @@ ${ansi.bold(ansi.cyan('╰──────────────────
     terminal: Boolean(process.stdin.isTTY),
   });
 
+  const renderer = new TerminalRenderer(() => Boolean(rl.terminal && rl.line));
   let closed = false;
+  const tasks = new Set<Promise<void>>();
+  const unsubscribe = room.onEvent(event => {
+    renderer.handleEvent(event);
+    if (event.type === 'inbox_queued') {
+      console.log(ansi.dim('纸条已排队 → ' + event.agentName));
+    }
+    if (!closed && rl.terminal && (event.type === 'turn_end' || event.type === 'notice' || event.type === 'inbox_queued')) {
+      rl.prompt(true);
+    }
+  });
+  const report = (err: unknown) => console.log(ansi.red('✖ ' + (err instanceof Error ? err.message : String(err))));
+  const launch = (work: Promise<unknown>) => {
+    const task = work.then(() => {}, report).finally(() => tasks.delete(task));
+    tasks.add(task);
+  };
 
   rl.on('SIGINT', () => {
     if (room.isBusy) {
@@ -65,28 +78,28 @@ ${ansi.bold(ansi.cyan('╰──────────────────
         continue;
       }
 
-      try {
-        if (line.startsWith('/')) {
-          const result = await handleSlashCommand(line, room, cwd);
-          if (result.exit) {
-            closed = true;
-            rl.close();
-            break;
-          }
-        } else {
-          await room.sendUserMessage(line);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.log(ansi.red(`\n✖ 错误：${msg}`));
+      if (/^\/(?:exit|quit|q)(?:\s|$)/i.test(line)) {
+        closed = true;
+        rl.close();
+        break;
+      }
+      if (line.startsWith('/')) {
+        launch(handleSlashCommand(line, room, cwd));
+      } else {
+        launch(room.dispatchUserMessage(line));
       }
 
-      if (!closed) {
+      if (!closed && !room.isBusy) {
         console.log('');
         rl.prompt();
       }
     }
   } finally {
+    if (closed) {
+      try { await room.close(); } catch (err) { report(err); }
+    }
+    // EOF from pipes should finish the submitted work. Explicit exit cancels it.
+    await Promise.allSettled(tasks);
     unsubscribe();
   }
 }

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登录 Brainstormic</title>
+<style>
+body{background:#10151c;color:#eff6ff;font:16px system-ui;display:grid;min-height:90vh;place-items:center}
+form{max-width:24rem;display:grid;gap:1rem;padding:2rem}
+input,button{font:inherit;padding:.8rem;border:0;border-radius:.4rem}
+button{background:#6ae6cc;cursor:pointer}output{color:#ffb38d}
+</style>
+<form><h1>Brainstormic</h1><label for="code">输入启动终端中的一次性登录码</label>
+<input id="code" type="password" autocomplete="off" required autofocus>
+<button>进入讨论室</button><output aria-live="polite"></output></form>
+<script>
+document.querySelector('form').onsubmit = async event => {
+  event.preventDefault();
+  const input = document.querySelector('input');
+  const code = input.value.trim();
+  input.value = '';
+  try {
+    const response = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({code})});
+    if (response.ok) return location.replace('/');
+    document.querySelector('output').textContent = (await response.json()).error;
+  } catch { document.querySelector('output').textContent = '连接失败，请检查服务状态。'; }
+};
+</script></html>

@@ -4,7 +4,7 @@ import {
   createInactivityTimeout,
   formatAdapterTimeoutError,
   killProcessTree,
-  probeCliVersion,
+  probeCliVersionAsync,
   resolveSpawnPlan,
 } from './process.js';
 
@@ -28,7 +28,7 @@ export class CustomCliAdapter implements AgentAdapter {
     if (!cmd) {
       return { ok: false, error: '请填写本地 CLI 命令名或可执行路径' };
     }
-    return probeCliVersion(cmd);
+    return probeCliVersionAsync(cmd);
   }
 
   async *invoke(req: AdapterInvokeRequest): AsyncIterable<AgentEvent> {
@@ -48,6 +48,7 @@ export class CustomCliAdapter implements AgentAdapter {
     const plan = resolveSpawnPlan(command, args);
     const child = spawn(plan.command, plan.args, {
       cwd: req.cwd,
+      detached: process.platform !== 'win32',
       env: req.agent.env ? { ...process.env, ...req.agent.env } : process.env,
       shell: plan.shell,
       stdio: ['pipe', 'pipe', 'pipe'],

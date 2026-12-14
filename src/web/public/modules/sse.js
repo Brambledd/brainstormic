@@ -2,7 +2,7 @@ import { restoreSessionDraft, saveSessionDraft, updatePrimaryButton } from './co
 import { renderDecisionLedger, renderNodesAndInspector, renderSessionList } from './inspector.js';
 import { minimap } from './minimap.js';
 import { scrollController } from './scroll-controller.js';
-import { computeTokenSummary, el, pushTelemetry, state, toast } from './state.js';
+import { el, pushTelemetry, state, toast } from './state.js';
 import { renderStudioNodeList } from './studio.js';
 import {
   appendMessageCard,
@@ -23,8 +23,9 @@ import {
 } from './timeline.js';
 import { invalidateVisualCache } from './visuals.js';
 
-export function applyStateSync(snapshot) {
+export function applyStateSync(snapshot, patch = false) {
   const prevSessionId = state.sessionId;
+  const visualsChanged = patch && JSON.stringify(snapshot.config.agents) !== JSON.stringify(state.config?.agents);
   const sessionChanged = snapshot.sessionId !== prevSessionId;
   if (sessionChanged && prevSessionId) {
     scrollController.saveSessionPosition(prevSessionId);
@@ -35,6 +36,7 @@ export function applyStateSync(snapshot) {
   state.sessionTitle = snapshot.sessionTitle || '新讨论室';
   state.cwd = snapshot.cwd;
   state.isBusy = snapshot.isBusy;
+  state.strictBlind = Boolean(snapshot.strictBlind);
   state.activeProtocol = snapshot.activeProtocol || null;
   state.pinnedBrief = snapshot.pinnedBrief || '';
   state.decisionLedger = snapshot.decisionLedger || null;
@@ -46,14 +48,8 @@ export function applyStateSync(snapshot) {
   state.pendingTargets = snapshot.pendingTargets || [];
   invalidateVisualCache();
 
-  if (Array.isArray(snapshot.tokenBreakdown)) {
-    state.tokenBreakdown = snapshot.tokenBreakdown;
-    state.totalTokens = snapshot.totalTokens || 0;
-  } else {
-    const computed = computeTokenSummary(state.messages);
-    state.tokenBreakdown = computed.byModel;
-    state.totalTokens = computed.totalTokens;
-  }
+  state.tokenBreakdown = snapshot.tokenBreakdown || [];
+  state.totalTokens = snapshot.totalTokens || 0;
 
   hydrateActiveTurns(snapshot.activeTurns);
 
@@ -64,10 +60,12 @@ export function applyStateSync(snapshot) {
     restoreSessionDraft(snapshot.sessionId);
     renderTimelineFull();
     scrollController.restoreSessionPosition(snapshot.sessionId);
-  } else {
+  } else if (!patch) {
     for (const m of state.messages) {
       appendMessageCard(m, true);
     }
+    refreshRenderedCardVisuals();
+  } else if (visualsChanged) {
     refreshRenderedCardVisuals();
   }
   renderHeaderAndConsole();
@@ -84,11 +82,16 @@ export function applyStateSync(snapshot) {
 
 export function handleWireEvent(ev) {
   switch (ev.type) {
+    case 'state_patch':
+      applyStateSync({ ...ev.state, messages: state.messages }, true);
+      break;
+
     case 'state_sync':
       applyStateSync(ev.state);
       break;
 
     case 'message':
+      if (ev.message.seq <= (state.messages.at(-1)?.seq ?? 0)) break;
       state.messages.push(ev.message);
       if (ev.message.role === 'user') {
         state.lastWaveAgents.clear();
@@ -96,9 +99,10 @@ export function handleWireEvent(ev) {
         state.pingPongHit = false;
       } else if (ev.message.role === 'agent') {
         state.lastWaveAgents.add(ev.message.senderId);
-        const computed = computeTokenSummary(state.messages);
-        state.tokenBreakdown = computed.byModel;
-        state.totalTokens = computed.totalTokens;
+        if (ev.tokens) {
+          state.tokenBreakdown = ev.tokens.byModel;
+          state.totalTokens = ev.tokens.totalTokens;
+        }
         renderHeaderAndConsole();
       }
       appendMessageCard(ev.message, true);
@@ -198,11 +202,13 @@ export function handleWireEvent(ev) {
       break;
 
     case 'phase_change':
+      state.strictBlind = Boolean(ev.strictBlind);
       appendPhaseBanner(ev.detail, ev.phase);
       pushTelemetry(ev.detail, 'phase');
       break;
 
     case 'protocol_state':
+      if (!ev.protocol) state.strictBlind = false;
       state.activeProtocol = ev.protocol || null;
       renderHeaderAndConsole();
       renderNodesAndInspector();
@@ -263,7 +269,7 @@ export function handleWireEvent(ev) {
     }
 
     case 'inbox_status': {
-      const stateLabel =
+      const stateLabel = ev.deliveryState === 'delivery_unknown' ? '投递结果不明，请核对后决定是否补发' :
         ev.deliveryState === 'followup_started'
           ? '🔄 正在接力处理未读消息'
           : ev.deliveryState === 'turn_completed'
@@ -282,7 +288,7 @@ export function handleWireEvent(ev) {
 }
 
 export function connectSse() {
-  const es = new EventSource('/api/events');
+  const es = new EventSource('/api/events?compact=1');
   es.onopen = () => {
     el.sseLed.className = 'led led-green';
   };
@@ -292,6 +298,12 @@ export function connectSse() {
   es.onmessage = (msg) => {
     try {
       const ev = JSON.parse(msg.data);
+      if (ev.type === 'state_patch' && (ev.state.sessionId !== state.sessionId ||
+          ev.count !== state.messages.length || ev.lastId !== state.messages.at(-1)?.id)) {
+        es.close();
+        connectSse();
+        return;
+      }
       handleWireEvent(ev);
     } catch {
       // ignore keepalive

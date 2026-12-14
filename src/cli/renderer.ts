@@ -11,6 +11,7 @@ interface ActiveTurnTrack {
   inThinking: boolean;
   lastTool?: string;
   streamedLive: boolean;
+  streamedChars: number;
 }
 
 /**
@@ -20,6 +21,8 @@ interface ActiveTurnTrack {
  *   without garbling stdout, then prints each agent's response cleanly upon completion.
  */
 export class TerminalRenderer {
+  constructor(private readonly editing: () => boolean = () => false) {}
+
   private readonly activeTurns = new Map<string, ActiveTurnTrack>();
   private liveStreamAgentId: string | null = null;
   private statusLinePrinted = false;
@@ -33,7 +36,7 @@ export class TerminalRenderer {
   }
 
   private renderProgressBar(): void {
-    if (this.activeTurns.size === 0 || this.liveStreamAgentId !== null) return;
+    if (this.editing() || this.activeTurns.size === 0 || this.liveStreamAgentId !== null) return;
     const parts: string[] = [];
     for (const track of this.activeTurns.values()) {
       const detail = track.lastTool
@@ -53,6 +56,8 @@ export class TerminalRenderer {
   }
 
   handleEvent = (event: RoomEvent): void => {
+    // Preserve an in-progress readline draft. Print any unstreamed reply at turn_end.
+    if (this.editing()) this.liveStreamAgentId = null;
     switch (event.type) {
       case 'phase_change': {
         this.clearStatusLine();
@@ -101,6 +106,7 @@ export class TerminalRenderer {
           thinkingChars: 0,
           inThinking: false,
           streamedLive: false,
+          streamedChars: 0,
         };
         this.activeTurns.set(event.agentId, track);
 
@@ -110,7 +116,7 @@ export class TerminalRenderer {
           this.liveStreamAgentId = null;
         }
 
-        if (this.activeTurns.size === 1) {
+        if (this.activeTurns.size === 1 && !this.editing()) {
           this.clearStatusLine();
           const tagParts = [
             event.phase ? ansi.dim(`[${event.phase}]`) : '',
@@ -166,6 +172,7 @@ export class TerminalRenderer {
             process.stdout.write('\n\n');
           }
           process.stdout.write(event.text);
+          track.streamedChars += event.text.length;
         } else {
           this.renderProgressBar();
         }
@@ -191,10 +198,10 @@ export class TerminalRenderer {
           console.log(
             `${colorAgent(event.agentId, `⏹ ${event.agentName}`)} ${ansi.yellow('已取消')}`,
           );
-        } else if (event.status === 'completed' && !track?.streamedLive && event.message) {
+        } else if (event.status === 'completed' && event.message && (!track?.streamedLive || !wasLive)) {
           const phaseTag = track?.phase ? ` ${ansi.dim(`[${track.phase}]`)}` : '';
           console.log(`\n${colorAgent(event.agentId, `● ${event.agentName}`)}${phaseTag}`);
-          console.log(event.message.content);
+          console.log(event.message.content.slice(track?.streamedChars ?? 0));
         }
 
         if (this.activeTurns.size > 0) {
@@ -243,6 +250,7 @@ export class TerminalRenderer {
       }
 
       case 'message':
+        if (event.message.role === 'system') console.log(ansi.dim(event.message.content));
         break;
     }
   };

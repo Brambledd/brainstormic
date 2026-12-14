@@ -146,6 +146,8 @@ export class SessionStore {
   private readonly dir: string;
   private readonly indexPath: string;
   private readonly index = new Map<string, SessionIndexEntry>();
+  private readonly dirty = new Set<string>();
+  private scannedAt = -Infinity;
   private indexLoaded = false;
   private stats = { cacheHits: 0, incrementalReads: 0, fullReads: 0 };
 
@@ -366,7 +368,7 @@ export class SessionStore {
       '新讨论室';
     return {
       ...entry.meta,
-      updatedAt: entry.lastMessageTimestamp ?? entry.meta.updatedAt,
+      updatedAt: Math.max(entry.lastMessageTimestamp ?? 0, entry.meta.updatedAt),
       displayTitle,
       preview: entry.lastPreview ?? '尚无对话内容',
       messageCount: entry.messageCount,
@@ -379,42 +381,50 @@ export class SessionStore {
   }
 
   createSession(meta: SessionMeta): void {
+    if (!isSafeSessionId(meta.id)) throw new Error('无效的会话编号');
     this.ensureDir();
     this.ensureIndexLoaded();
     this.index.delete(meta.id);
+    this.dirty.add(meta.id);
     const entry: JournalEntry = { type: 'meta', meta };
     writeFileSync(this.getSessionPath(meta.id), `${JSON.stringify(entry)}\n`, 'utf-8');
   }
 
+  private append(id: string, entry: JournalEntry): void {
+    if (!isSafeSessionId(id)) throw new Error('无效的会话编号');
+    this.ensureDir();
+    const path = this.getSessionPath(id);
+    // Separate a crashed writer's incomplete tail without discarding forensic data.
+    const size = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
+    const separator = size && this.readRange(path, size - 1, 1)[0] !== 10 ? '\n' : '';
+    appendFileSync(path, separator + JSON.stringify(entry) + '\n', 'utf-8');
+    this.dirty.add(id);
+  }
+
   appendMeta(meta: SessionMeta): void {
-    this.ensureDir();
-    const entry: JournalEntry = { type: 'meta', meta };
-    appendFileSync(this.getSessionPath(meta.id), `${JSON.stringify(entry)}\n`, 'utf-8');
+    this.append(meta.id, { type: 'meta', meta });
   }
 
-  appendMessage(sessionId: string, message: Message): void {
-    this.ensureDir();
-    const entry: JournalEntry = { type: 'message', message };
-    appendFileSync(this.getSessionPath(sessionId), `${JSON.stringify(entry)}\n`, 'utf-8');
+  appendMessage(id: string, message: Message): void {
+    this.append(id, { type: 'message', message });
   }
 
-  saveAgentState(sessionId: string, agentId: string, state: AgentRuntimeState): void {
-    this.ensureDir();
-    const entry: JournalEntry = { type: 'agent_state', agentId, state };
-    appendFileSync(this.getSessionPath(sessionId), `${JSON.stringify(entry)}\n`, 'utf-8');
+  saveAgentState(id: string, agentId: string, state: AgentRuntimeState): void {
+    this.append(id, { type: 'agent_state', agentId, state });
   }
 
-  /** Append the current state of a turn. A later entry for the same `turn.id` supersedes earlier ones. */
-  appendTurn(sessionId: string, turn: TurnRecord): void {
-    this.ensureDir();
-    const entry: JournalEntry = { type: 'turn', turn };
-    appendFileSync(this.getSessionPath(sessionId), `${JSON.stringify(entry)}\n`, 'utf-8');
+  appendTurn(id: string, turn: TurnRecord): void {
+    this.append(id, { type: 'turn', turn });
   }
 
-  appendLedger(sessionId: string, ledger: DecisionLedger | null): void {
-    this.ensureDir();
-    const entry: JournalEntry = { type: 'ledger', ledger };
-    appendFileSync(this.getSessionPath(sessionId), `${JSON.stringify(entry)}\n`, 'utf-8');
+  appendLedger(id: string, ledger: DecisionLedger | null): void {
+    this.append(id, { type: 'ledger', ledger });
+  }
+
+  version(id: string): string | undefined {
+    if (!isSafeSessionId(id)) return;
+    const st = statSync(this.getSessionPath(id), { bigint: true, throwIfNoEntry: false });
+    if (st?.isFile()) return [st.ino, st.size, st.mtimeNs, st.ctimeNs].join('/');
   }
 
   loadSession(sessionId: string): SessionRecord | null {
@@ -458,8 +468,8 @@ export class SessionStore {
       }
     }
 
-    if (!meta) return null;
-    const updatedAt = messages[messages.length - 1]?.timestamp ?? meta.updatedAt;
+    if (!meta || meta.id !== sessionId) return null;
+    const updatedAt = Math.max(messages.at(-1)?.timestamp ?? 0, meta.updatedAt);
     return {
       meta: { ...meta, updatedAt },
       messages,
@@ -469,9 +479,21 @@ export class SessionStore {
     };
   }
 
-  listSessions(): SessionSummary[] {
+  // The Web view may briefly reuse the directory listing. Local edits are always refreshed.
+  listSessions(maxAgeMs = 0): SessionSummary[] {
     if (!existsSync(this.dir)) return [];
     this.ensureIndexLoaded();
+    if (maxAgeMs > 0 && performance.now() - this.scannedAt < maxAgeMs) {
+      for (const id of this.dirty) {
+        const path = this.getSessionPath(id);
+        const st = statSync(path, { throwIfNoEntry: false });
+        if (st?.isFile()) this.indexSessionFile(id, path, st.size, st.mtimeMs, st.ino);
+        else this.index.delete(id);
+      }
+      this.dirty.clear();
+      return [...this.index.values()].map(e => this.entryToSummary(e))
+        .filter((s): s is SessionSummary => !!s).sort((a, b) => b.updatedAt - a.updatedAt);
+    }
     const summaries: SessionSummary[] = [];
     const activeIds = new Set<string>();
     let indexChanged = false;
@@ -507,16 +529,23 @@ export class SessionStore {
       this.saveIndex();
     }
 
+    this.dirty.clear();
+    this.scannedAt = performance.now();
     summaries.sort((a, b) => b.updatedAt - a.updatedAt);
     return summaries;
   }
 
   renameSession(sessionId: string, newTitle: string): SessionMeta | null {
-    const record = this.loadSession(sessionId);
-    if (!record) return null;
+    if (!isSafeSessionId(sessionId)) return null;
+    this.ensureIndexLoaded();
+    const path = this.getSessionPath(sessionId);
+    const st = statSync(path, { throwIfNoEntry: false });
+    if (!st?.isFile()) return null;
+    const { entry } = this.indexSessionFile(sessionId, path, st.size, st.mtimeMs, st.ino);
+    if (entry.meta?.id !== sessionId) return null;
     const trimmed = newTitle.trim();
     const updatedMeta: SessionMeta = {
-      ...record.meta,
+      ...entry.meta,
       title: trimmed || undefined,
       titlePinned: Boolean(trimmed),
       updatedAt: Date.now(),
@@ -611,10 +640,12 @@ export function exportSessionMarkdown(record: SessionRecord): string {
   return lines.join('\n');
 }
 
-export function summarizeTokenBreakdown(messages: readonly Message[]): {
-  totalTokens: number;
-  byModel: ModelTokenBreakdown[];
-} {
+export function summarizeTokenBreakdown(messages: readonly Message[]) {
+  return createTokenSummary()(messages);
+}
+
+/** Each room owns an append-only message array. Recreate the accumulator on room swap. */
+export function createTokenSummary() {
   const buckets = new Map<
     string,
     {
@@ -637,77 +668,81 @@ export function summarizeTokenBreakdown(messages: readonly Message[]): {
 
   let totalTokens = 0;
 
-  for (const m of messages) {
-    if (m.role !== 'agent') continue;
-    const model = typeof m.meta?.model === 'string' && m.meta.model.trim() ? m.meta.model.trim() : undefined;
-    const avatar = typeof m.meta?.avatar === 'string' && m.meta.avatar.trim() ? m.meta.avatar.trim() : undefined;
-    const key = `${m.senderId}::${model ?? ''}`;
+  let offset = 0;
+  return (messages: readonly Message[]): {totalTokens: number; byModel: ModelTokenBreakdown[]} => {
+    for (; offset < messages.length; offset++) {
+      const m = messages[offset]!;
+      if (m.role !== 'agent') continue;
+      const model = typeof m.meta?.model === 'string' && m.meta.model.trim() ? m.meta.model.trim() : undefined;
+      const avatar = typeof m.meta?.avatar === 'string' && m.meta.avatar.trim() ? m.meta.avatar.trim() : undefined;
+      const key = `${m.senderId}::${model ?? ''}`;
 
-    let entry = buckets.get(key);
-    if (!entry) {
-      entry = {
-        key,
-        senderId: m.senderId,
-        senderName: m.senderName,
-        ...(avatar ? { avatar } : {}),
-        ...(model ? { model } : {}),
-        turns: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        thinkingTokens: 0,
-        totalTokens: 0,
-        durationMs: 0,
-        ttftSumMs: 0,
-        ttftCount: 0,
-        hasUsage: false,
-      };
-      buckets.set(key, entry);
-    }
-
-    entry.turns += 1;
-    if (typeof m.meta?.durationMs === 'number') {
-      entry.durationMs += m.meta.durationMs;
-    }
-    const diag = m.meta?.diagnostics as { ttftMs?: unknown } | undefined;
-    if (typeof diag?.ttftMs === 'number' && Number.isFinite(diag.ttftMs)) {
-      entry.ttftSumMs += diag.ttftMs;
-      entry.ttftCount += 1;
-    }
-
-    const u = m.meta?.usage as TokenUsage | undefined;
-    if (u) {
-      const inp = typeof u.inputTokens === 'number' ? u.inputTokens : 0;
-      const out = typeof u.outputTokens === 'number' ? u.outputTokens : 0;
-      const think = typeof u.thinkingTokens === 'number' ? u.thinkingTokens : 0;
-      const msgTotal = typeof u.totalTokens === 'number' ? u.totalTokens : inp + out;
-
-      if (inp > 0 || out > 0 || think > 0 || msgTotal > 0) {
-        entry.hasUsage = true;
+      let entry = buckets.get(key);
+      if (!entry) {
+        entry = {
+          key,
+          senderId: m.senderId,
+          senderName: m.senderName,
+          ...(avatar ? { avatar } : {}),
+          ...(model ? { model } : {}),
+          turns: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          totalTokens: 0,
+          durationMs: 0,
+          ttftSumMs: 0,
+          ttftCount: 0,
+          hasUsage: false,
+        };
+        buckets.set(key, entry);
       }
-      entry.inputTokens += inp;
-      entry.outputTokens += out;
-      entry.thinkingTokens += think;
-      entry.totalTokens += msgTotal;
-      totalTokens += msgTotal;
-    }
-  }
 
-  const byModel = [...buckets.values()]
-    .map((entry) => ({
-      key: entry.key,
-      senderId: entry.senderId,
-      senderName: entry.senderName,
-      ...(entry.avatar ? { avatar: entry.avatar } : {}),
-      ...(entry.model ? { model: entry.model } : {}),
-      turns: entry.turns,
-      inputTokens: entry.inputTokens,
-      outputTokens: entry.outputTokens,
-      thinkingTokens: entry.thinkingTokens,
-      totalTokens: entry.totalTokens,
-      durationMs: entry.durationMs,
-      ...(entry.ttftCount > 0 ? { avgTtftMs: Math.round(entry.ttftSumMs / entry.ttftCount) } : {}),
-      hasUsage: entry.hasUsage,
-    }))
-    .sort((a, b) => b.totalTokens - a.totalTokens || b.durationMs - a.durationMs || b.turns - a.turns);
-  return { totalTokens, byModel };
+      entry.turns += 1;
+      if (typeof m.meta?.durationMs === 'number') {
+        entry.durationMs += m.meta.durationMs;
+      }
+      const diag = m.meta?.diagnostics as { ttftMs?: unknown } | undefined;
+      if (typeof diag?.ttftMs === 'number' && Number.isFinite(diag.ttftMs)) {
+        entry.ttftSumMs += diag.ttftMs;
+        entry.ttftCount += 1;
+      }
+
+      const u = m.meta?.usage as TokenUsage | undefined;
+      if (u) {
+        const inp = typeof u.inputTokens === 'number' ? u.inputTokens : 0;
+        const out = typeof u.outputTokens === 'number' ? u.outputTokens : 0;
+        const think = typeof u.thinkingTokens === 'number' ? u.thinkingTokens : 0;
+        const msgTotal = typeof u.totalTokens === 'number' ? u.totalTokens : inp + out;
+
+        if (inp > 0 || out > 0 || think > 0 || msgTotal > 0) {
+          entry.hasUsage = true;
+        }
+        entry.inputTokens += inp;
+        entry.outputTokens += out;
+        entry.thinkingTokens += think;
+        entry.totalTokens += msgTotal;
+        totalTokens += msgTotal;
+      }
+    }
+
+    const byModel = [...buckets.values()]
+      .map((entry) => ({
+        key: entry.key,
+        senderId: entry.senderId,
+        senderName: entry.senderName,
+        ...(entry.avatar ? { avatar: entry.avatar } : {}),
+        ...(entry.model ? { model: entry.model } : {}),
+        turns: entry.turns,
+        inputTokens: entry.inputTokens,
+        outputTokens: entry.outputTokens,
+        thinkingTokens: entry.thinkingTokens,
+        totalTokens: entry.totalTokens,
+        durationMs: entry.durationMs,
+        ...(entry.ttftCount > 0 ? { avgTtftMs: Math.round(entry.ttftSumMs / entry.ttftCount) } : {}),
+        hasUsage: entry.hasUsage,
+      }))
+      .sort((a, b) => b.totalTokens - a.totalTokens || b.durationMs - a.durationMs || b.turns - a.turns);
+    return { totalTokens, byModel };
+  };
 }

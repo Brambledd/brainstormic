@@ -228,6 +228,13 @@ ${ansi.bold(ansi.cyan('╰──────────────────
   ${ansi.dim('按 Ctrl+C 停止 Web 服务')}
 `);
 
+    if (handle.issueLoginCode) {
+      const issue = handle.issueLoginCode;
+      const printCode = () => console.log('一次性登录码（仅交给可信用户）：' + issue());
+      console.log(ansi.yellow('非回环监听。HTTP 未加密，请通过受信任的加密通道访问。按回车可生成新登录码。'));
+      printCode();
+      if (process.stdin.isTTY) process.stdin.on('data', printCode);
+    }
     const shutdown = () => {
       console.log(ansi.dim('\n正在关闭 Brainstormic Web 服务...'));
       void handle.close().finally(() => process.exit(0));

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -613,3 +613,103 @@ it('blocks stale card retries and unsupported protocol rosters before recording 
   await expect(room.continuePendingTargets(['claude'])).rejects.toThrow();
   expect(a.requests).toHaveLength(2);
 });
+
+describe('blind phase boundaries', () => {
+  function setup() {
+    const a = new ScriptedAdapter('claude', () => ({ reply: 'first' }));
+    const b = new ScriptedAdapter('codex', (_, n) => n === 1 ? { delayMs: 100 } : {});
+    const c = new ScriptedAdapter('gemini', () => ({}), undefined, { supportsReadOnly: false });
+    const config = configWith('full', ['claude', 'codex', 'gemini']);
+    config.agents.forEach(agent => agent.enabled = true);
+    const room = new BrainstormRoom({cwd:process.cwd(), config, adapters:new Map([a,b,c].map(x=>[x.kind,x]))});
+    return {room,a,b,c};
+  }
+  it('blocks strict asides and quotes before admission and discloses direct human notes', async () => {
+    const {room,a} = setup();
+    const rt = room.runRoundtable('topic',{strict:true});
+    await sleep(20);
+    try {
+      expect(() => room.acceptUserMessage('@claude report')).toThrow(/严格/);
+      expect(() => room.acceptUserMessage('@codex read', {quote:{excerpt:'first'}})).toThrow(/严格/);
+      await room.dispatchUserMessage('@codex note');
+    } finally { await rt; }
+    expect(a.prompts.join('')).not.toContain('report');
+    expect(room.getMessages().some(m => m.role === 'system' && m.content.includes('介入'))).toBe(true);
+  });
+  it('rejects incapable asides before mutation and persists the aside slot', async () => {
+    const {room,c} = setup();
+    const rt = room.runRoundtable('topic');
+    await sleep(20);
+    try {
+      expect(() => room.acceptUserMessage('@gemini unsafe')).toThrow(/只读/);
+      await room.dispatchUserMessage('@claude side');
+    } finally { await rt; }
+    expect(c.requests).toHaveLength(0);
+    expect(room.getMessages().find(m => m.phase === 'roundtable:aside' && m.role === 'agent')?.meta?.sessionSlot).toBe('aside');
+  });
+  it('rejects invalid round counts before recording a topic', async () => {
+    const {room} = setup();
+    for (const crossRounds of [NaN, 1.5, 0, 3]) await expect(room.runRoundtable('x',{crossRounds})).rejects.toThrow();
+    expect(room.getMessages()).toHaveLength(0);
+  });
+});
+
+it('separates truncated tails, keeps sequence numbers and releases leases after journal errors', async () => {
+  const cwd = mkdtempSync(join(tmpdir(),'bs-fault-'));
+  try {
+    const store = new SessionStore(cwd);
+    const a = new ScriptedAdapter('claude', () => ({}));
+    const room = new BrainstormRoom({cwd,store,config:configWith('full',['claude']),adapters:new Map([['claude',a]])});
+    const append = store.appendMessage.bind(store);
+    store.appendMessage = () => { throw Error('disk full'); };
+    await expect(room.sendUserMessage('first')).rejects.toThrow('disk full');
+    expect(room.getMessages()).toHaveLength(0);
+    store.appendMessage = append;
+    appendFileSync(store.getSessionPath(room.sessionId), '{"type":');
+    const turn = store.appendTurn.bind(store);
+    store.appendTurn = (id,t) => {
+      if (t.status !== 'running') throw Error('terminal write');
+      turn(id,t);
+    };
+    await expect(room.sendUserMessage('second')).rejects.toThrow('terminal write');
+    expect(room.getBusyAgentIds()).toEqual([]);
+    store.appendTurn = turn;
+    await room.sendUserMessage('third');
+    expect(store.loadSession(room.sessionId)?.messages.map(m=>m.seq)).toEqual([1,2,3,4]);
+    expect(store.listSessions()[0]?.messageCount).toBe(4);
+  } finally { rmSync(cwd,{recursive:true,force:true}); }
+});
+
+it.each(['@claude @codex', '@codex @claude'])('merges a relay with pending inbox in either order %s', async mentions => {
+  const a = new ScriptedAdapter('claude', () => ({reply:'@codex review',delayMs:30}));
+  const b = new ScriptedAdapter('codex', (_, i) => i === 1 ? {delayMs:50} : {});
+  const room = new BrainstormRoom({cwd:process.cwd(),config:configWith('read-only',['claude','codex']),
+    adapters:new Map([['claude',a],['codex',b]])});
+  const running = room.sendUserMessage(mentions + ' start');
+  await room.dispatchUserMessage('@codex UNIQUE_NOTE');
+  await running;
+  expect(b.requests).toHaveLength(2);
+  expect(b.prompts[1]).toContain('尚未读取的补充消息');
+  expect(b.prompts[1]).toContain('UNIQUE_NOTE');
+});
+
+it('takes more lines while the terminal is waiting for a model and drains output on EOF', async () => {
+  const {execFile} = await import('node:child_process');
+  const code = [
+    "import {startRepl} from './src/cli/repl.ts';",
+    "import {BrainstormRoom} from './src/core/room.ts';",
+    "import {DEFAULT_CONFIG} from './src/core/config.ts';",
+    "const adapter = {async *invoke(req) { await new Promise(done=>setTimeout(done,80)); yield {type:'text_delta', text:'REPLY_'+req.agent.id}; }};",
+    "const room = new BrainstormRoom({cwd:process.cwd(),config:DEFAULT_CONFIG,adapters:new Map([['claude',adapter],['codex',adapter]])});",
+    "await startRepl(room,process.cwd());",
+    "console.log('FINAL_COUNT',room.getMessages().filter(m=>m.role==='agent').length);",
+  ].join('\n');
+  const out = await new Promise<string>((resolve,reject) => {
+    const child = execFile(process.execPath,['--import','tsx','--input-type=module','-e',code],
+      {windowsHide:true,timeout:8000},(err,stdout)=>err?reject(err):resolve(stdout));
+    child.stdin!.end('@claude start\n/urgent @claude note\n@codex concurrent\n');
+  });
+  expect(out).toContain('纸条已排队');
+  expect(out).toContain('REPLY_codex');
+  expect(out).toContain('FINAL_COUNT 3');
+},10000);
