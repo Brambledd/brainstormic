@@ -1,0 +1,1486 @@
+import { renderMarkdown } from '../markdown.js';
+import { minimap } from './minimap.js';
+import { scrollController } from './scroll-controller.js';
+import {
+  apiFetch,
+  copyToClipboard,
+  computePendingAgents,
+  el,
+  escapeAttr,
+  formatTime,
+  formatTokenCount,
+  getNodeAvatar,
+  getNodeColor,
+  PERM_META,
+  state,
+  toast,
+} from './state.js';
+import { resolveAgentDisplayName, resolveAgentHandle, resolveAgentVisual } from './visuals.js';
+
+let hooks = {
+  setComposerMode: () => {},
+  updatePrimaryButton: () => {},
+  renderNodesAndInspector: () => {},
+  insertIntoComposer: () => {},
+  setComposerQuote: () => {},
+};
+
+export function initTimeline(callbacks) {
+  hooks = { ...hooks, ...callbacks };
+
+  scrollController.init({
+    container: el.timelineScroll,
+    pillEl: el.unreadJumpPill,
+    onViewportChange: () => minimap.scheduleViewportUpdate(),
+  });
+
+  minimap.init({
+    railEl: el.minimapRail,
+    innerEl: el.minimapRailInner,
+    canvas: el.minimapCanvas,
+    viewportEl: el.minimapViewport,
+    tooltipEl: el.minimapTooltip,
+    liveDotsEl: el.minimapLiveDots,
+    scrollContainer: el.timelineScroll,
+    timelineEl: el.timeline,
+    onJumpToElement: (targetEl) => scrollController.scrollToElement(targetEl, { highlight: true }),
+    onJumpToLive: () => {
+      if (state.liveBayCompact) {
+        state.liveBayCompact = false;
+        try {
+          localStorage.setItem('bs.liveCompact', '0');
+        } catch {
+          // ignore
+        }
+        renderLiveBay();
+      }
+      scrollController.jumpToBottom(true);
+    },
+  });
+}
+
+export function renderHeaderAndConsole() {
+  if (!state.config) return;
+  el.btnSessionTitle.textContent = state.sessionTitle || '新讨论室';
+  if (el.btnCopySessionId) {
+    if (state.sessionId) {
+      el.btnCopySessionId.textContent = `#${state.sessionId.slice(-6)}`;
+      el.btnCopySessionId.title = `点击复制完整 Session ID: ${state.sessionId}`;
+      el.btnCopySessionId.classList.remove('hidden');
+    } else {
+      el.btnCopySessionId.classList.add('hidden');
+    }
+  }
+  el.cwdDisplay.textContent = state.cwd;
+
+  const busy = state.isBusy || state.activeTurns.size > 0;
+  el.stateLabel.textContent = busy
+    ? state.activeTurns.size > 1
+      ? `PARALLEL ×${state.activeTurns.size}`
+      : 'THINKING'
+    : 'STANDBY';
+
+  const tok = state.totalTokens || 0;
+  el.tokenLabel.textContent = formatTokenCount(tok) + ' TOK';
+  if (el.btnTokenBreakdown) {
+    el.btnTokenBreakdown.title = `本会话累计 ${tok.toLocaleString()} tokens（点击展开各模型消耗明细）`;
+  }
+  if (state.tokenPopoverOpen) {
+    renderTokenPopover();
+  }
+
+  const permMode = state.config.permissionMode || (state.config.allowEdit ? 'edit' : 'read-only');
+  const pMeta = PERM_META[permMode] || PERM_META['read-only'];
+  el.permTriggerLabel.textContent = pMeta.label;
+  el.btnPermTrigger.className = `foot-btn ${pMeta.cls}`.trim();
+
+  const hasBrief = Boolean(state.pinnedBrief && state.pinnedBrief.trim());
+  el.briefStrip.classList.toggle('hidden', !hasBrief || state.composerMode !== 'free');
+  el.briefStripText.textContent = state.pinnedBrief || '';
+  el.btnBriefTrigger.classList.toggle('lit', hasBrief);
+
+  if (el.cfgPreset && Array.isArray(state.presets) && !el.presetsPopulated) {
+    el.cfgPreset.innerHTML = '';
+    for (const p of state.presets) {
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = `${p.name} — ${p.description}`;
+      el.cfgPreset.appendChild(o);
+    }
+    el.presetsPopulated = true;
+  }
+  el.cfgFallback.value = state.config.fallbackTarget;
+  el.cfgHops.value = String(state.config.maxAutoHops);
+  el.cfgHopsVal.textContent = String(state.config.maxAutoHops);
+
+  hooks.updatePrimaryButton();
+}
+
+export function renderEmptyState() {
+  const enabled = (state.config?.agents || []).filter((a) => a.enabled);
+  const firstHandle = enabled[0] ? resolveAgentHandle(enabled[0].id) : '@all';
+  const secondHandle = enabled[1] ? resolveAgentHandle(enabled[1].id) : '';
+  const passSample = secondHandle
+    ? `${firstHandle} 提出方案，行首 ${secondHandle} 请它挑刺`
+    : `${firstHandle} 分析当前问题并给出建议`;
+  const passTemplate = secondHandle
+    ? `${firstHandle} 请分析本项目的核心瓶颈，并在行首 ${secondHandle} 请队友挑刺补充`
+    : `${firstHandle} 请分析本项目的核心瓶颈并给出建议`;
+
+  el.timeline.innerHTML = `
+    <div class="empty-brief">
+      <div class="brief-kicker">COMPOSER-FIRST // MULTI-AGENT WORKBENCH</div>
+      <div class="brief-title">把本地 AI CLI 拉进同一场脑暴</div>
+      <div class="brief-desc">
+        在下方输入框打 <code>@</code> 选择参会模型（行首 <code>@队友</code> 会自动接力传球），打 <code>/</code> 随时切换圆桌盲发、独立投票、背景约束或权限档位。
+      </div>
+      <div class="starter-grid">
+        <button type="button" class="starter-card" data-starter="pass">
+          <div class="starter-tag">01 // FREE PASS</div>
+          <div class="starter-label">双模型架构交锋</div>
+          <div class="starter-sample">${escapeAttr(passSample)}</div>
+        </button>
+        <button type="button" class="starter-card" data-starter="rt">
+          <div class="starter-tag">02 // RT-3</div>
+          <div class="starter-label">三阶段圆桌脑暴</div>
+          <div class="starter-sample">并行盲发防锚定 → 交叉质询 → 扇入综合</div>
+        </button>
+        <button type="button" class="starter-card" data-starter="vote">
+          <div class="starter-tag">03 // VOTE</div>
+          <div class="starter-label">多模型独立投票</div>
+          <div class="starter-sample">各自论证并打 [VOTE:选项]，自动计票</div>
+        </button>
+      </div>
+    </div>
+  `;
+
+  el.timeline.querySelector('[data-starter="pass"]')?.addEventListener('click', () => {
+    hooks.setComposerMode('free');
+    if (!el.msgInput.value.trim()) {
+      el.msgInput.value = passTemplate;
+      hooks.insertIntoComposer('', { focus: true });
+    } else {
+      hooks.insertIntoComposer(firstHandle, { focus: true });
+    }
+  });
+  el.timeline.querySelector('[data-starter="rt"]')?.addEventListener('click', () => hooks.setComposerMode('roundtable'));
+  el.timeline.querySelector('[data-starter="vote"]')?.addEventListener('click', () => hooks.setComposerMode('vote'));
+}
+
+function getMilestonePhaseBanner(phase) {
+  if (!phase) return null;
+  if (phase === 'roundtable:topic') return '圆桌脑暴开始 · 三阶段协同';
+  if (phase.startsWith('阶段1·')) return '阶段 1/3：独立盲发思考（互不可见，防锚定）';
+  if (phase.startsWith('阶段2·')) return `阶段 2/3：${phase.replace(/^阶段2·/, '')}`;
+  if (phase.startsWith('阶段3·')) return `阶段 3/3：${phase.replace(/^阶段3·/, '')}`;
+  if (phase === 'vote:call') return '独立投票表决 · 并行论证';
+  return null;
+}
+
+function buildVoteCardElement(result, msgSeq = null) {
+  const card = document.createElement('div');
+  card.className = 'vote-card';
+  if (msgSeq != null) {
+    card.dataset.msgSeq = String(msgSeq);
+    card.dataset.senderId = 'system';
+  }
+  const validTotal = Object.values(result.tally || {}).reduce((a, b) => a + b, 0);
+  const denom = validTotal || 1;
+  const totalParticipants = result.totalParticipants;
+  const failedVoters = result.failedVoters || [];
+  const invalidVoters = result.invalidVoters || [];
+  const sorted = [...(result.options || [])].sort((a, b) => (result.tally?.[b] || 0) - (result.tally?.[a] || 0));
+  const rowsHtml = sorted
+    .map((opt) => {
+      const count = result.tally?.[opt] || 0;
+      const pct = validTotal > 0 ? Math.round((count / denom) * 100) : 0;
+      const overallPct = totalParticipants > 0 ? Math.round((count / totalParticipants) * 100) : null;
+      const voters = Object.entries(result.votes || {})
+        .filter(([, v]) => v.option === opt)
+        .map(([name]) => name);
+      const pctLabel =
+        overallPct !== null && failedVoters.length + invalidVoters.length > 0
+          ? `${count} 票 (有效 ${pct}% · 全体 ${overallPct}%)`
+          : `${count} 票 (${pct}%)`;
+      return `
+        <div class="vote-row">
+          <div class="vote-row-top"><span>${escapeAttr(opt)}</span><span>${pctLabel}</span></div>
+          <div class="vote-track"><div class="vote-fill" style="width:${pct}%"></div></div>
+          <div class="vote-voters">${voters.length ? `投票者：${escapeAttr(voters.join(', '))}` : '暂无票'}</div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const metaParts = [];
+  if (totalParticipants !== undefined) {
+    metaParts.push(`参与 ${totalParticipants} · 有效投票 ${validTotal} · 失败 ${failedVoters.length}`);
+  } else {
+    metaParts.push(`有效投票 ${validTotal}`);
+  }
+  if (invalidVoters.length > 0) {
+    metaParts.push(`未解析: ${invalidVoters.join(', ')}`);
+  }
+  if (failedVoters.length > 0) {
+    metaParts.push(`缺席: ${failedVoters.map((f) => f.displayName || f.agentName).join(', ')}`);
+  }
+  const metaHtml = metaParts.length > 0 ? `<div class="vote-voters">${escapeAttr(metaParts.join(' | '))}</div>` : '';
+
+  card.innerHTML = `<div class="vote-title">BALLOT TALLY // ${escapeAttr(result.question)}</div>${rowsHtml}${metaHtml}`;
+  return card;
+}
+
+export function appendMessageCard(msg, scroll = true) {
+  if (state.renderedMessageIds.has(msg.id)) return;
+  state.renderedMessageIds.add(msg.id);
+
+  const brief = el.timeline.querySelector('.empty-brief');
+  if (brief) brief.remove();
+
+  // Derive deterministic phase separators from persisted msg.phase
+  const bannerLabel = getMilestonePhaseBanner(msg.phase);
+  if (bannerLabel && msg.phase !== state.lastRenderedPhase) {
+    // Replace any trailing ephemeral live phase banner so we don't duplicate
+    const lastChild = el.timeline.lastElementChild;
+    if (lastChild?.classList.contains('phase-banner') && lastChild.dataset.livePhase === '1') {
+      lastChild.remove();
+    }
+    const banner = document.createElement('div');
+    banner.className = 'phase-banner';
+    banner.dataset.phaseKey = msg.phase;
+    banner.textContent = `▸ ${bannerLabel}`;
+    el.timeline.appendChild(banner);
+    state.lastRenderedPhase = msg.phase;
+  } else if (msg.phase && msg.phase !== 'roundtable:aside') {
+    state.lastRenderedPhase = msg.phase;
+  }
+
+  // Unified Vote Result rendering (eliminates live double-card & preserves chart after reload)
+  if (msg.phase === 'vote:result' && msg.meta?.voteResult) {
+    const voteCard = buildVoteCardElement(msg.meta.voteResult, msg.seq);
+    el.timeline.appendChild(voteCard);
+    if (scroll) {
+      scrollController.onContentAppended({ isMessage: true, senderId: 'system' });
+    }
+    return;
+  }
+
+  const card = document.createElement('article');
+  card.dataset.msgSeq = String(msg.seq);
+  card.dataset.senderId = msg.senderId || '';
+  const isAsideMsg = msg.phase === 'roundtable:aside' || Boolean(msg.meta?.aside);
+  const turnStatus = msg.meta?.status;
+  const statusCls = turnStatus === 'failed' ? ' status-failed' : turnStatus === 'canceled' ? ' status-canceled' : '';
+  const asideCls = isAsideMsg ? ' is-aside' : '';
+  card.className = `msg-card role-${msg.role}${statusCls}${asideCls}`;
+
+  const visual = resolveAgentVisual(msg.senderId, {
+    senderName: msg.senderName,
+    avatar: msg.meta?.avatar,
+  });
+  card.style.setProperty('--node-color', visual.color);
+
+  const seqText = `SEQ #${String(msg.seq).padStart(3, '0')}`;
+  const avatar = msg.role === 'agent' ? getNodeAvatar(msg.senderId, msg.meta?.avatar) : '';
+  const avatarHtml = avatar ? `<span class="msg-avatar" style="font-size:13px;line-height:1">${escapeAttr(avatar)}</span>` : '';
+  const modelBadge = msg.meta?.model ? `<span class="msg-badge">${escapeAttr(msg.meta.model)}</span>` : '';
+  const statusBadge =
+    turnStatus === 'failed'
+      ? '<span class="msg-badge badge-fail">FAILED</span>'
+      : turnStatus === 'canceled'
+        ? '<span class="msg-badge badge-cancel">CANCELED</span>'
+        : '';
+  const phaseBadge = isAsideMsg
+    ? '<span class="msg-badge badge-aside">旁路协作</span>'
+    : msg.phase
+      ? `<span class="msg-badge">${escapeAttr(msg.phase)}</span>`
+      : '';
+  const inboxDelivery = msg.meta?.delivery === 'inbox' || msg.meta?.delivery === 'mixed';
+  const inboxBadgeHtml = inboxDelivery
+    ? `<span class="msg-badge badge-inbox-pending" data-inbox-badge="1">📤 已投递步间信箱</span>`
+    : '';
+  const targetBadge =
+    msg.targets && msg.targets.length > 0
+      ? `<span class="msg-badge" data-target-badge="1">→ ${msg.targets.map((t) => escapeAttr(resolveAgentHandle(t))).join(' ')}</span>`
+      : '';
+
+  const durationMs = msg.meta?.durationMs;
+  const usage = msg.meta?.usage;
+  const diag = msg.meta?.diagnostics;
+  const telemParts = [];
+  if (diag?.timing?.firstActivityMs != null) {
+    telemParts.push(`首次活动 ${(diag.timing.firstActivityMs / 1000).toFixed(1)}s`);
+  } else if (typeof diag?.ttftMs === 'number') telemParts.push(`TTFT ${(diag.ttftMs / 1000).toFixed(2)}s`);
+  if (typeof durationMs === 'number') telemParts.push(`${(durationMs / 1000).toFixed(1)}s`);
+  if (usage?.totalTokens) {
+    telemParts.push(
+      usage.totalTokens >= 1000 ? `${(usage.totalTokens / 1000).toFixed(1)}k tok` : `${usage.totalTokens} tok`,
+    );
+  }
+  const telemHtml = telemParts.length > 0 ? `<span class="msg-telemetry">${telemParts.join(' · ')}</span>` : '';
+
+  const isLongCard =
+    msg.role !== 'user' && (msg.content.length > 480 || msg.content.split('\n').length > 14);
+  const collapseBtnHtml = isLongCard
+    ? `<button type="button" class="msg-collapse-btn" title="折叠或展开长回复">▾ 收起</button>`
+    : '';
+
+  const quoteData = msg.meta?.quote;
+  const quoteHtml =
+    quoteData && quoteData.excerpt
+      ? `<div class="msg-quote-block"><span class="msg-quote-ref">↩ 引用${quoteData.senderName ? ` ${escapeAttr(quoteData.senderName)}` : ''}${quoteData.seq != null ? ` #${String(quoteData.seq).padStart(3, '0')}` : ''}</span><span class="msg-quote-text">「${escapeAttr(quoteData.excerpt)}」</span></div>`
+      : '';
+
+  const proc = msg.meta?.process;
+  let processHtml = '';
+  if (proc && (proc.thinking || proc.thinkingTokens || (proc.steps && proc.steps.length > 0))) {
+    const kindLabel =
+      proc.thinkingChannel === 'reasoning_summary'
+        ? 'REASONING SUMMARY'
+        : proc.thinking
+          ? 'THINKING'
+          : 'ACTIVITY';
+    const summaryBits = [];
+    if (proc.thinking) summaryBits.push(`${proc.thinking.length} 字`);
+    if (proc.thinkingTokens) summaryBits.push(`${proc.thinkingTokens} thinking tok`);
+    if (proc.steps && proc.steps.length > 0) {
+      const names = [...new Set(proc.steps.map((s) => s.name))].slice(0, 4).join(', ');
+      summaryBits.push(`${proc.steps.length} 次工具调用 (${names})`);
+    }
+    const stepsHtml =
+      proc.steps && proc.steps.length > 0
+        ? `<div class="process-steps">${proc.steps
+            .map((s) => {
+              const safeName = escapeAttr(s.name);
+              const safeArg = s.summary ? `<span class="process-step-arg">${escapeAttr(s.summary)}</span>` : '';
+              return `<span class="process-step-chip"><span class="process-step-name">${safeName}</span>${safeArg}</span>`;
+            })
+            .join('')}</div>`
+        : '';
+    const thinkingHtml = proc.thinking
+      ? `<div class="process-thinking"><div class="md-body">${renderMarkdown(proc.thinking)}</div></div>`
+      : '';
+
+    processHtml = `
+      <div class="process-block">
+        <button type="button" class="process-head">
+          <span class="process-head-left">
+            <span class="process-arrow">▸</span>
+            <span class="process-kind">${kindLabel}</span>
+            <span class="process-summary">${escapeAttr(summaryBits.join(' · '))}</span>
+          </span>
+          <span class="process-summary">点击展开</span>
+        </button>
+        <div class="process-body">${stepsHtml}${thinkingHtml}</div>
+      </div>
+    `;
+  }
+
+  const isIncompleteTurn = turnStatus === 'failed' || turnStatus === 'canceled';
+  const hoverBarHtml =
+    msg.role === 'agent'
+      ? `
+        <div class="msg-hover-bar">
+          ${isIncompleteTurn ? `<button type="button" class="hover-act hover-act-retry" data-hover="retry">▶ 让 ${escapeAttr(visual.name)} 继续 / 重试</button>` : ''}
+          <button type="button" class="hover-act" data-hover="challenge">让队友反驳</button>
+          <button type="button" class="hover-act" data-hover="followup">追问</button>
+          <button type="button" class="hover-act" data-hover="pin">钉为约束</button>
+          <button type="button" class="hover-act" data-hover="copy">复制</button>
+          ${diag ? '<button type="button" class="hover-act" data-hover="trace">TRACE</button>' : ''}
+        </div>
+      `
+      : '';
+
+  card.innerHTML = `
+    <div class="msg-head">
+      <div class="msg-head-left">
+        <span class="msg-seq">${seqText}</span>
+        ${avatarHtml}
+        <span class="msg-sender">${escapeAttr(visual.name.toUpperCase())}</span>
+        ${modelBadge}
+        ${statusBadge}
+        ${phaseBadge}
+        ${targetBadge}
+        ${inboxBadgeHtml}
+      </div>
+      <div class="msg-head-right">
+        ${telemHtml}
+        <span class="msg-time">${formatTime(msg.timestamp)}</span>
+        ${collapseBtnHtml}
+      </div>
+    </div>
+    ${quoteHtml}
+    ${processHtml}
+    <div class="md-body">${renderMarkdown(msg.content)}</div>
+    ${isLongCard ? '<button type="button" class="msg-expand-footer hidden">展开完整内容 ▾</button>' : ''}
+    ${hoverBarHtml}
+  `;
+
+  const collapseBtn = card.querySelector('.msg-collapse-btn');
+  const expandFooter = card.querySelector('.msg-expand-footer');
+  const toggleCollapse = () => {
+    scrollController.preserveAnchor(() => {
+      const collapsed = card.classList.toggle('msg-collapsed');
+      if (collapseBtn) collapseBtn.textContent = collapsed ? '▸ 展开' : '▾ 收起';
+      if (expandFooter) expandFooter.classList.toggle('hidden', !collapsed);
+    });
+    minimap.scheduleRefresh();
+  };
+  collapseBtn?.addEventListener('click', toggleCollapse);
+  expandFooter?.addEventListener('click', toggleCollapse);
+
+  const procHead = card.querySelector('.process-head');
+  if (procHead) {
+    procHead.addEventListener('click', () => {
+      const block = procHead.closest('.process-block');
+      if (!block) return;
+      scrollController.preserveAnchor(() => {
+        const isOpen = block.classList.toggle('open');
+        const hint = procHead.querySelectorAll('.process-summary')[1];
+        if (hint) hint.textContent = isOpen ? '收起' : '点击展开';
+      });
+      minimap.scheduleRefresh();
+    });
+  }
+
+  if (msg.role === 'agent') {
+    const hoverBar = card.querySelector('.msg-hover-bar');
+    let tracePanel = null;
+    let challengeMenu = null;
+
+    const closeChallengeMenu = () => {
+      if (challengeMenu) {
+        challengeMenu.remove();
+        challengeMenu = null;
+        card.classList.remove('menu-open');
+      }
+    };
+
+    const buildQuotePayload = () => {
+      const v = resolveAgentVisual(msg.senderId, { senderName: msg.senderName, avatar: msg.meta?.avatar });
+      const excerpt = msg.content.replace(/\s+/g, ' ').trim().slice(0, 120);
+      return {
+        seq: msg.seq,
+        senderId: msg.senderId,
+        senderName: v.name,
+        color: v.color,
+        excerpt,
+      };
+    };
+
+    hoverBar?.querySelector('[data-hover="challenge"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (challengeMenu) {
+        closeChallengeMenu();
+        return;
+      }
+      const others = (state.config?.agents || []).filter((a) => a.enabled && a.id !== msg.senderId);
+      if (others.length === 0) {
+        toast('没有其他启用的节点可反驳', 'error');
+        return;
+      }
+      challengeMenu = document.createElement('div');
+      challengeMenu.className = 'challenge-menu';
+      for (const peer of others) {
+        const peerVisual = resolveAgentVisual(peer.id);
+        const handle = peer.aliases?.[0] || `@${peer.id}`;
+        const optBtn = document.createElement('button');
+        optBtn.type = 'button';
+        optBtn.className = 'challenge-opt';
+        optBtn.innerHTML = `<span class="led led-green" style="background:${peerVisual.color}"></span><span>请 ${escapeAttr(peerVisual.name)} (${escapeAttr(handle)}) 反驳</span>`;
+        optBtn.addEventListener('click', () => {
+          closeChallengeMenu();
+          hooks.setComposerMode('free');
+          hooks.setComposerQuote(buildQuotePayload());
+          if (!el.msgInput.value.trim()) {
+            hooks.insertIntoComposer(`${handle} 请针对以上观点提出反例、盲区或不同判断：`);
+          } else {
+            hooks.insertIntoComposer(handle);
+          }
+        });
+        challengeMenu.appendChild(optBtn);
+      }
+      hoverBar.appendChild(challengeMenu);
+      card.classList.add('menu-open');
+      const onceClose = () => {
+        closeChallengeMenu();
+        document.removeEventListener('click', onceClose);
+      };
+      setTimeout(() => document.addEventListener('click', onceClose), 0);
+    });
+
+    hoverBar?.querySelector('[data-hover="followup"]')?.addEventListener('click', () => {
+      const targetAgent = (state.config?.agents || []).find((a) => a.id === msg.senderId);
+      const handle = targetAgent?.aliases?.[0] || `@${msg.senderId}`;
+      hooks.setComposerMode('free');
+      hooks.setComposerQuote(buildQuotePayload());
+      hooks.insertIntoComposer(handle);
+    });
+
+    hoverBar?.querySelector('[data-hover="pin"]')?.addEventListener('click', async () => {
+      const firstLine = msg.content.split('\n').find((l) => l.trim()) || msg.content;
+      const excerpt = `[${visual.name}] ${firstLine.replace(/^#+\s*/, '').trim().slice(0, 140)}`;
+      const nextBrief = state.pinnedBrief ? `${state.pinnedBrief}\n${excerpt}` : excerpt;
+      try {
+        await apiFetch('/api/config', {
+          method: 'PATCH',
+          body: JSON.stringify({ pinnedBrief: nextBrief }),
+        });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+
+    const copyBtn = hoverBar?.querySelector('[data-hover="copy"]');
+    copyBtn?.addEventListener('click', () => {
+      void copyToClipboard(msg.content);
+      copyBtn.textContent = '已复制';
+      setTimeout(() => {
+        copyBtn.textContent = '复制';
+      }, 1200);
+    });
+
+    hoverBar?.querySelector('[data-hover="retry"]')?.addEventListener('click', async () => {
+      try {
+        await apiFetch('/api/continue', {
+          method: 'POST',
+          body: JSON.stringify({ agentIds: [msg.senderId], messageId: msg.id }),
+        });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+
+    const traceBtn = hoverBar?.querySelector('[data-hover="trace"]');
+    traceBtn?.addEventListener('click', () => {
+      if (tracePanel) {
+        scrollController.preserveAnchor(() => {
+          tracePanel.remove();
+          tracePanel = null;
+          traceBtn.classList.remove('open');
+        });
+        minimap.scheduleRefresh();
+        return;
+      }
+      tracePanel = document.createElement('pre');
+      tracePanel.className = 'trace-panel';
+      const ps = diag.promptSummary;
+      const t = diag.timing;
+      const ms = (value) => (value == null ? '—' : value + 'ms');
+      const effPerm = diag.effectivePermissionMode || diag.permissionMode || 'n/a';
+      const cfgPerm = diag.configuredPermissionMode;
+      const permLabel =
+        cfgPerm && cfgPerm !== effPerm
+          ? `${effPerm} (room: ${cfgPerm} · 只读参谋)`
+          : diag.hasWriteLease
+            ? `${effPerm} [写锁]`
+            : effPerm;
+      const lines = [
+        `CMD   : ${diag.command} ${(diag.args || []).join(' ')}`,
+        `PERM  : ${permLabel} | EXIT: ${diag.exitCode ?? 'n/a'} | ${typeof diag.ttftMs === 'number' ? `TTFT: ${diag.ttftMs}ms | ` : ''}TIME: ${diag.durationMs}ms`,
+        ...(t
+          ? [
+              `耗时  : 排队 ${ms(t.queueMs)} · 执行 ${ms(diag.durationMs)} · 合计 ${ms(t.totalMs)} · 调用 ${t.attempts} 次`,
+              `进程  : 首次启动 ${ms(t.spawnMs)} · 首事件 ${ms(t.firstEventMs)} · 首次活动 ${ms(t.firstActivityMs)}`,
+              `进度  : 首工具 ${ms(t.firstToolMs)} · 首正文 ${ms(t.firstTextMs)} · 最长无活动 ${ms(t.longestGapMs)}`,
+              `工具  : ${t.toolCount} 次 · 已配对 ${t.timedTools} 次 · 已知区间去重耗时 ${ms(t.toolWallMs)}`,
+            ]
+          : []),
+        ...(ps
+          ? [
+              `PROMPT: ${ps.scenario} | mode=${ps.contextMode} | session=${ps.sessionState}${ps.sessionIdPreview ? ` (${ps.sessionIdPreview})` : ''}`,
+              `WINDOW: ${ps.promptChars}/${ps.budgetChars} chars | msgs=${ps.includedMessages}/${ps.candidateMessages} (total ${ps.totalMessages}, drop ${ps.droppedMessages}, trunc ${ps.truncatedMessages}) | brief=${ps.hasPinnedBrief ? 'yes' : 'no'}`,
+            ]
+          : []),
+        ...(diag.toolsUsed?.length ? [`TOOLS : ${diag.toolsUsed.join(', ')}`] : []),
+        ...(msg.meta?.process?.steps || [])
+          .filter((s) => s.offsetMs != null)
+          .map((s) => `  +${ms(s.offsetMs)}  ${s.name}`),
+        ...(diag.stderr ? [`STDERR:\n${diag.stderr}`] : []),
+      ];
+      tracePanel.textContent = lines.join('\n');
+      scrollController.preserveAnchor(() => {
+        card.appendChild(tracePanel);
+        traceBtn.classList.add('open');
+      });
+      minimap.scheduleRefresh();
+    });
+  }
+
+  card.querySelectorAll('[data-copy-code]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = btn.getAttribute('data-copy-code');
+      const pre = card.querySelector(`pre[data-code-idx="${idx}"]`);
+      if (!pre) return;
+      navigator.clipboard?.writeText(pre.textContent || '');
+      btn.textContent = 'COPIED';
+      setTimeout(() => {
+        btn.textContent = 'COPY';
+      }, 1400);
+    });
+  });
+
+  el.timeline.appendChild(card);
+  if (scroll) {
+    scrollController.onContentAppended({
+      isMessage: true,
+      senderId: msg.senderId,
+      forceFollow: msg.role === 'user',
+    });
+  }
+}
+
+export function refreshRenderedCardVisuals() {
+  const msgBySeq = new Map();
+  for (const m of state.messages || []) {
+    msgBySeq.set(m.seq, m);
+  }
+  el.timeline.querySelectorAll('article.msg-card[data-msg-seq]').forEach((card) => {
+    const seq = Number(card.dataset.msgSeq);
+    const msg = msgBySeq.get(seq);
+    if (!msg) return;
+    const visual = resolveAgentVisual(msg.senderId, {
+      senderName: msg.senderName,
+      avatar: msg.meta?.avatar,
+    });
+    card.style.setProperty('--node-color', visual.color);
+    const senderEl = card.querySelector('.msg-sender');
+    if (senderEl) senderEl.textContent = visual.name.toUpperCase();
+    const targetBadge = card.querySelector('[data-target-badge]');
+    if (targetBadge && msg.targets?.length) {
+      targetBadge.textContent = `→ ${msg.targets.map((t) => resolveAgentHandle(t)).join(' ')}`;
+    }
+  });
+}
+
+export function appendRelayDivider(fromName, toIds, hop) {
+  const div = document.createElement('div');
+  div.className = 'relay-divider';
+  const targetsText = (toIds || []).map((id) => resolveAgentHandle(id)).join(' ');
+  div.textContent = `RELAY HOP #${hop} · ${fromName.toUpperCase()} ──▶ ${targetsText}`;
+  el.timeline.appendChild(div);
+  scrollController.onContentAppended({ isMessage: false });
+}
+
+export function appendPhaseBanner(detail, phaseKey = '') {
+  const brief = el.timeline.querySelector('.empty-brief');
+  if (brief) brief.remove();
+  const div = document.createElement('div');
+  div.className = 'phase-banner';
+  div.dataset.livePhase = '1';
+  if (phaseKey) div.dataset.phaseKey = phaseKey;
+  div.textContent = `▸ ${detail}`;
+  el.timeline.appendChild(div);
+  scrollController.onContentAppended({ isMessage: false });
+  minimap.scheduleRefresh();
+}
+
+export function appendVoteCard(result) {
+  const card = buildVoteCardElement(result);
+  el.timeline.appendChild(card);
+  scrollController.onContentAppended({ isMessage: true, senderId: 'system' });
+  minimap.scheduleRefresh();
+}
+
+export function renderTimelineFull() {
+  el.timeline.innerHTML = '';
+  state.renderedMessageIds.clear();
+  state.lastRenderedPhase = null;
+  if (!state.messages || state.messages.length === 0) {
+    renderEmptyState();
+    minimap.scheduleRefresh();
+    return;
+  }
+  for (const msg of state.messages) {
+    appendMessageCard(msg, false);
+  }
+  minimap.scheduleRefresh();
+}
+
+const liveCardRegistry = new Map();
+let liveBayRafId = null;
+let liveClock = null;
+
+function updateLiveClock() {
+  const now = Date.now();
+  for (const [id, entry] of liveCardRegistry) {
+    const turn = state.activeTurns.get(id);
+    if (!turn?.startedAt) continue;
+    const seconds = Math.max(0, Math.floor((now - turn.startedAt) / 1000));
+    const quiet = Math.max(0, Math.floor((now - (turn.lastActivityAt || turn.startedAt)) / 1000));
+    if (entry.clock) {
+      entry.clock.textContent =
+        `已运行 ${seconds}s · ${turn.steps.length} 次工具` + (quiet >= 15 ? ` · ${quiet}s 无新输出` : '');
+    }
+    if (entry.compactClock) {
+      entry.compactClock.textContent = `${seconds}s`;
+    }
+  }
+}
+
+export function scheduleLiveBayRender() {
+  if (liveBayRafId !== null) return;
+  liveBayRafId = requestAnimationFrame(() => {
+    liveBayRafId = null;
+    renderLiveBay();
+  });
+}
+
+const INBOX_BADGE_META = {
+  queued: { icon: '📤', label: '等待步间投递', cls: 'badge-inbox-pending' },
+  hook_emitted: { icon: '📬', label: 'Hook 已转交', cls: 'badge-inbox-delivered' },
+  fallback_pending: { icon: '⏳', label: '等待本轮结束后接力', cls: 'badge-inbox-pending' },
+  followup_started: { icon: '🔄', label: '正在接力处理', cls: 'badge-inbox-pending' },
+  turn_completed: { icon: '✅', label: '对应回合已完成', cls: 'badge-inbox-delivered' },
+};
+
+export function markInboxDeliveredOnCard(seqs, agentName, deliveryState = 'hook_emitted') {
+  if (!Array.isArray(seqs) || seqs.length === 0) return;
+  const meta = INBOX_BADGE_META[deliveryState] || INBOX_BADGE_META.hook_emitted;
+  for (const seq of seqs) {
+    const card = el.timeline.querySelector(`article[data-msg-seq="${seq}"]`);
+    if (!card) continue;
+    let badge = card.querySelector('[data-inbox-badge]');
+    if (!badge) {
+      const left = card.querySelector('.msg-head-left');
+      if (!left) continue;
+      badge = document.createElement('span');
+      badge.dataset.inboxBadge = '1';
+      left.appendChild(badge);
+    }
+    badge.className = `msg-badge ${meta.cls}`;
+    badge.textContent = `${meta.icon} ${agentName} ${meta.label}`;
+  }
+}
+
+function triggerWhisperForTurn(turn) {
+  const handle = resolveAgentHandle(turn.agentId);
+  hooks.setComposerMode('free');
+  hooks.insertIntoComposer(handle, { focus: true });
+}
+
+function getIdleEnabledAgents() {
+  return (state.config?.agents || []).filter((a) => a.enabled && !state.activeTurns.has(a.id));
+}
+
+function triggerAsideReviewForTurn(turn) {
+  const idle = getIdleEnabledAgents();
+  if (idle.length === 0) {
+    toast('当前没有空闲智能体可旁路评议');
+    return;
+  }
+  const idleHandle = resolveAgentHandle(idle[0].id);
+  const targetHandle = resolveAgentHandle(turn.agentId);
+  hooks.setComposerMode('free');
+  const cur = el.msgInput.value.trim();
+  el.msgInput.value = cur
+    ? `${idleHandle} 看看 ${targetHandle} 的实时进度：${cur}`
+    : `${idleHandle} 看看 ${targetHandle} 当前的思考进度有没有偏航或遗漏，必要时直接给它递纸条。`;
+  hooks.insertIntoComposer('', { focus: true });
+}
+
+async function triggerStopForTurn(turn) {
+  try {
+    if (!turn.turnId) return toast('回合信息尚未同步');
+    const result = await apiFetch('/api/stop', {
+      method: 'POST',
+      body: JSON.stringify({ agentId: turn.agentId, turnId: turn.turnId }),
+    });
+    if (!result.aborted) return toast('该回合已结束，未中止其他任务');
+    toast(`已发送单节点中止信号：${resolveAgentDisplayName(turn.agentId, turn.agentName)}`);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function createLiveCardDom(turn) {
+  const visual = resolveAgentVisual(turn.agentId, { senderName: turn.agentName });
+  const color = visual.color;
+  const card = document.createElement('div');
+  card.className = 'live-card';
+  card.style.setProperty('--node-color', color);
+  const subtitle = [turn.phase, turn.fromName ? `← ${turn.fromName}` : ''].filter(Boolean).join(' · ');
+
+  card.innerHTML = `
+    <div class="live-card-head">
+      <div class="live-card-title-wrap">
+        <span style="color:${color};font-weight:700">● ${escapeAttr(visual.name.toUpperCase())} <span style="color:var(--text-muted);font-weight:400">${escapeAttr(subtitle)}</span></span>
+        <span class="live-clock" style="color:var(--text-muted);font-size:11px"></span>
+        <span class="live-lease-tag hidden"></span>
+        <span class="live-inbox-tag hidden"></span>
+      </div>
+      <div class="live-card-actions">
+        <span class="live-tool-tag hidden"></span>
+        <button type="button" class="live-act-btn hidden" data-live-act="aside-review" title="让空闲节点实时审阅此圆桌成员进度并在需要时递纸条">👀 旁路评议</button>
+        <button type="button" class="live-act-btn" data-live-act="whisper" title="向此节点发送步间纸条（不打断）">💬 递纸条</button>
+        <button type="button" class="live-act-btn danger" data-live-act="stop" title="仅中止此节点，不影响其他正在运行的节点">■ 停</button>
+      </div>
+    </div>
+    <div class="live-thinking hidden">
+      <div class="live-thinking-label">
+        <span class="live-think-kind">THINKING PROCESS</span>
+        <span class="live-think-stat"></span>
+      </div>
+      <div class="live-thinking-text"></div>
+    </div>
+    <div class="live-card-body"><span class="live-body-text"></span><span class="cursor-block"></span></div>
+  `;
+
+  card.querySelector('[data-live-act="aside-review"]')?.addEventListener('click', () => triggerAsideReviewForTurn(turn));
+  card.querySelector('[data-live-act="whisper"]')?.addEventListener('click', () => triggerWhisperForTurn(turn));
+  card.querySelector('[data-live-act="stop"]')?.addEventListener('click', () => void triggerStopForTurn(turn));
+
+  const thinkWrap = card.querySelector('.live-thinking');
+  const bodyWrap = card.querySelector('.live-card-body');
+  scrollController.bindLiveScrollable(thinkWrap);
+  scrollController.bindLiveScrollable(bodyWrap);
+
+  return {
+    card,
+    turnId: turn.turnId,
+    leaseTag: card.querySelector('.live-lease-tag'),
+    inboxTag: card.querySelector('.live-inbox-tag'),
+    asideReviewBtn: card.querySelector('[data-live-act="aside-review"]'),
+    toolTag: card.querySelector('.live-tool-tag'),
+    thinkWrap,
+    thinkKind: card.querySelector('.live-think-kind'),
+    thinkStat: card.querySelector('.live-think-stat'),
+    thinkText: card.querySelector('.live-thinking-text'),
+    bodyWrap,
+    clock: card.querySelector('.live-clock'),
+    bodyText: card.querySelector('.live-body-text'),
+    compactClock: null,
+  };
+}
+
+function renderLiveCompactBar() {
+  if (!el.liveCompactBar) return;
+  el.liveCompactBar.innerHTML = '';
+  for (const turn of state.activeTurns.values()) {
+    const visual = resolveAgentVisual(turn.agentId, { senderName: turn.agentName });
+    const chip = document.createElement('div');
+    chip.className = 'live-compact-chip';
+    chip.style.setProperty('--node-color', visual.color);
+    const toolLabel = turn.tool ? ` · ${turn.tool}` : '';
+    chip.innerHTML = `
+      <span class="live-compact-dot" style="background:${visual.color}"></span>
+      <span class="live-compact-name">${escapeAttr(visual.name)}</span>
+      <span class="live-compact-clock">0s</span>
+      ${toolLabel ? `<span class="live-compact-tool">${escapeAttr(toolLabel)}</span>` : ''}
+      <button type="button" class="live-act-btn" data-act="whisper" title="递纸条">💬</button>
+      <button type="button" class="live-act-btn danger" data-act="stop" title="停止此节点">■</button>
+    `;
+    chip.querySelector('[data-act="whisper"]')?.addEventListener('click', () => triggerWhisperForTurn(turn));
+    chip.querySelector('[data-act="stop"]')?.addEventListener('click', () => void triggerStopForTurn(turn));
+    const entry = liveCardRegistry.get(turn.agentId);
+    if (entry) {
+      entry.compactClock = chip.querySelector('.live-compact-clock');
+    }
+    el.liveCompactBar.appendChild(chip);
+  }
+}
+
+export function renderLiveBay() {
+  const count = state.activeTurns.size;
+  if (count === 0) {
+    if (liveBayRafId !== null) {
+      cancelAnimationFrame(liveBayRafId);
+      liveBayRafId = null;
+    }
+    el.liveBay.classList.add('hidden');
+    el.liveBay.classList.remove('compact');
+    if (el.liveAsideBar) {
+      el.liveAsideBar.classList.add('hidden');
+      el.liveAsideBar.innerHTML = '';
+    }
+    el.liveGrid.innerHTML = '';
+    if (el.liveCompactBar) el.liveCompactBar.innerHTML = '';
+    liveCardRegistry.clear();
+    clearInterval(liveClock);
+    liveClock = null;
+    minimap.renderLiveIndicators();
+    return;
+  }
+
+  el.liveBay.classList.remove('hidden');
+  el.liveBay.classList.toggle('compact', state.liveBayCompact);
+  if (el.btnLiveCompact) {
+    el.btnLiveCompact.textContent = state.liveBayCompact ? '▴ 展开详情' : '▾ 紧凑模式';
+  }
+  el.liveCompactBar?.classList.toggle('hidden', !state.liveBayCompact);
+  el.liveGrid.classList.toggle('hidden', state.liveBayCompact);
+
+  el.liveBayTitle.textContent =
+    count > 1 ? `PARALLEL SIGNAL STREAM (${count} NODES ACTIVE)` : 'LIVE SIGNAL STREAM';
+
+  for (const [id, entry] of liveCardRegistry.entries()) {
+    if (state.activeTurns.get(id)?.turnId !== entry.turnId) {
+      entry.card.remove();
+      liveCardRegistry.delete(id);
+    }
+  }
+
+  const idleAsideAgents = state.activeProtocol === 'roundtable' ? getIdleEnabledAgents() : [];
+  if (el.liveAsideBar) {
+    if (idleAsideAgents.length > 0) {
+      el.liveAsideBar.classList.remove('hidden');
+      el.liveAsideBar.innerHTML = '<span class="live-aside-label">👀 空闲可旁路协作：</span>';
+      for (const ag of idleAsideAgents) {
+        const visual = resolveAgentVisual(ag.id);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'live-aside-chip';
+        btn.style.setProperty('--node-color', visual.color);
+        btn.title = `点击 @${ag.name} 并发旁路交流（可实时查看运行中队友进度并代你递纸条）`;
+        btn.textContent = `${ag.avatar ? `${ag.avatar} ` : ''}@${ag.name}`;
+        btn.addEventListener('click', () => {
+          hooks.setComposerMode('free');
+          hooks.insertIntoComposer(resolveAgentHandle(ag.id), { focus: true });
+        });
+        el.liveAsideBar.appendChild(btn);
+      }
+    } else {
+      el.liveAsideBar.classList.add('hidden');
+      el.liveAsideBar.innerHTML = '';
+    }
+  }
+
+  for (const turn of state.activeTurns.values()) {
+    let entry = liveCardRegistry.get(turn.agentId);
+    if (!entry) {
+      entry = createLiveCardDom(turn);
+      liveCardRegistry.set(turn.agentId, entry);
+      el.liveGrid.appendChild(entry.card);
+    }
+
+    if (entry.asideReviewBtn) {
+      entry.asideReviewBtn.classList.toggle('hidden', !(state.activeProtocol === 'roundtable' && !turn.isAside && idleAsideAgents.length > 0));
+    }
+
+    if (entry.leaseTag) {
+      const roomWritable = state.config?.permissionMode && state.config.permissionMode !== 'read-only';
+      if (turn.hasWriteLease) {
+        entry.leaseTag.textContent = '🔒 写锁';
+        entry.leaseTag.className = 'live-lease-tag lease-write';
+      } else if (roomWritable && turn.effectivePermissionMode === 'read-only') {
+        entry.leaseTag.textContent = '👁 只读参谋';
+        entry.leaseTag.className = 'live-lease-tag lease-ro';
+      } else {
+        entry.leaseTag.className = 'live-lease-tag hidden';
+      }
+    }
+
+    if (entry.inboxTag) {
+      const pend = turn.pendingInboxCount || 0;
+      const deliv = turn.deliveredInboxCount || 0;
+      if (pend > 0) {
+        entry.inboxTag.textContent =
+          turn.hookSupported === false ? `⏳ ${pend} 等待本轮结束后接力` : `📤 ${pend} 等待步间投递`;
+        entry.inboxTag.className = 'live-inbox-tag inbox-pending';
+      } else if (deliv > 0) {
+        entry.inboxTag.textContent = `📬 ${deliv} Hook 已转交`;
+        entry.inboxTag.className = 'live-inbox-tag inbox-delivered';
+      } else if (
+        turn.hookSupported === false &&
+        turn.hookStatus &&
+        ['untrusted', 'not-configured', 'unsupported'].includes(turn.hookStatus)
+      ) {
+        entry.inboxTag.textContent =
+          turn.hookStatus === 'untrusted' ? '🔓 未信任 · 收尾接力' : '🟡 当前使用收尾接力';
+        entry.inboxTag.title =
+          turn.hookStatus === 'untrusted'
+            ? '当前目录尚未加入 Codex 受信任列表，可在右侧检查器复制一次性授权命令开启步间 Hook'
+            : '当前节点暂走回合收尾自动接力投递';
+        entry.inboxTag.className = 'live-inbox-tag inbox-pending';
+      } else {
+        entry.inboxTag.className = 'live-inbox-tag hidden';
+      }
+    }
+
+    if (turn.tool) {
+      entry.toolTag.textContent = `TOOL: ${turn.tool}`;
+      entry.toolTag.classList.remove('hidden');
+    } else {
+      entry.toolTag.classList.add('hidden');
+    }
+
+    const hasThink = Boolean(turn.thinking || (turn.steps && turn.steps.length > 0));
+    if (hasThink) {
+      entry.thinkWrap.classList.remove('hidden');
+      entry.thinkKind.textContent =
+        turn.thinkingChannel === 'reasoning_summary' ? 'REASONING SUMMARY' : 'THINKING PROCESS';
+      entry.thinkStat.textContent = `${turn.thinking ? `${turn.thinking.length} 字` : ''}${
+        turn.steps?.length ? ` · ${turn.steps.length} tools` : ''
+      }`;
+      const stepLine =
+        turn.steps && turn.steps.length > 0
+          ? `[工具] ${turn.steps.slice(-8).map((s) => (s.summary ? `${s.name}(${s.summary})` : s.name)).join(' → ')}\n`
+          : '';
+      entry.thinkText.textContent = `${stepLine}${turn.thinking?.slice(-4000) || ''}`.trim();
+      scrollController.followLiveScrollable(entry.thinkWrap);
+    } else {
+      entry.thinkWrap.classList.add('hidden');
+    }
+
+    const livePreview =
+      turn.text.length > 12000 ? `…[前文已省略，完成后完整展示]…\n${turn.text.slice(-12000)}` : turn.text;
+    entry.bodyText.textContent = livePreview || (turn.thinking ? '正在整理最终回复...' : '正在建立推理链路...');
+    scrollController.followLiveScrollable(entry.bodyWrap);
+  }
+
+  if (state.liveBayCompact) {
+    renderLiveCompactBar();
+  }
+  if (liveClock === null) liveClock = setInterval(updateLiveClock, 1000);
+  updateLiveClock();
+  minimap.renderLiveIndicators();
+}
+
+export function renderContextRibbon() {
+  const busy = state.isBusy || state.activeTurns.size > 0;
+  const typing = el.msgInput.value.trim().length > 0;
+  const hasMsgs = state.messages && state.messages.length > 0;
+
+  if (busy || typing || !hasMsgs) {
+    el.contextRibbon.classList.add('hidden');
+    el.contextRibbon.innerHTML = '';
+    return;
+  }
+
+  const actions = [];
+  const pendingAgents = computePendingAgents();
+  const replyToSeq = state.messages.findLast(m => m.role === 'user')?.seq;
+
+  if (pendingAgents.length > 1) {
+    actions.push({
+      label: `▶ 让全部未完成成员继续 (${pendingAgents.length})`,
+      warn: true,
+      onClick: async () => {
+        try {
+          await apiFetch('/api/continue', {
+            method: 'POST',
+            body: JSON.stringify({ replyToSeq, agentIds: pendingAgents.map((a) => a.id) }),
+          });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      },
+    });
+  }
+  for (const pa of pendingAgents.slice(0, 3)) {
+    actions.push({
+      label: `▶ 让 ${resolveAgentDisplayName(pa.id, pa.name)} 继续 / 补答`,
+      warn: pendingAgents.length === 1,
+      onClick: async () => {
+        try {
+          await apiFetch('/api/continue', {
+            method: 'POST',
+            body: JSON.stringify({ replyToSeq, agentIds: [pa.id] }),
+          });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      },
+    });
+  }
+
+  if (state.pingPongHit) {
+    actions.push({
+      label: '⚖ 立即总结分歧交我拍板',
+      warn: true,
+      onClick: () => void apiFetch('/api/summarize', { method: 'POST', body: JSON.stringify({}) }),
+    });
+  } else if (state.lastWaveAgents.size >= 2 || state.messages.length >= 4) {
+    actions.push({
+      label: '⚡ 提炼共识与分歧',
+      onClick: () => void apiFetch('/api/summarize', { method: 'POST', body: JSON.stringify({}) }),
+    });
+    actions.push({
+      label: '🗳 发起投票拍板',
+      onClick: () => hooks.setComposerMode('vote'),
+    });
+  }
+
+  if (state.messages.length >= 2) {
+    actions.push({
+      label: '↻ 启动圆桌深挖',
+      onClick: () => hooks.setComposerMode('roundtable'),
+    });
+    actions.push({
+      label: '↓ 导出 .MD',
+      onClick: () => {
+        window.location.href = '/api/export';
+      },
+    });
+  }
+
+  if (actions.length === 0) {
+    el.contextRibbon.classList.add('hidden');
+    return;
+  }
+
+  const hintText =
+    pendingAgents.length > 0
+      ? `尚有未完成成员（${pendingAgents.map((a) => resolveAgentDisplayName(a.id, a.name)).join('、')}）：`
+      : state.lastFailureHint
+        ? `上轮异常：${state.lastFailureHint.text.slice(0, 48)}`
+        : state.pingPongHit
+          ? '检测到模型连续交锋，建议收束：'
+          : '建议下一步：';
+
+  el.contextRibbon.innerHTML = `<span class="ribbon-label">${escapeAttr(hintText)}</span><div class="ribbon-actions"></div>`;
+  const box = el.contextRibbon.querySelector('.ribbon-actions');
+  for (const act of actions) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `ribbon-btn ${act.warn ? 'ribbon-btn-warn' : ''}`;
+    b.textContent = act.label;
+    b.addEventListener('click', act.onClick);
+    box.appendChild(b);
+  }
+  el.contextRibbon.classList.remove('hidden');
+}
+
+export function hydrateActiveTurns(snapshotTurns) {
+  state.activeTurns.clear();
+  for (const t of snapshotTurns || []) {
+    state.activeTurns.set(t.agentId, {
+      turnId: t.turnId || '',
+      startedAt: t.startedAt || Date.now(),
+      lastActivityAt: t.lastActivityAt,
+      agentId: t.agentId,
+      agentName: t.agentName,
+      model: t.model || '',
+      phase: t.phase || '',
+      isAside: Boolean(t.isAside),
+      fromName: t.fromName || '',
+      thinking: t.thinking || '',
+      thinkingChannel: t.thinkingChannel || 'reasoning',
+      steps: Array.isArray(t.steps) ? [...t.steps] : [],
+      text: t.text || '',
+      tool: t.tool || '',
+      effectivePermissionMode: t.effectivePermissionMode || '',
+      hasWriteLease: Boolean(t.hasWriteLease),
+      pendingInboxCount: t.pendingInboxCount || 0,
+      deliveredInboxCount: t.deliveredInboxCount || 0,
+      hookSupported: Boolean(t.hookSupported),
+      hookStatus: t.hookStatus || '',
+    });
+  }
+}
+
+export function ensureActiveTurn(agentId, agentName) {
+  let turn = state.activeTurns.get(agentId);
+  if (!turn) {
+    state.isBusy = true;
+    turn = {
+      turnId: '',
+      agentId,
+      agentName: agentName || agentId,
+      model: '',
+      phase: '',
+      fromName: '',
+      thinking: '',
+      thinkingChannel: 'reasoning',
+      steps: [],
+      text: '',
+      tool: '',
+      effectivePermissionMode: '',
+      hasWriteLease: false,
+      pendingInboxCount: 0,
+      deliveredInboxCount: 0,
+      hookSupported: false,
+      hookStatus: '',
+    };
+    state.activeTurns.set(agentId, turn);
+    renderHeaderAndConsole();
+    hooks.renderNodesAndInspector();
+  }
+  return turn;
+}
+
+export function setTokenPopoverOpen(open) {
+  state.tokenPopoverOpen = Boolean(open);
+  el.tokenPopover?.classList.toggle('hidden', !state.tokenPopoverOpen);
+  el.btnTokenBreakdown?.classList.toggle('open', state.tokenPopoverOpen);
+  el.btnTokenBreakdown?.setAttribute('aria-expanded', state.tokenPopoverOpen ? 'true' : 'false');
+  if (state.tokenPopoverOpen) {
+    renderTokenPopover();
+  }
+}
+
+export function renderTokenPopover() {
+  if (!el.tokenPopover) return;
+  const rows = state.tokenBreakdown || [];
+  const total = state.totalTokens || rows.reduce((acc, r) => acc + (r.totalTokens || 0), 0);
+  const totalTurns = rows.reduce((acc, r) => acc + (r.turns || 0), 0);
+
+  if (rows.length === 0) {
+    el.tokenPopover.innerHTML = `
+      <div class="tok-head">
+        <span class="tok-head-title">MODEL TOKEN BREAKDOWN</span>
+        <span class="tok-head-total">0 TOK</span>
+      </div>
+      <div class="tok-empty">本会话尚无模型发言统计</div>
+    `;
+    return;
+  }
+
+  const rowsHtml = rows
+    .map((r) => {
+      const visual = resolveAgentVisual(r.senderId, { senderName: r.senderName, avatar: r.avatar });
+      const color = visual.color;
+      const avatar = getNodeAvatar(r.senderId, r.avatar);
+      const pct = total > 0 ? Math.round((r.totalTokens / total) * 100) : 0;
+      const totalStr = r.hasUsage ? `${formatTokenCount(r.totalTokens)} TOK` : '未上报';
+      const pctHtml = r.hasUsage && total > 0 ? `<span class="tok-row-pct">${pct}%</span>` : '';
+      const modelHtml = r.model ? `<span class="tok-row-model" title="${escapeAttr(r.model)}">${escapeAttr(r.model)}</span>` : '';
+
+      const subParts = [];
+      if (r.hasUsage) {
+        subParts.push(`IN ${formatTokenCount(r.inputTokens)}`);
+        subParts.push(`OUT ${formatTokenCount(r.outputTokens)}`);
+        if (r.thinkingTokens > 0) subParts.push(`THINK ${formatTokenCount(r.thinkingTokens)}`);
+      } else {
+        subParts.push('无 Token 明细');
+      }
+      const durText = r.durationMs > 0 ? `${(r.durationMs / 1000).toFixed(1)}s` : '';
+      const ttftText = typeof r.avgTtftMs === 'number' ? `首段思考或正文 ${(r.avgTtftMs / 1000).toFixed(2)}s` : '';
+
+      return `
+        <div class="tok-row" style="--node-color:${color}" title="合计 ${r.totalTokens.toLocaleString()} tokens (输入 ${r.inputTokens.toLocaleString()} / 输出 ${r.outputTokens.toLocaleString()}${r.thinkingTokens ? ` / 思考 ${r.thinkingTokens.toLocaleString()}` : ''})">
+          <div class="tok-row-top">
+            <div class="tok-row-name">
+              ${avatar ? `<span>${escapeAttr(avatar)}</span>` : ''}
+              <span>${escapeAttr(visual.name)}</span>
+              ${modelHtml}
+            </div>
+            <div class="tok-row-total">${escapeAttr(totalStr)}${pctHtml}</div>
+          </div>
+          <div class="tok-bar-track"><div class="tok-bar-fill" style="width:${r.hasUsage ? Math.max(pct, r.totalTokens > 0 ? 4 : 0) : 0}%"></div></div>
+          <div class="tok-row-sub">
+            <span>${escapeAttr(subParts.join(' · '))}</span>
+            <span>${r.turns} 轮${ttftText ? ` · ${ttftText}` : ''}${durText ? ` · ${durText}` : ''}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  el.tokenPopover.innerHTML = `
+    <div class="tok-head">
+      <span class="tok-head-title">MODEL TOKEN BREAKDOWN</span>
+      <span class="tok-head-total">${escapeAttr(formatTokenCount(total))} TOK · ${totalTurns} 轮</span>
+    </div>
+    <div class="tok-list">${rowsHtml}</div>
+    <div class="tok-foot">按当前会话已完成的节点与模型分组累计；悬停行可查看精确整数 Token。</div>
+  `;
+}
+
+// ── Timeline Search & Filtering ─────────────────────────────────────────────
+
+export function refreshSearchAgentOptions() {
+  if (!el.timelineSearchAgent) return;
+  const cur = state.searchAgentId || '';
+  const participants = new Map();
+  for (const a of state.config?.agents || []) {
+    participants.set(a.id, resolveAgentVisual(a.id).name);
+  }
+  for (const m of state.messages || []) {
+    if (m.role === 'agent' && m.senderId && !participants.has(m.senderId)) {
+      participants.set(m.senderId, resolveAgentDisplayName(m.senderId, m.senderName));
+    }
+  }
+  el.timelineSearchAgent.innerHTML = '<option value="">全部成员</option>';
+  for (const [id, name] of participants) {
+    const opt = document.createElement('option');
+    opt.value = id;
+    opt.textContent = name;
+    el.timelineSearchAgent.appendChild(opt);
+  }
+  el.timelineSearchAgent.value = participants.has(cur) ? cur : '';
+}
+
+function isMessageMilestone(msg) {
+  if (!msg) return false;
+  if (msg.role === 'system') return true;
+  if (!msg.phase) return false;
+  return (
+    msg.phase === 'roundtable:topic' ||
+    msg.phase.startsWith('阶段3') ||
+    msg.phase === 'vote:call' ||
+    msg.phase === 'vote:result' ||
+    msg.phase === 'roundtable:disclosure' ||
+    msg.phase === 'roundtable:aborted'
+  );
+}
+
+export function applyTimelineSearch({ jump = true } = {}) {
+  const query = state.searchQuery.trim().toLowerCase();
+  const type = state.searchType || 'all';
+  const agentId = state.searchAgentId || '';
+  const hasFilter = Boolean(query || type !== 'all' || agentId);
+
+  const hits = [];
+  const hitSeqs = new Set();
+
+  if (hasFilter) {
+    for (const msg of state.messages || []) {
+      if (type === 'user' && msg.role !== 'user') continue;
+      if (type === 'milestone' && !isMessageMilestone(msg)) continue;
+      if (agentId && msg.senderId !== agentId) continue;
+      if (query) {
+        const hay = `${msg.content || ''}\n${msg.senderName || ''}\n${msg.phase || ''}`.toLowerCase();
+        if (!hay.includes(query)) continue;
+      }
+      hits.push(msg.seq);
+      hitSeqs.add(msg.seq);
+    }
+  }
+
+  state.searchHits = hits;
+  if (hits.length === 0) {
+    state.searchHitIdx = -1;
+  } else if (state.searchHitIdx < 0 || state.searchHitIdx >= hits.length) {
+    state.searchHitIdx = 0;
+  }
+
+  const activeSeq = state.searchHitIdx >= 0 ? hits[state.searchHitIdx] : null;
+  if (el.timelineSearchCount) {
+    el.timelineSearchCount.textContent = hits.length > 0 ? `${state.searchHitIdx + 1}/${hits.length}` : '0/0';
+  }
+
+  el.timeline.querySelectorAll('[data-msg-seq]').forEach((card) => {
+    const seq = Number(card.dataset.msgSeq);
+    const isHit = hitSeqs.has(seq);
+    const isActive = seq === activeSeq;
+    card.classList.toggle('search-hit', isHit);
+    card.classList.toggle('search-active', isActive);
+    card.classList.toggle('hidden', Boolean(state.searchOnlyMatches && hasFilter && !isHit));
+  });
+
+  if (state.searchOnlyMatches && hasFilter) {
+    el.timeline.querySelectorAll('.phase-banner, .relay-divider').forEach((node) => {
+      node.classList.add('hidden');
+    });
+  } else {
+    el.timeline.querySelectorAll('.phase-banner, .relay-divider').forEach((node) => {
+      node.classList.remove('hidden');
+    });
+  }
+
+  minimap.setHighlightedAgent(agentId || null);
+  minimap.setSearchMatches(hitSeqs, activeSeq);
+  minimap.scheduleRefresh();
+
+  if (jump && activeSeq != null) {
+    const targetCard = el.timeline.querySelector(`[data-msg-seq="${activeSeq}"]`);
+    if (targetCard) {
+      scrollController.scrollToElement(targetCard, { highlight: true });
+    }
+  }
+}
+
+export function stepTimelineSearch(delta) {
+  const total = state.searchHits.length;
+  if (total === 0) return;
+  state.searchHitIdx = (state.searchHitIdx + delta + total) % total;
+  const activeSeq = state.searchHits[state.searchHitIdx];
+  if (el.timelineSearchCount) {
+    el.timelineSearchCount.textContent = `${state.searchHitIdx + 1}/${total}`;
+  }
+
+  el.timeline.querySelectorAll('[data-msg-seq]').forEach((card) => {
+    card.classList.toggle('search-active', Number(card.dataset.msgSeq) === activeSeq);
+  });
+  minimap.setSearchMatches(new Set(state.searchHits), activeSeq);
+  const targetCard = el.timeline.querySelector(`[data-msg-seq="${activeSeq}"]`);
+  if (targetCard) {
+    scrollController.scrollToElement(targetCard, { highlight: true });
+  }
+}
+
+export function toggleTimelineSearch(forceOpen) {
+  const next = typeof forceOpen === 'boolean' ? forceOpen : !state.searchOpen;
+  state.searchOpen = next;
+  el.timelineSearchBar?.classList.toggle('hidden', !next);
+  el.btnTimelineSearch?.classList.toggle('active', next);
+  if (next) {
+    refreshSearchAgentOptions();
+    applyTimelineSearch({ jump: false });
+    requestAnimationFrame(() => el.timelineSearchInput?.focus());
+  } else {
+    state.searchQuery = '';
+    state.searchType = 'all';
+    state.searchAgentId = '';
+    state.searchOnlyMatches = false;
+    state.searchHits = [];
+    state.searchHitIdx = -1;
+    if (el.timelineSearchInput) el.timelineSearchInput.value = '';
+    if (el.timelineSearchOnly) el.timelineSearchOnly.checked = false;
+    el.timelineSearchFilters?.querySelectorAll('[data-search-type]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.searchType === 'all');
+    });
+    applyTimelineSearch({ jump: false });
+  }
+}
+
+export function bindTimelineEvents() {
+  el.btnTimelineSearch?.addEventListener('click', () => toggleTimelineSearch());
+  el.btnSearchClose?.addEventListener('click', () => toggleTimelineSearch(false));
+
+  el.timelineSearchInput?.addEventListener('input', () => {
+    state.searchQuery = el.timelineSearchInput.value;
+    state.searchHitIdx = 0;
+    applyTimelineSearch({ jump: true });
+  });
+
+  el.timelineSearchInput?.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      stepTimelineSearch(e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      toggleTimelineSearch(false);
+    }
+  });
+
+  el.btnSearchPrev?.addEventListener('click', () => stepTimelineSearch(-1));
+  el.btnSearchNext?.addEventListener('click', () => stepTimelineSearch(1));
+
+  el.timelineSearchFilters?.querySelectorAll('[data-search-type]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.searchType = btn.dataset.searchType || 'all';
+      state.searchHitIdx = 0;
+      el.timelineSearchFilters.querySelectorAll('[data-search-type]').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+      });
+      applyTimelineSearch({ jump: true });
+    });
+  });
+
+  el.timelineSearchAgent?.addEventListener('change', () => {
+    state.searchAgentId = el.timelineSearchAgent.value || '';
+    state.searchHitIdx = 0;
+    applyTimelineSearch({ jump: true });
+  });
+
+  el.timelineSearchOnly?.addEventListener('change', () => {
+    state.searchOnlyMatches = Boolean(el.timelineSearchOnly.checked);
+    applyTimelineSearch({ jump: false });
+  });
+
+  el.btnLiveCompact?.addEventListener('click', () => {
+    state.liveBayCompact = !state.liveBayCompact;
+    try {
+      localStorage.setItem('bs.liveCompact', state.liveBayCompact ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    scrollController.preserveAnchor(() => {
+      renderLiveBay();
+    });
+    minimap.scheduleRefresh();
+  });
+}

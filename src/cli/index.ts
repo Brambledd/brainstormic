@@ -1,0 +1,280 @@
+#!/usr/bin/env node
+import { existsSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { createDefaultAdapters, runDoctor } from '../adapters/registry.js';
+import { loadConfig } from '../core/config.js';
+import { BrainstormRoom } from '../core/room.js';
+import { exportSessionMarkdown, SessionStore } from '../core/store.js';
+import type { BrainstormConfig, FallbackTargetPolicy, PermissionMode } from '../core/types.js';
+import { startWebServer } from '../web/server.js';
+import { ansi, colorAgent } from './ansi.js';
+import { startRepl } from './repl.js';
+
+interface CliArgs {
+  subcommand?: string;
+  positionals: string[];
+  cwd: string;
+  configPath?: string;
+  allowEdit: boolean;
+  newSession: boolean;
+  permissionMode?: PermissionMode;
+  fallback?: FallbackTargetPolicy;
+  hops?: number;
+  port?: number;
+  host?: string;
+  help: boolean;
+}
+
+function parseCliArgs(argv: readonly string[]): CliArgs {
+  const result: CliArgs = {
+    positionals: [],
+    cwd: process.cwd(),
+    allowEdit: false,
+    newSession: false,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg) continue;
+    if (arg === '-h' || arg === '--help') {
+      result.help = true;
+    } else if (arg === '--new') {
+      result.newSession = true;
+    } else if (arg === '--allow-edit') {
+      result.allowEdit = true;
+    } else if (arg === '--permission' && argv[i + 1]) {
+      const m = argv[++i];
+      if (m === 'read-only' || m === 'edit' || m === 'full') {
+        result.permissionMode = m;
+      }
+    } else if (arg === '--cwd' && argv[i + 1]) {
+      result.cwd = resolve(argv[++i]!);
+    } else if ((arg === '--config' || arg === '-c') && argv[i + 1]) {
+      result.configPath = argv[++i];
+    } else if (arg === '--fallback' && argv[i + 1]) {
+      result.fallback = argv[++i] as FallbackTargetPolicy;
+    } else if (arg === '--hops' && argv[i + 1]) {
+      result.hops = Number(argv[++i]);
+    } else if ((arg === '--port' || arg === '-p') && argv[i + 1]) {
+      result.port = Number(argv[++i]);
+    } else if (arg === '--host' && argv[i + 1]) {
+      result.host = argv[++i];
+    } else if (!arg.startsWith('-')) {
+      if (!result.subcommand && ['doctor', 'init', 'sessions', 'resume', 'export', 'web'].includes(arg)) {
+        result.subcommand = arg;
+      } else {
+        result.positionals.push(arg);
+      }
+    }
+  }
+
+  return result;
+}
+
+function printUsage(): void {
+  console.log(`
+${ansi.bold('Brainstormic')} — 轻量级多 Agent CLI 协同脑暴工具
+
+${ansi.bold('用法：')}
+  brainstormic [options]                  启动新的交互式多模型脑暴讨论室
+  brainstormic web [--port 3737]          启动工业科技风本地 Web 控制台（HTTP + SSE）
+  brainstormic doctor                     探测本机已安装的 Agent CLI（claude / codex / gemini / agy）
+  brainstormic init                       根据本机可用 CLI 自动生成 brainstormic.config.json
+  brainstormic sessions                   列出历史讨论会话
+  brainstormic resume [sessionId]         恢复最近一次或指定 ID 的讨论会话
+  brainstormic export [sessionId] [out]   将历史会话导出为 Markdown 纪要
+
+${ansi.bold('选项：')}
+  --cwd <dir>                             指定讨论所围绕的工作目录（默认当前目录）
+  -c, --config <path>                     指定配置文件路径
+  -p, --port <n>                          Web 服务端口（默认 3737）
+  --host <addr>                           Web 服务监听地址（默认 127.0.0.1）
+  --permission <read-only|edit|full>      执行权限档位：只读 / 改文件 / 全自动含命令（默认 read-only）
+  --allow-edit                            等同于 --permission edit（兼容旧参数）
+  --new                                   强制开启全新空对话（默认重启自动恢复最近会话）
+  --fallback <last-responder|all|first>   无 @ 时的默认回复目标策略
+  --hops <n>                              单轮最大自动传球跳数（默认 6）
+  -h, --help                              显示帮助
+`);
+}
+
+async function main(): Promise<void> {
+  const cli = parseCliArgs(process.argv.slice(2));
+  if (cli.help) {
+    printUsage();
+    return;
+  }
+
+  const { config, sourcePath } = loadConfig(cli.cwd, cli.configPath);
+  // Flags are per-run overrides: they apply in memory only and are kept out of the
+  // config file unless the user later picks that same setting in the Web UI.
+  const cliOverrides: (keyof BrainstormConfig)[] = [];
+  if (cli.permissionMode) {
+    config.permissionMode = cli.permissionMode;
+    config.allowEdit = cli.permissionMode !== 'read-only';
+    cliOverrides.push('permissionMode', 'allowEdit');
+  } else if (cli.allowEdit) {
+    config.permissionMode = 'edit';
+    config.allowEdit = true;
+    cliOverrides.push('permissionMode', 'allowEdit');
+  }
+  if (cli.fallback) {
+    config.fallbackTarget = cli.fallback;
+    cliOverrides.push('fallbackTarget');
+  }
+  if (cli.hops !== undefined && Number.isInteger(cli.hops) && cli.hops >= 0) {
+    config.maxAutoHops = cli.hops;
+    cliOverrides.push('maxAutoHops');
+  }
+
+  const adapters = createDefaultAdapters();
+  const store = new SessionStore(cli.cwd);
+
+  if (cli.subcommand === 'doctor') {
+    console.log(`\n${ansi.bold('Brainstormic CLI 环境自检')}`);
+    if (sourcePath) console.log(ansi.dim(`配置文件：${sourcePath}`));
+    const reports = await runDoctor(config, adapters, cli.cwd);
+    for (const r of reports) {
+      const icon = r.health.ok ? ansi.green('✔') : ansi.red('✖');
+      const enabledLabel = r.agent.enabled ? ansi.green('启用') : ansi.gray('未启用');
+      const detail = r.health.ok
+        ? `${r.health.version ?? 'ok'}  ${ansi.dim(r.health.path ?? '')}`
+        : ansi.red(r.health.error ?? '未检测到');
+      console.log(`  ${icon} ${colorAgent(r.agent.id, r.agent.name)} [${r.agent.adapter}] (${enabledLabel}) — ${detail}`);
+      if (r.health.detail) {
+        console.log(`      ${ansi.dim(r.health.detail)}`);
+      }
+    }
+    console.log('');
+    return;
+  }
+
+  if (cli.subcommand === 'init') {
+    const outPath = join(cli.cwd, 'brainstormic.config.json');
+    if (existsSync(outPath)) {
+      console.log(ansi.yellow(`配置文件已存在：${outPath}`));
+      return;
+    }
+    const reports = await runDoctor(config, adapters);
+    for (const r of reports) {
+      r.agent.enabled = r.health.ok;
+    }
+    writeFileSync(outPath, `${JSON.stringify(config, null, 2)}\n`, 'utf-8');
+    const enabledNames = reports.filter((r) => r.agent.enabled).map((r) => r.agent.name);
+    console.log(ansi.green(`✔ 已生成配置文件：${outPath}`));
+    console.log(ansi.dim(`自动启用已检测到的 CLI：${enabledNames.join(', ') || '无（请手动编辑）'}`));
+    return;
+  }
+
+  if (cli.subcommand === 'sessions') {
+    const sessions = store.listSessions();
+    if (sessions.length === 0) {
+      console.log(ansi.dim('暂无历史会话。'));
+      return;
+    }
+    console.log(`\n${ansi.bold('历史讨论会话：')}`);
+    for (const s of sessions) {
+      const time = new Date(s.updatedAt).toLocaleString('zh-CN', { hour12: false });
+      console.log(`  ${ansi.cyan(s.id)}  ${ansi.bold(s.displayTitle)}  ${ansi.dim(`(${s.messageCount}条 · ${time})`)}`);
+    }
+    console.log('');
+    return;
+  }
+
+  if (cli.subcommand === 'export') {
+    const sessions = store.listSessions();
+    const targetId = cli.positionals[0] ?? sessions[0]?.id;
+    if (!targetId) {
+      console.log(ansi.yellow('未找到可导出的会话。'));
+      return;
+    }
+    const record = store.loadSession(targetId);
+    if (!record) {
+      console.log(ansi.red(`会话不存在：${targetId}`));
+      return;
+    }
+    const outFile = resolve(cli.cwd, cli.positionals[1] ?? `${targetId}.md`);
+    writeFileSync(outFile, exportSessionMarkdown(record), 'utf-8');
+    console.log(ansi.green(`✔ 已导出至：${outFile}`));
+    return;
+  }
+
+  if (cli.subcommand === 'web') {
+    const port = cli.port && Number.isInteger(cli.port) && cli.port > 0 ? cli.port : 3737;
+    const host = cli.host ?? '127.0.0.1';
+    const handle = await startWebServer({
+      config,
+      cwd: cli.cwd,
+      configPath: sourcePath ?? cli.configPath,
+      host,
+      port,
+      adapters,
+      store,
+      newSession: cli.newSession,
+      cliOverrides,
+    });
+
+    console.log(`
+${ansi.bold(ansi.cyan('╭──────────────────────────────────────────────────────╮'))}
+${ansi.bold(ansi.cyan('│'))}  ${ansi.bold('BRAINSTORMIC // WEB TELEMETRY CONSOLE')}              ${ansi.bold(ansi.cyan('│'))}
+${ansi.bold(ansi.cyan('╰──────────────────────────────────────────────────────╯'))}
+  URL     : ${ansi.bold(ansi.green(handle.url))}
+  工作目录: ${ansi.dim(cli.cwd)}
+  会话模式: ${cli.newSession ? ansi.yellow('强制新开 (--new)') : ansi.green('自动恢复最近会话')}
+  权限模式: ${config.permissionMode === 'full' ? ansi.red('FULL AUTO') : config.permissionMode === 'edit' ? ansi.yellow('EDIT FILES') : ansi.green('READ-ONLY (默认)')}
+  在线成员: ${config.agents.filter((a) => a.enabled).map((a) => colorAgent(a.id, a.name)).join('  ') || ansi.red('无')}
+
+  ${ansi.dim('按 Ctrl+C 停止 Web 服务')}
+`);
+
+    const shutdown = () => {
+      console.log(ansi.dim('\n正在关闭 Brainstormic Web 服务...'));
+      void handle.close().finally(() => process.exit(0));
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    return;
+  }
+
+  let existingSession = undefined;
+  if (cli.subcommand === 'resume' || (!cli.subcommand && !cli.newSession)) {
+    const sessions = store.listSessions();
+    const targetSummary = cli.positionals[0]
+      ? sessions.find((s) => s.id === cli.positionals[0])
+      : sessions.find((s) => s.messageCount > 0) ?? sessions[0];
+    const targetId = cli.positionals[0] ?? targetSummary?.id;
+
+    if (!targetId) {
+      if (cli.subcommand === 'resume') {
+        console.log(ansi.yellow('没有可恢复的历史会话，将创建新会话。'));
+      }
+    } else {
+      const loaded = store.loadSession(targetId);
+      if (!loaded) {
+        console.log(ansi.red(`未找到会话：${targetId}`));
+        process.exitCode = 1;
+        return;
+      }
+      existingSession = loaded;
+      console.log(
+        ansi.green(`✔ 已自动恢复会话「${targetSummary?.displayTitle ?? targetId}」（历史消息 ${loaded.messages.length} 条）`),
+      );
+    }
+  }
+
+  const room = new BrainstormRoom({
+    config,
+    adapters,
+    cwd: cli.cwd,
+    store,
+    existingSession,
+  });
+
+  await startRepl(room, cli.cwd);
+}
+
+main().catch((err) => {
+  console.error(ansi.red(err instanceof Error ? err.stack ?? err.message : String(err)));
+  process.exitCode = 1;
+});

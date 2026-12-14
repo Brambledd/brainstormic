@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BRAINSTORMIC // Multi-Agent Composer</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="chassis">
+      <!-- ── Minimal 44px Topbar ──────────────────────────────────────────── -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-toggle-left" class="icon-btn active" title="折叠/展开会话列表">
+            ◧
+          </button>
+          <div class="brand-mark" aria-hidden="true"><span class="mark-core"></span></div>
+          <span class="brand-name">BRAINSTORMIC</span>
+          <span class="sep">/</span>
+          <button id="btn-session-title" class="topbar-title" title="点击重命名当前会话">
+            新讨论室
+          </button>
+          <button id="btn-copy-session-id" class="session-id-pill hidden" type="button" title="点击复制完整 Session ID"></button>
+          <span class="topbar-cwd" id="cwd-display" title="当前工作目录"></span>
+        </div>
+
+        <div class="topbar-right">
+          <div class="status-cluster">
+            <span class="led led-green" id="sse-led" title="SSE 实时连接"></span>
+            <span id="state-label" class="status-text">STANDBY</span>
+            <span class="sep">·</span>
+            <div class="token-popover-anchor">
+              <button
+                id="btn-token-breakdown"
+                class="token-trigger"
+                type="button"
+                title="点击查看本会话各模型 Token 消耗明细"
+                aria-expanded="false"
+              >
+                <span id="token-label" class="token-text">0 TOK</span>
+                <span class="token-caret">▾</span>
+              </button>
+              <div id="token-popover" class="token-popover hidden" role="dialog" aria-label="各模型 Token 消耗明细"></div>
+            </div>
+          </div>
+          <button id="btn-timeline-search" class="top-btn" type="button" title="在当前会话内搜索与定位">🔍 搜索</button>
+          <button id="btn-export" class="top-btn" title="导出当前讨论为 Markdown">导出 .MD</button>
+          <button id="btn-toggle-right" class="icon-btn" title="高级检查器（预设详情 / 遥测日志 / Doctor）">
+            ⚙
+          </button>
+        </div>
+      </header>
+
+      <!-- ── Workspace: Left Sessions | Center Focus Stage | Right Inspector (Default Collapsed) ── -->
+      <div class="workspace right-collapsed" id="workspace">
+        <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+        <!-- Left Rail: Session List -->
+        <aside class="session-rail" id="session-rail">
+          <div class="session-rail-top">
+            <button id="btn-new-session" class="btn-new-session" type="button">+ 新讨论室</button>
+            <input
+              id="session-search"
+              class="session-search"
+              type="text"
+              placeholder="搜索会话..."
+              autocomplete="off"
+            />
+          </div>
+          <div class="session-list" id="session-list"></div>
+        </aside>
+
+        <!-- Center Focus Stage -->
+        <main class="stage">
+          <div class="timeline-search-bar hidden" id="timeline-search-bar">
+            <div class="search-row-top">
+              <span class="search-icon">🔍</span>
+              <input
+                id="timeline-search-input"
+                class="timeline-search-input"
+                type="text"
+                placeholder="搜索当前讨论内容..."
+                autocomplete="off"
+              />
+              <span id="timeline-search-count" class="search-count">0/0</span>
+              <button type="button" id="btn-search-prev" class="search-nav-btn" title="上一处">↑</button>
+              <button type="button" id="btn-search-next" class="search-nav-btn" title="下一处">↓</button>
+              <button type="button" id="btn-search-close" class="morph-close" title="关闭搜索 (Esc)">×</button>
+            </div>
+            <div class="search-filters" id="timeline-search-filters">
+              <button type="button" class="search-chip active" data-search-type="all">全部</button>
+              <button type="button" class="search-chip" data-search-type="user">我的提问</button>
+              <button type="button" class="search-chip" data-search-type="milestone">阶段与结论</button>
+              <select id="timeline-search-agent" class="morph-select" title="按成员定位">
+                <option value="">全部成员</option>
+              </select>
+              <label class="morph-check search-only-toggle" title="仅显示命中的消息">
+                <input type="checkbox" id="timeline-search-only" />
+                <span>仅看匹配</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="stage-body" id="stage-body">
+            <div class="timeline-scroll" id="timeline-scroll">
+              <div class="timeline" id="timeline"></div>
+              <!-- Contextual Next-Step Ribbon (appears right after turns finish, hides when typing) -->
+              <div class="context-ribbon hidden" id="context-ribbon"></div>
+            </div>
+            <button type="button" class="unread-jump-pill hidden" id="unread-jump-pill" title="点击跳回最新消息"></button>
+            <aside class="minimap-rail" id="minimap-rail" aria-label="会话全景导航条">
+              <div class="minimap-rail-inner" id="minimap-rail-inner">
+                <canvas class="minimap-canvas" id="minimap-canvas"></canvas>
+                <div class="minimap-viewport hidden" id="minimap-viewport"></div>
+                <div class="minimap-live-dots hidden" id="minimap-live-dots"></div>
+                <div class="minimap-tooltip hidden" id="minimap-tooltip"></div>
+              </div>
+            </aside>
+          </div>
+
+          <!-- Parallel Live Streaming Bay -->
+          <div class="live-bay hidden" id="live-bay">
+            <div class="live-bay-inner">
+              <div class="live-bay-head">
+                <div class="live-bay-head-left">
+                  <span class="led led-amber led-pulse"></span>
+                  <span id="live-bay-title">ACTIVE SIGNAL STREAM</span>
+                </div>
+                <button type="button" id="btn-live-compact" class="mini-link" title="切换展开/紧凑状态条">▾ 紧凑模式</button>
+              </div>
+              <div class="live-aside-bar hidden" id="live-aside-bar"></div>
+              <div class="live-compact-bar hidden" id="live-compact-bar"></div>
+              <div class="live-grid" id="live-grid"></div>
+            </div>
+          </div>
+
+          <!-- ── Composer-First Dock ──────────────────────────────────────── -->
+          <div class="composer-dock">
+            <div class="composer-shell" id="composer-shell">
+              <!-- Popovers anchored directly above the Composer -->
+              <div class="popover hidden" id="mention-popover" role="listbox"></div>
+              <div class="popover hidden" id="command-popover" role="listbox"></div>
+              <div class="popover popover-compact hidden" id="perm-popover"></div>
+              <div class="popover popover-compact hidden" id="preset-popover"></div>
+              <div class="popover popover-compact hidden" id="effort-popover"></div>
+              <div class="popover popover-brief hidden" id="brief-popover">
+                <div class="brief-pop-head">
+                  <span>📌 钉住的讨论背景 / 硬约束（每轮置顶注入，永不截断）</span>
+                  <button type="button" class="mini-link" data-close-popovers>ESC</button>
+                </div>
+                <textarea
+                  id="brief-input"
+                  class="brief-textarea"
+                  rows="3"
+                  placeholder="例：技术栈限定单包 TypeScript；零外部数据库；优先考虑本地 CLI 可靠性..."
+                ></textarea>
+                <div class="brief-pop-foot">
+                  <button type="button" id="btn-clear-brief" class="mini-link">清空</button>
+                  <button type="button" id="btn-save-brief" class="top-btn top-btn-accent">保存约束</button>
+                </div>
+              </div>
+
+              <!-- Pinned Brief Active Strip (only visible when non-empty in Free mode) -->
+              <button type="button" class="brief-strip hidden" id="brief-strip" title="点击编辑钉住的背景约束">
+                <span class="brief-strip-pin">📌</span>
+                <span class="brief-strip-text" id="brief-strip-text"></span>
+                <span class="brief-strip-edit">编辑</span>
+              </button>
+
+              <!-- Morphing Mode Bar: Roundtable -->
+              <div class="morph-bar hidden" id="morph-rt">
+                <div class="morph-left">
+                  <span class="morph-badge">RT-3 圆桌脑暴</span>
+                  <select id="rt-rounds" class="morph-select" title="交叉质询轮次">
+                    <option value="1">1 轮交锋</option>
+                    <option value="2">2 轮深挖</option>
+                  </select>
+                  <select id="rt-synth" class="morph-select" title="第3阶段扇入综合者"></select>
+                  <label class="morph-check" title="第2阶段禁止礼貌附和，必须给反例或核查证据">
+                    <input id="rt-strict" type="checkbox" />
+                    <span>严格反虚假共识</span>
+                  </label>
+                </div>
+                <button type="button" class="morph-close" data-reset-mode title="退回自由模式 (Esc)">×</button>
+              </div>
+
+              <!-- Morphing Mode Bar: Vote -->
+              <div class="morph-bar morph-bar-col hidden" id="morph-vote">
+                <div class="morph-top-row">
+                  <span class="morph-badge">VOTE 独立投票</span>
+                  <span class="morph-hint">输入问题在下方框内，选项至少 2 个</span>
+                  <button type="button" class="morph-close" data-reset-mode title="退回自由模式 (Esc)">×</button>
+                </div>
+                <div class="vote-chips-row" id="vote-options-wrap">
+                  <div class="vote-chips" id="vote-chips"></div>
+                  <input
+                    id="vote-option-input"
+                    class="vote-option-input"
+                    type="text"
+                    placeholder="+ 输入选项后按 Enter..."
+                  />
+                </div>
+              </div>
+
+              <!-- Quote Attachment Bar -->
+              <div class="composer-quote hidden" id="composer-quote">
+                <div class="composer-quote-head">
+                  <span id="composer-quote-title"></span>
+                  <button type="button" id="btn-clear-quote" class="morph-close" title="移除引用">×</button>
+                </div>
+                <div class="composer-quote-body" id="composer-quote-body"></div>
+              </div>
+
+              <!-- Main Textarea -->
+              <textarea
+                id="msg-input"
+                class="composer-input"
+                rows="2"
+                placeholder="输入议题；打 @ 呼出队友，打 / 呼出圆桌与投票（行首 @队友 将自动接力传球）"
+              ></textarea>
+
+              <!-- 34px Micro-Console Footer -->
+              <div class="composer-foot">
+                <div class="foot-left">
+                  <div class="node-pills" id="node-pills"></div>
+                  <button type="button" id="btn-open-studio" class="node-add-btn" title="接入或管理本地 CLI / HTTP API 节点">
+                    +
+                  </button>
+                  <span class="foot-divider"></span>
+                  <button type="button" id="btn-cmd-trigger" class="foot-btn" title="呼出能力指令菜单 (/)">
+                    + 能力
+                  </button>
+                  <button type="button" id="btn-perm-trigger" class="foot-btn" title="切换执行权限档位">
+                    <span id="perm-trigger-label">🔒 只读</span>
+                  </button>
+                  <button type="button" id="btn-brief-trigger" class="foot-btn" title="钉住讨论背景或硬约束">
+                    📌 背景
+                  </button>
+                </div>
+
+                <div class="foot-right">
+                  <button type="button" id="draft-target" class="foot-btn" title="点击将收件人写入输入框"></button>
+                  <button type="button" id="stop-all" class="btn-secondary-act hidden">■ 全部停止</button>
+                  <button
+                    type="button"
+                    id="btn-force-steer"
+                    class="btn-secondary-act hidden"
+                    title="强制中止目标节点当前回合，并按输入指令重跑"
+                  >
+                    ⚡ 急刹重跑
+                  </button>
+                  <button type="button" id="btn-primary-action" class="btn-primary-act">
+                    ↵ 发送
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <!-- Right Drawer: On-Demand Inspector (Default Collapsed) -->
+        <aside class="inspector-rail" id="inspector-rail">
+          <div class="inspector-head">
+            <span>INSPECTOR // 高级检查器</span>
+            <button type="button" id="btn-close-inspector" class="mini-link">收起 ×</button>
+          </div>
+
+          <section class="insp-sec">
+            <div class="insp-title">
+              <span>小队角色预设</span>
+              <div style="display:flex;gap:8px">
+                <button type="button" id="btn-insp-studio" class="mini-link">+ 接入节点</button>
+                <button type="button" id="btn-doctor" class="mini-link">CLI 自检</button>
+              </div>
+            </div>
+            <select id="cfg-preset" class="ctrl-select"></select>
+            <div class="insp-agent-roles" id="insp-agent-roles"></div>
+          </section>
+
+          <section class="insp-sec">
+            <div class="insp-title"><span>传球调度参数</span></div>
+            <label class="dial-row">
+              <span>无 @ 默认路由</span>
+              <select id="cfg-fallback" class="ctrl-select ctrl-select-sm">
+                <option value="last-responder">最近发言者</option>
+                <option value="all">全员并行</option>
+                <option value="first">首位在线节点</option>
+              </select>
+            </label>
+            <label class="dial-row">
+              <span>最大传球跳数 <strong id="cfg-hops-val">6</strong></span>
+              <input id="cfg-hops" type="range" min="0" max="12" step="1" value="6" class="ctrl-range" />
+            </label>
+          </section>
+
+          <section class="insp-sec" id="insp-ledger-sec">
+            <div class="insp-title">
+              <span>结构化决策账本</span>
+              <div style="display:flex;gap:8px">
+                <button type="button" id="btn-pin-ledger" class="mini-link hidden" title="将当前账本结论钉入讨论背景">📌 钉入背景</button>
+                <button type="button" id="btn-clear-ledger" class="mini-link hidden">清空</button>
+              </div>
+            </div>
+            <div class="ledger-panel" id="insp-ledger">
+              <div class="log-empty">执行 /roundtable 或 /summarize 后自动沉淀共识、分歧与推翻条件。</div>
+            </div>
+          </section>
+
+          <section class="insp-sec insp-sec-grow">
+            <div class="insp-title">
+              <span>传球与阶段遥测日志</span>
+              <button id="btn-clear-log" class="mini-link" type="button">清空</button>
+            </div>
+            <div class="telemetry-log" id="telemetry-log">
+              <div class="log-empty">等待传球与阶段事件...</div>
+            </div>
+          </section>
+        </aside>
+      </div>
+    </div>
+
+    <!-- ── Node Studio Modal (Manual CLI / API Onboarding & Management) ─── -->
+    <div class="modal-backdrop hidden" id="studio-backdrop">
+      <div class="studio-modal" role="dialog" aria-modal="true" aria-label="节点接入工作台">
+        <div class="studio-head">
+          <div class="studio-head-left">
+            <span class="studio-kicker">NODE STUDIO</span>
+            <span class="studio-title">接入与管理本地 CLI / HTTP API 模型</span>
+          </div>
+          <button type="button" id="btn-close-studio" class="mini-link">ESC ×</button>
+        </div>
+
+        <div class="studio-body">
+          <!-- Left: Connected Nodes List -->
+          <div class="studio-sidebar">
+            <button type="button" id="btn-studio-new" class="btn-new-session">+ 接入新节点</button>
+            <div class="studio-node-list" id="studio-node-list"></div>
+          </div>
+
+          <!-- Right: Template Picker & Clean Progressive Form -->
+          <div class="studio-main" id="studio-main">
+            <!-- Quick Template Gallery (shown when adding a new node) -->
+            <div class="studio-gallery hidden" id="studio-gallery">
+              <div class="gallery-tabs">
+                <button type="button" class="gallery-tab active" data-gal-tab="cli">本地 Agent CLI（复用订阅）</button>
+                <button type="button" class="gallery-tab" data-gal-tab="api">直连 HTTP API（零安装）</button>
+              </div>
+              <div class="template-grid" id="template-grid"></div>
+            </div>
+
+            <!-- Node Config Form -->
+            <form class="studio-form hidden" id="studio-form">
+              <div class="form-banner" id="form-banner">
+                <span class="form-banner-title" id="form-banner-title">配置助手</span>
+                <button type="button" id="btn-back-gallery" class="mini-link hidden">← 换一种提供方</button>
+              </div>
+
+              <!-- Avatar + Name + Aliases -->
+              <div class="identity-row">
+                <div class="field avatar-field">
+                  <span>头像</span>
+                  <div class="avatar-picker-wrap">
+                    <input id="f-avatar" class="avatar-input" type="text" maxlength="4" value="🐱" title="可输入任意 Emoji" />
+                    <div class="avatar-grid" id="f-avatar-grid"></div>
+                  </div>
+                </div>
+                <div class="identity-fields">
+                  <div class="form-grid-2">
+                    <label class="field">
+                      <span>助手名字</span>
+                      <input id="f-name" class="ctrl-input" type="text" required placeholder="例：Ragdoll / DeepSeek" />
+                    </label>
+                    <label class="field">
+                      <span>@ 呼出别名（空格分隔）</span>
+                      <input id="f-aliases" class="ctrl-input" type="text" placeholder="例：@ragdoll @opus" />
+                    </label>
+                  </div>
+                  <div class="field">
+                    <span>信号色</span>
+                    <div class="color-swatches" id="f-colors"></div>
+                    <div class="color-conflict-hint hidden" id="f-color-hint"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Locked Provider / Model Badge (shown in Edit mode) -->
+              <div class="locked-identity hidden" id="locked-identity">
+                <span class="locked-badge">🔒 提供方与模型已定死（创建后不可更改，如需换模型请点下方「复制副本」）</span>
+                <div class="locked-vals">
+                  <span id="locked-provider-val"></span>
+                  <span class="sep">·</span>
+                  <span id="locked-model-val"></span>
+                </div>
+              </div>
+
+              <!-- Provider & Fixed Model (editable on Create, locked on Edit) -->
+              <div id="provider-model-fields">
+                <div class="form-grid-2">
+                  <label class="field">
+                    <span>提供方 / 接入协议</span>
+                    <select id="f-adapter" class="ctrl-select">
+                      <option value="claude">Claude Code CLI (claude)</option>
+                      <option value="codex">OpenAI Codex CLI (codex)</option>
+                      <option value="gemini">Google Gemini CLI (gemini)</option>
+                      <option value="agy">Antigravity CLI (agy)</option>
+                      <option value="custom-cli">自定义本地 CLI (stdin / {prompt})</option>
+                      <option value="openai-api">OpenAI 兼容 HTTP API</option>
+                      <option value="anthropic-api">Anthropic Messages HTTP API</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>固定模型（创建后锁定，点击可选常用型号或手填）</span>
+                    <input id="f-model" class="ctrl-input" type="text" list="f-model-list" placeholder="例：claude-opus-4-6 / deepseek-reasoner" />
+                    <datalist id="f-model-list"></datalist>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Thinking / Reasoning Effort (Always adjustable!) -->
+              <div class="field">
+                <span>思考强度 <span style="color:var(--accent-amber)">（随时可调，下轮即刻生效）</span></span>
+                <div class="effort-bar" id="f-effort-bar"></div>
+              </div>
+
+              <!-- CLI Section -->
+              <div class="form-section" id="sec-cli">
+                <div class="form-grid-2">
+                  <label class="field">
+                    <span>CLI 命令名或绝对路径</span>
+                    <input id="f-command" class="ctrl-input" type="text" placeholder="例：claude / codex / opencode / C:\...\cli.exe" />
+                  </label>
+                  <label class="field">
+                    <span>附加命令行参数（可选）</span>
+                    <input id="f-extra-args" class="ctrl-input" type="text" placeholder="例：run --model deepseek-r1（支持 {prompt}）" />
+                  </label>
+                </div>
+              </div>
+
+              <!-- API Section -->
+              <div class="form-section hidden" id="sec-api">
+                <div class="api-presets-bar" id="api-presets-bar"></div>
+                <div class="form-grid-2">
+                  <label class="field">
+                    <span>API Base URL</span>
+                    <input id="f-base-url" class="ctrl-input" type="text" placeholder="https://api.deepseek.com/v1" />
+                  </label>
+                  <label class="field">
+                    <span>API Key（支持明文或 <code>env:变量名</code>；Ollama 可留空）</span>
+                    <div class="secret-wrap">
+                      <input id="f-api-key" class="ctrl-input" type="password" autocomplete="off" placeholder="sk-... 或 env:DEEPSEEK_API_KEY" />
+                      <button type="button" id="btn-toggle-secret" class="mini-link secret-eye">显示</button>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              <label class="field">
+                <span>讨论室角色定位（注入给所有队友的花名册简介）</span>
+                <textarea id="f-role" class="brief-textarea" rows="2" placeholder="描述它擅长什么视角、负责挑刺还是发散..."></textarea>
+              </label>
+
+              <!-- Live Test Result Banner -->
+              <div class="test-result hidden" id="f-test-result"></div>
+
+              <div class="studio-foot">
+                <div class="studio-foot-left">
+                  <button type="button" id="btn-test-node" class="top-btn">⚡ 测试连通</button>
+                  <button type="button" id="btn-clone-node" class="top-btn hidden">复制副本</button>
+                  <button type="button" id="btn-delete-node" class="top-btn top-btn-danger hidden">删除节点</button>
+                </div>
+                <div class="studio-foot-right">
+                  <label class="morph-check">
+                    <input id="f-enabled" type="checkbox" checked />
+                    <span>保存后立即参会</span>
+                  </label>
+                  <button type="submit" id="btn-save-node" class="btn-primary-act">保存并生效</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast-stack" id="toast-stack"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

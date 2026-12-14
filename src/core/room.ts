@@ -1,0 +1,3076 @@
+import { TurnTiming } from './turn-timing.js';
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { CodexAdapter } from '../adapters/codex.js';
+import { assembleTurnPrompts, type PromptScenario } from './context.js';
+import { resolveSecretValue } from './config.js';
+import { PassLoopTracker, PingPongTracker } from './guards.js';
+import { TurnInboxManager } from './inbox.js';
+import { extractDecisionLedger, mergeLedgerIntoPinnedBrief } from './ledger.js';
+import { parseA2AMentions, parseUserMentions } from './mention.js';
+import { assignPresetRoles, TEAM_PRESETS } from './presets.js';
+import {
+  deriveSessionTitle,
+  deriveTitleFromMessages,
+  exportSessionMarkdown,
+  isLowSignalGreeting,
+  rebuildTurns,
+  type SessionStore,
+} from './store.js';
+import {
+  resolveAdapterCapabilities,
+  type ActiveProtocol,
+  type ActiveTurnSnapshot,
+  type AdapterKind,
+  type AgentAdapter,
+  type AgentConfig,
+  type AgentRuntimeState,
+  type AgentSessionSlot,
+  type BrainstormConfig,
+  type CodexHookStatus,
+  type DecisionLedger,
+  type FailedVoter,
+  type InboxDeliveryState,
+  type InboxItem,
+  type InboxPriority,
+  type Message,
+  type MessageQuote,
+  type NativeSessionBinding,
+  type PermissionMode,
+  type PingPongWarning,
+  type ProcessStep,
+  type ReasoningEffort,
+  type RoomEvent,
+  type SessionMeta,
+  type SessionRecord,
+  type ThinkingChannel,
+  type TokenUsage,
+  type TurnDiagnostics,
+  type TurnProcess,
+  type TurnPromptSummary,
+  type TurnRecord,
+  type TurnStatus,
+  type VoteResult,
+} from './types.js';
+import { buildVotePrompt, formatVoteResultMarkdown, tallyVotes } from './vote.js';
+
+export interface BrainstormRoomOptions {
+  readonly config: BrainstormConfig;
+  readonly adapters: ReadonlyMap<AdapterKind, AgentAdapter>;
+  readonly cwd: string;
+  readonly store?: SessionStore;
+  readonly existingSession?: SessionRecord;
+}
+
+interface WaveBudget {
+  readonly startedAt: number;
+  readonly maxTurns: number;
+  readonly maxTokens: number;
+  readonly maxDurationMs: number;
+  turnsStarted: number;
+  tokensUsed: number;
+  trippedReason?: string;
+}
+
+interface WaveContext {
+  readonly waveId: string;
+  readonly signal: AbortSignal;
+  readonly controller: AbortController;
+  readonly budget: WaveBudget;
+  readonly replyToSeq?: number;
+  abortReason?: string;
+}
+
+interface TurnExecutionOptions {
+  readonly queuedAt?: number;
+  readonly agent: AgentConfig;
+  readonly scenario: PromptScenario;
+  readonly hop: number;
+  readonly phase?: string;
+  readonly taskInstruction?: string;
+  readonly directMessageFrom?: string;
+  readonly pingPongWarning?: PingPongWarning;
+  /** Snapshot ceiling for blind parallel turns so siblings cannot see each other. */
+  readonly visibleMessagesSnapshot?: readonly Message[];
+  /** Force this turn into read-only observer mode when supported by the adapter. */
+  readonly forceReadOnly?: boolean;
+  /** Marks a concurrent roundtable-aside turn so targeted steer & live UI distinguish it. */
+  readonly isAside?: boolean;
+  /** Override persisted Message.phase independently of TurnRecord/LiveCard phase label. */
+  readonly messagePhase?: string;
+  /** Extra metadata merged onto the persisted Message.meta. */
+  readonly messageMeta?: Record<string, unknown>;
+  /** Execution identity recorded on the turn (see `TurnRecord`). */
+  readonly waveId: string;
+  readonly replyToSeq?: number;
+  readonly parentTurnId?: string;
+  readonly retryOf?: string;
+  readonly signal: AbortSignal;
+  readonly waveContext?: WaveContext;
+  readonly inboxRelaySource?: {
+    readonly turnId: string;
+    readonly itemIds: readonly string[];
+    readonly seqs: readonly number[];
+  };
+}
+
+interface TurnOutcome {
+  readonly agent: AgentConfig;
+  readonly status: TurnStatus;
+  readonly message?: Message;
+  readonly error?: string;
+  readonly turn?: TurnRecord;
+  readonly undeliveredInbox?: readonly InboxItem[];
+}
+
+interface ActiveWaveRecord {
+  readonly waveId: string;
+  readonly kind: 'free-pass' | 'roundtable' | 'exclusive';
+  readonly controller: AbortController;
+  readonly promise: Promise<unknown>;
+  readonly waveContext: WaveContext;
+}
+
+interface PendingPass {
+  readonly target: AgentConfig;
+  readonly chain: readonly string[];
+  readonly fromId?: string;
+  readonly fromName?: string;
+  readonly warning?: PingPongWarning;
+  readonly taskInstruction?: string;
+  /** The turn that passed the ball to this one. */
+  readonly parentTurnId?: string;
+  /** The turn this one re-runs (see `continuePendingTargets`). */
+  readonly retryOf?: string;
+  readonly inboxRelaySource?: {
+    readonly turnId: string;
+    readonly itemIds: readonly string[];
+    readonly seqs: readonly number[];
+  };
+}
+
+interface MutableActiveTurn {
+  lastActivityAt?: number;
+  readonly turnId: string;
+  readonly agentId: string;
+  readonly agentName: string;
+  readonly model?: string;
+  readonly phase?: string;
+  readonly isAside?: boolean;
+  readonly fromName?: string;
+  readonly turnController: AbortController;
+  abortReason?: string;
+  readonly effectivePermissionMode: PermissionMode;
+  readonly hasWriteLease: boolean;
+  thinking: string;
+  thinkingChannel?: ThinkingChannel;
+  readonly steps: ProcessStep[];
+  text: string;
+  tool?: string;
+  readonly startedAt: number;
+}
+
+/**
+ * The room did not start the requested task at all — it is being replaced or shut
+ * down, a room switch cancelled the queued request, or another wave holds the room.
+ * Nothing was run and nothing was recorded, so the caller may safely ask again.
+ */
+export class TaskNotAcceptedError extends Error {}
+
+/** One scheduled turn of a wave step (see `runTurnBatch`). */
+interface TurnRequest {
+  readonly agent: AgentConfig;
+  readonly run: (queuedAt: number) => Promise<TurnOutcome>;
+}
+
+const NON_SESSION_ERROR_RE =
+  /\b(?:401|403|429|500|502|503|504)\b|unauthoriz|forbidden|auth(?:entication|orization)?\s*(?:failed|error|required)|api[\s_-]?key|rate[\s_-]?limit|quota|timeout|timed?\s*out|econnrefused|econnreset|enotfound|etimedout|bad gateway|service unavailable|network\s+error|超时|认证失败|鉴权/i;
+
+const SESSION_INVALID_ERROR_RE =
+  /(?:session|conversation|thread)(?:[\s_-]*id)?\s*(?:not found|does not exist|doesn't exist|expired|invalid|missing|unknown|corrupt(?:ed)?)|(?:no|invalid|expired|unknown|missing|not found|nonexistent|stale)\s+(?:.{0,24}\s)?(?:session|conversation|thread)(?:\s*id)?|no such (?:session|conversation|thread)|could not find (?:.{0,24}\s)?(?:session|conversation|thread)|(?:resume|resuming)\s+(?:.{0,24}\s)?(?:not found|expired|invalid)|会话不存在|会话已失效|无法恢复会话/i;
+
+function isLikelySessionInvalidError(message: string): boolean {
+  if (NON_SESSION_ERROR_RE.test(message)) return false;
+  return SESSION_INVALID_ERROR_RE.test(message);
+}
+
+function formatOutcomeGapList(outcomes: readonly TurnOutcome[]): string {
+  return outcomes
+    .map((o) => (o.error ? `${o.agent.name}（${o.error}）` : o.agent.name))
+    .join('、');
+}
+
+function getTokenUsageTotal(usage?: TokenUsage): number {
+  if (!usage) return 0;
+  return typeof usage.totalTokens === 'number'
+    ? usage.totalTokens
+    : (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
+}
+
+function redactDiagnosticSecrets(text: string, agent: AgentConfig): string {
+  let out = text
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,})/g, 'sk-••••')
+    .replace(/\b(Bearer\s+)[^\s"']+/gi, '$1••••')
+    .replace(/(--?(?:api[_-]?key|token|secret|password|authorization)[=\s]+)[^\s"']+/gi, '$1••••');
+  const secrets: string[] = [];
+  const resolvedKey = resolveSecretValue(agent.apiKey);
+  if (resolvedKey) secrets.push(resolvedKey);
+  if (agent.apiKey && !agent.apiKey.toLowerCase().startsWith('env:')) secrets.push(agent.apiKey);
+  if (agent.env) {
+    for (const val of Object.values(agent.env)) {
+      if (val) secrets.push(val);
+    }
+  }
+  for (const secret of secrets) {
+    if (secret.length >= 6) {
+      out = out.split(secret).join('••••');
+    }
+  }
+  return out;
+}
+
+function sanitizeDiagnosticArgs(args: readonly string[], agent: AgentConfig): string[] {
+  return args.map((arg) => {
+    const redacted = redactDiagnosticSecrets(arg, agent);
+    return redacted.length > 160 ? `${redacted.slice(0, 160)}…` : redacted;
+  });
+}
+
+function waitForPromiseOrAbort(promise: Promise<unknown>, signals: readonly AbortSignal[]): Promise<void> {
+  if (signals.some((s) => s.aborted)) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const cleanup = () => {
+      for (const s of signals) {
+        s.removeEventListener('abort', onAbort);
+      }
+    };
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => done();
+    for (const s of signals) {
+      s.addEventListener('abort', onAbort, { once: true });
+    }
+    void promise.then(done, done);
+  });
+}
+
+function mergeTokenUsage(a?: TokenUsage, b?: TokenUsage): TokenUsage | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  const inputTokens = (a.inputTokens ?? 0) + (b.inputTokens ?? 0);
+  const outputTokens = (a.outputTokens ?? 0) + (b.outputTokens ?? 0);
+  const thinkingTokens = (a.thinkingTokens ?? 0) + (b.thinkingTokens ?? 0);
+  const totalTokens = getTokenUsageTotal(a) + getTokenUsageTotal(b);
+  return {
+    inputTokens,
+    outputTokens,
+    ...(thinkingTokens > 0 ? { thinkingTokens } : {}),
+    totalTokens,
+  };
+}
+
+export class BrainstormRoom {
+  private readonly emitter = new EventEmitter();
+  private readonly config: BrainstormConfig;
+  private readonly adapters: ReadonlyMap<AdapterKind, AgentAdapter>;
+  private readonly cwd: string;
+  private readonly store?: SessionStore;
+  private readonly pingPong: PingPongTracker;
+  private readonly loopTracker: PassLoopTracker;
+
+  private readonly meta: SessionMeta;
+  private readonly messages: Message[] = [];
+  private readonly agentStates = new Map<string, AgentRuntimeState>();
+  /** Ephemeral per-roundtable side-chat session slots (isolated from primary & observer slots). */
+  private readonly asideSessions = new Map<string, AgentSessionSlot>();
+  private activeProtocol: ActiveProtocol | null = null;
+  /** Every agent turn started in this room, in start order — the room's execution history. */
+  private readonly turns: TurnRecord[] = [];
+  /** Live state of the turns that are running, keyed by turn id (one slot per turn, never per member). */
+  private readonly activeTurns = new Map<string, MutableActiveTurn>();
+  /** Currently running turnId per agentId (at most one active turn per agent). */
+  private readonly busyTurnByAgent = new Map<string, string>();
+  /** Active wave promises keyed by waveId (supports concurrent free-pass side waves). */
+  private readonly activeWaves = new Map<string, ActiveWaveRecord>();
+  /** Active turn promises keyed by turnId (allows targeted single-agent steer/wait). */
+  private readonly activeTurnPromises = new Map<string, Promise<unknown>>();
+  /** Queued admission waiters keyed by agentId so targeted abort/seal cancels both active and waiting turns. */
+  private readonly pendingAgentWaiters = new Map<
+    string,
+    Set<{ readonly controller: AbortController; readonly settled: Promise<void> }>
+  >();
+  /** Workspace write-permission lease holder when room permissionMode is edit/full. */
+  private writeLeaseHolder: { readonly turnId: string; readonly agentId: string; readonly agentName: string } | null = null;
+  private readonly inboxManager: TurnInboxManager;
+  private decisionLedger?: DecisionLedger;
+  private persisted = false;
+  private nextSeq = 1;
+  /** Tail of the chain of serialized steer requests (see `steerUserMessage`). */
+  private steerChain: Promise<void> = Promise.resolve();
+  /**
+   * `active` rooms accept work. `seal()` moves a room to `closing` — nothing new may
+   * start in it — and a fully drained room is `closed`.
+   */
+  private lifecycle: 'active' | 'closing' | 'closed' = 'active';
+  /** Bumped whenever the room is sealed: steers queued before that moment are cancelled for good. */
+  private steerEpoch = 0;
+
+  constructor(options: BrainstormRoomOptions) {
+    this.config = options.config;
+    this.adapters = options.adapters;
+    this.cwd = options.cwd;
+    this.store = options.store;
+    this.pingPong = new PingPongTracker(options.config.pingPongThreshold);
+    this.loopTracker = new PassLoopTracker(options.config.pingPongThreshold);
+
+    if (options.existingSession) {
+      this.persisted = true;
+      this.meta = options.existingSession.meta;
+      this.messages.push(...options.existingSession.messages);
+      const maxSeq = this.messages.reduce((acc, m) => Math.max(acc, m.seq), 0);
+      this.nextSeq = maxSeq + 1;
+      for (const [id, st] of Object.entries(options.existingSession.agentStates)) {
+        this.agentStates.set(id, { ...st });
+      }
+      // Rebuilt from the journal's turn records — or, for journals written before turns
+      // were recorded, from the replies and traces they hold — so routing and retry
+      // state after a reload follow exactly the rules a live room does.
+      this.turns.push(...rebuildTurns(options.existingSession.messages, options.existingSession.turns));
+      this.decisionLedger = options.existingSession.decisionLedger;
+    } else {
+      const now = Date.now();
+      const id = `bs-${new Date(now).toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
+      this.meta = { id, createdAt: now, updatedAt: now, cwd: options.cwd };
+    }
+
+    this.inboxManager = new TurnInboxManager(this.cwd, this.meta.id, ({ turnId, agentId, agentName, items }) => {
+      const adapter = this.adapters.get(
+        this.config.agents.find((a) => a.id === agentId)?.adapter ?? ('' as AdapterKind),
+      );
+      if (adapter instanceof CodexAdapter) {
+        adapter.markHookVerified(this.cwd);
+      }
+      const itemIds = items.map((it) => it.id);
+      const seqs = items.map((it) => it.seq).filter((s): s is number => typeof s === 'number');
+      this.emit({
+        type: 'inbox_delivered',
+        turnId,
+        agentId,
+        agentName,
+        itemIds,
+        seqs,
+        deliveryState: 'hook_emitted',
+      });
+    });
+  }
+
+  private ensurePersisted(): void {
+    if (this.persisted || !this.store) return;
+    this.store.createSession(this.meta);
+    this.persisted = true;
+  }
+
+  get sessionId(): string {
+    return this.meta.id;
+  }
+
+  get workspaceCwd(): string {
+    return this.cwd;
+  }
+
+  get isBusy(): boolean {
+    return this.activeWaves.size > 0;
+  }
+
+  getActiveProtocol(): ActiveProtocol | null {
+    return this.activeProtocol;
+  }
+
+  private hasRoundtableRunning(): boolean {
+    return [...this.activeWaves.values()].some((w) => w.kind === 'roundtable');
+  }
+
+  getBusyAgentIds(): string[] {
+    return [...this.busyTurnByAgent.keys()];
+  }
+
+  getActiveTurns(): ActiveTurnSnapshot[] {
+    return [...this.activeTurns.values()].map((t) => {
+      const counts = this.inboxManager.getCounts(t.turnId);
+      return {
+        turnId: t.turnId,
+        agentId: t.agentId,
+        agentName: t.agentName,
+        ...(t.model ? { model: t.model } : {}),
+        ...(t.phase ? { phase: t.phase } : {}),
+        ...(t.isAside ? { isAside: true } : {}),
+        ...(t.fromName ? { fromName: t.fromName } : {}),
+        thinking: t.thinking,
+        ...(t.thinkingChannel ? { thinkingChannel: t.thinkingChannel } : {}),
+        steps: [...t.steps],
+        text: t.text,
+        ...(t.tool ? { tool: t.tool } : {}),
+        startedAt: t.startedAt,
+        lastActivityAt: t.lastActivityAt,
+        effectivePermissionMode: t.effectivePermissionMode,
+        hasWriteLease: t.hasWriteLease,
+        pendingInboxCount: counts.pending,
+        deliveredInboxCount: counts.delivered,
+        hookSupported: counts.hookSupported,
+        ...(counts.hookStatus ? { hookStatus: counts.hookStatus } : {}),
+      };
+    });
+  }
+
+  /** The room's execution history: one record per agent turn, in start order. */
+  getTurns(): readonly TurnRecord[] {
+    return this.turns;
+  }
+
+  /**
+   * The member who last *completed* a turn — where an un-addressed message goes under
+   * `last-responder`. Use message order (turn records are in start order), so
+   * a reloaded room routes exactly like one that has been running (a failed or canceled
+   * turn never makes its member the last responder).
+   */
+  private get lastResponderId(): string | null {
+    const enabled = new Set(this.getEnabledAgents().map(a => a.id));
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (m?.role === 'agent' && enabled.has(m.senderId) &&
+          m.meta?.status !== 'failed' && m.meta?.status !== 'canceled') return m.senderId;
+    }
+    return null;
+  }
+
+  private lastUserMessage(): Message | undefined {
+    for (let i = this.messages.length - 1; i >= 0; i -= 1) {
+      const msg = this.messages[i];
+      if (msg?.role === 'user') return msg;
+    }
+    return undefined;
+  }
+
+  /**
+   * For the latest user request: every member that has not completed it, each with the
+   * turn to re-run if that member had already tried. A member only counts as done when
+   * their LATEST turn for that request completed — an earlier success must not mask a
+   * later failure (e.g. a pass back to them), and a turn that answers a different
+   * request (a summary) never settles this one.
+   */
+  private getPendingWork(): Array<{ readonly agent: AgentConfig; readonly retryOf?: string }> {
+    const lastUser = this.lastUserMessage();
+    if (!lastUser || lastUser.phase === 'roundtable:topic' || lastUser.phase === 'vote:call') return [];
+
+    const latest = new Map<string, TurnRecord>();
+    for (const turn of this.turns) {
+      if (turn.replyToSeq === lastUser.seq || turn.consumedMessageSeqs?.includes(lastUser.seq)) {
+        latest.set(turn.agentId, turn);
+      }
+    }
+
+    const enabledById = new Map(this.getEnabledAgents().map((a) => [a.id, a]));
+    const pending: Array<{ readonly agent: AgentConfig; readonly retryOf?: string }> = [];
+    const addIfPending = (agentId: string) => {
+      if (latest.get(agentId)?.status === 'completed') return;
+      if (pending.some((p) => p.agent.id === agentId)) return;
+      const agent = enabledById.get(agentId);
+      if (!agent) return;
+      const lastTurn = latest.get(agentId);
+      pending.push(lastTurn && lastTurn.status !== 'running' ? { agent, retryOf: lastTurn.id } : { agent });
+    };
+
+    for (const targetId of lastUser.targets ?? []) addIfPending(targetId);
+    for (const agentId of latest.keys()) addIfPending(agentId);
+
+    return pending;
+  }
+
+  /**
+   * Enabled members that were addressed in the latest user turn (or took it up since)
+   * and have not yet produced a completed reply.
+   */
+  getPendingTargets(): AgentConfig[] {
+    return this.getPendingWork().map((p) => p.agent);
+  }
+
+  getAgents(): readonly AgentConfig[] {
+    return this.config.agents;
+  }
+
+  getEnabledAgents(): AgentConfig[] {
+    return this.config.agents.filter((a) => a.enabled);
+  }
+
+  getMessages(): readonly Message[] {
+    return this.messages;
+  }
+
+  getConfig(): BrainstormConfig {
+    return this.config;
+  }
+
+  getPinnedBrief(): string {
+    return this.meta.pinnedBrief ?? '';
+  }
+
+  getDecisionLedger(): DecisionLedger | undefined {
+    return this.decisionLedger;
+  }
+
+  private recordDecisionLedger(ledger: DecisionLedger): void {
+    this.decisionLedger = ledger;
+    this.ensurePersisted();
+    this.store?.appendLedger(this.meta.id, ledger);
+    this.emit({ type: 'ledger_update', ledger });
+  }
+
+  pinDecisionLedgerToBrief(): string | null {
+    if (!this.decisionLedger) return null;
+    const current = this.getPinnedBrief();
+    const next = mergeLedgerIntoPinnedBrief(current, this.decisionLedger);
+    if (next !== current) {
+      this.setPinnedBrief(next);
+    }
+    return this.getPinnedBrief();
+  }
+
+  clearDecisionLedger(): void {
+    const hadLedger = this.decisionLedger !== undefined;
+    this.decisionLedger = undefined;
+    if (this.persisted && hadLedger) {
+      this.store?.appendLedger(this.meta.id, null);
+    }
+    this.emit({ type: 'ledger_update', ledger: null });
+  }
+
+  getTitle(): string {
+    return this.meta.title?.trim() || deriveTitleFromMessages(this.messages, this.meta.pinnedBrief);
+  }
+
+  setTitle(title: string, pinned = true): void {
+    const trimmed = title.trim();
+    this.meta.title = trimmed || undefined;
+    this.meta.titlePinned = pinned && Boolean(trimmed);
+    this.ensurePersisted();
+    this.store?.appendMeta({ ...this.meta, updatedAt: Date.now() });
+  }
+
+  private maybeAutoTitle(userText: string): void {
+    if (this.meta.titlePinned) return;
+    // If we already have a substantive auto-title, keep it stable; if the existing
+    // title came from a bare greeting ("你好"), upgrade it on the first real topic.
+    const alreadyHasRealTitle = Boolean(this.meta.title && !isLowSignalGreeting(this.meta.title));
+    if (alreadyHasRealTitle) return;
+    if (isLowSignalGreeting(userText) && this.meta.title) return;
+
+    const derived = deriveSessionTitle(userText);
+    if (!derived) return;
+    this.meta.title = derived;
+    this.ensurePersisted();
+    this.store?.appendMeta({ ...this.meta, updatedAt: Date.now() });
+  }
+
+  setPinnedBrief(brief: string): void {
+    this.meta.pinnedBrief = brief.trim();
+    this.ensurePersisted();
+    this.store?.appendMeta({ ...this.meta, updatedAt: Date.now() });
+    this.emit({
+      type: 'notice',
+      level: 'info',
+      text: this.meta.pinnedBrief ? '已更新钉住的讨论背景（Pinned Brief），后续每轮自动置顶注入。' : '已清空钉住的讨论背景。',
+    });
+  }
+
+  applyPreset(presetId: string): boolean {
+    const preset = TEAM_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return false;
+    assignPresetRoles(preset, this.config.agents);
+    this.emit({
+      type: 'notice',
+      level: 'info',
+      text: `已切换小队预设「${preset.name}」，各节点角色视角已更新。`,
+    });
+    return true;
+  }
+
+  /** Reset one agent's native CLI session binding (e.g. after editing model/command/URL). */
+  resetAgentSession(agentId: string): void {
+    const prev = this.agentStates.get(agentId);
+    if (prev) {
+      this.saveAgentState(agentId, { sessionId: undefined, lastSeenSeq: 0 });
+    }
+  }
+
+  /** Live-adjust an assistant's reasoning/thinking effort without losing conversation history. */
+  setAgentEffort(agentId: string, effort: ReasoningEffort): AgentConfig | null {
+    const agent = this.config.agents.find((a) => a.id === agentId);
+    if (!agent) return null;
+    agent.reasoningEffort = effort;
+    this.emit({
+      type: 'notice',
+      level: 'info',
+      text: `${agent.avatar ? `${agent.avatar} ` : ''}${agent.name} 的思考强度已调整为 ${effort.toUpperCase()}（下轮生效）。`,
+    });
+    return agent;
+  }
+
+  toggleAgent(agentIdOrHandle: string): AgentConfig | null {
+    const normalized = agentIdOrHandle.trim().toLowerCase().replace(/^@/, '');
+    const agent = this.config.agents.find(
+      (a) =>
+        a.id.toLowerCase() === normalized ||
+        a.name.toLowerCase() === normalized ||
+        a.aliases.some((alias) => alias.toLowerCase().replace(/^@/, '') === normalized),
+    );
+    if (!agent) return null;
+    agent.enabled = !agent.enabled;
+    return agent;
+  }
+
+  onEvent(listener: (event: RoomEvent) => void): () => void {
+    this.emitter.on('event', listener);
+    return () => {
+      this.emitter.off('event', listener);
+    };
+  }
+
+  private emit(event: RoomEvent): void {
+    this.emitter.emit('event', event);
+  }
+
+  abortCurrentWave(target?: { readonly agentId?: string; readonly turnId?: string; readonly reason?: string }): boolean {
+    if (target?.turnId && target.agentId && this.busyTurnByAgent.get(target.agentId) !== target.turnId) return false;
+    if (target?.turnId && !target.agentId) {
+      const live = this.activeTurns.get(target.turnId);
+      if (!live) return false;
+      live.abortReason ??= target.reason ?? '已由用户手动中止该回合';
+      live.turnController.abort();
+      return true;
+    }
+    if (target?.agentId) {
+      let aborted = false;
+      const reason = target.reason ?? '已由用户手动中止该节点回合';
+      const turnId = this.busyTurnByAgent.get(target.agentId);
+      if (turnId) {
+        const live = this.activeTurns.get(turnId);
+        if (live) {
+          live.abortReason ??= reason;
+          live.turnController.abort();
+          aborted = true;
+        }
+      }
+      const waiters = this.pendingAgentWaiters.get(target.agentId);
+      if (waiters && waiters.size > 0) {
+        for (const waiter of waiters) {
+          waiter.controller.abort();
+          aborted = true;
+        }
+      }
+      return aborted;
+    }
+    const hasPendingWaiters = [...this.pendingAgentWaiters.values()].some((set) => set.size > 0);
+    if (this.activeWaves.size === 0 && this.activeTurns.size === 0 && !hasPendingWaiters) return false;
+    const reason = target?.reason ?? '已由用户手动停止当前回合';
+    for (const wave of this.activeWaves.values()) {
+      wave.waveContext.abortReason ??= reason;
+      wave.controller.abort();
+    }
+    for (const live of this.activeTurns.values()) {
+      live.abortReason ??= reason;
+      live.turnController.abort();
+    }
+    for (const waiters of this.pendingAgentWaiters.values()) {
+      for (const waiter of waiters) {
+        waiter.controller.abort();
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Switch execution permission tier at runtime ('read-only' | 'edit' | 'full').
+   * Clears cached native CLI sessionIds (while preserving all room messages)
+   * so the very next turn spawns each CLI under the new flags and receives
+   * the full room context cleanly.
+   */
+  setPermissionMode(mode: PermissionMode): boolean {
+    if (this.config.permissionMode === mode) return false;
+    this.config.permissionMode = mode;
+    this.config.allowEdit = mode !== 'read-only';
+
+    for (const agent of this.config.agents) {
+      const prev = this.agentStates.get(agent.id);
+      if (prev) {
+        this.saveAgentState(agent.id, {
+          sessionId: undefined,
+          lastSeenSeq: 0,
+        });
+      }
+    }
+
+    const label =
+      mode === 'full'
+        ? '全自动模式 (FULL AUTO：读写文件 + 任意命令/Git 放行)'
+        : mode === 'edit'
+          ? '文件编辑模式 (EDIT FILES：允许改文件 + 只读 Git 查询)'
+          : '只读安全模式 (READ-ONLY：仅读文件 + 只读 Git 查询)';
+
+    this.emit({
+      type: 'notice',
+      level: mode === 'full' ? 'warn' : 'info',
+      text: `权限已切换为 ${label}，已重置底层 CLI 会话绑定，下一轮即刻生效。`,
+    });
+    return true;
+  }
+
+  /** Backward-compatible boolean helper. */
+  setAllowEdit(allowEdit: boolean): boolean {
+    return this.setPermissionMode(allowEdit ? 'edit' : 'read-only');
+  }
+
+  private addMessage(params: Omit<Message, 'id' | 'seq' | 'timestamp'>): Message {
+    const msg: Message = {
+      id: randomUUID(),
+      seq: this.nextSeq++,
+      timestamp: Date.now(),
+      ...params,
+    };
+    this.messages.push(msg);
+    this.ensurePersisted();
+    this.store?.appendMessage(this.meta.id, msg);
+    if (msg.role === 'user') {
+      this.maybeAutoTitle(msg.content);
+    }
+    this.emit({ type: 'message', message: msg });
+    return msg;
+  }
+
+  private getAgentState(agentId: string): AgentRuntimeState {
+    let st = this.agentStates.get(agentId);
+    if (!st) {
+      st = { lastSeenSeq: 0 };
+      this.agentStates.set(agentId, st);
+    }
+    return st;
+  }
+
+  private saveAgentState(agentId: string, state: AgentRuntimeState): void {
+    this.agentStates.set(agentId, state);
+    if (this.persisted) {
+      this.store?.saveAgentState(this.meta.id, agentId, state);
+    }
+  }
+
+  private saveAgentSlotState(
+    agentId: string,
+    slotKind: 'primary' | 'observer' | 'aside',
+    nextSlot: AgentSessionSlot,
+  ): void {
+    if (slotKind === 'aside') {
+      this.asideSessions.set(agentId, nextSlot);
+      return;
+    }
+    const prev = this.getAgentState(agentId);
+    if (slotKind === 'primary') {
+      this.saveAgentState(agentId, {
+        ...nextSlot,
+        ...(prev.observerSession ? { observerSession: prev.observerSession } : {}),
+      });
+      return;
+    }
+    this.saveAgentState(agentId, {
+      ...prev,
+      observerSession: nextSlot,
+    });
+  }
+
+  private buildSessionBindingMeta(
+    agent: AgentConfig,
+    permissionMode: PermissionMode = this.config.permissionMode,
+  ): Omit<NativeSessionBinding, 'sessionId'> {
+    return {
+      adapter: agent.adapter,
+      ...(agent.model ? { model: agent.model } : {}),
+      ...(agent.command ? { command: agent.command } : {}),
+      ...(agent.apiBaseUrl ? { apiBaseUrl: agent.apiBaseUrl } : {}),
+      cwd: this.cwd,
+      permissionMode,
+    };
+  }
+
+  private isSessionBindingValid(
+    state: AgentRuntimeState,
+    agent: AgentConfig,
+    permissionMode: PermissionMode = this.config.permissionMode,
+  ): boolean {
+    if (!state.sessionId || !state.binding) return false;
+    const b = state.binding;
+    return (
+      b.sessionId === state.sessionId &&
+      b.adapter === agent.adapter &&
+      (b.model ?? '') === (agent.model ?? '') &&
+      (b.command ?? '') === (agent.command ?? '') &&
+      (b.apiBaseUrl ?? '') === (agent.apiBaseUrl ?? '') &&
+      b.cwd === this.cwd &&
+      b.permissionMode === permissionMode
+    );
+  }
+
+  private resolveFallbackTargets(): AgentConfig[] {
+    const enabled = this.getEnabledAgents();
+    if (enabled.length === 0) return [];
+
+    if (this.config.fallbackTarget === 'all') {
+      return enabled;
+    }
+
+    if (this.config.fallbackTarget === 'last-responder' && this.lastResponderId) {
+      const last = enabled.find((a) => a.id === this.lastResponderId);
+      if (last) return [last];
+    }
+
+    return enabled[0] ? [enabled[0]] : [];
+  }
+
+  /** False once the room is being replaced or shut down: it no longer accepts tasks. */
+  get isAcceptingWork(): boolean {
+    return this.lifecycle === 'active';
+  }
+
+  /** Throws unless the room still accepts work (it is not being replaced or shut down). */
+  private assertAcceptsWork(): void {
+    if (this.lifecycle !== 'active') {
+      throw new TaskNotAcceptedError('房间正在关闭，不能再启动新的回合。');
+    }
+  }
+
+  private tripWaveBudget(
+    budget: WaveBudget,
+    controller: AbortController,
+    reason: string,
+    abortInFlight: boolean,
+  ): void {
+    if (!budget.trippedReason) {
+      budget.trippedReason = reason;
+      this.emit({ type: 'notice', level: 'warn', text: reason });
+    }
+    if (abortInFlight && !controller.signal.aborted) {
+      controller.abort();
+    }
+  }
+
+  /**
+   * Run `fn` under a tracked wave controller.
+   * - Exclusive waves (vote / summarize / direct sendUserMessage) require an idle room.
+   * - Roundtable waves (`kind: 'roundtable'`) require an idle room to start, and allow
+   *   concurrent `free-pass` aside waves (`roundtable-aside`) while running.
+   * - Concurrent free-pass side waves (`requireIdleRoom: false`) may overlap free-pass
+   *   or roundtable waves, as long as no exclusive wave (`vote` / `summarize`) is running.
+   */
+  private async runWithWaveController<T>(
+    fn: (wave: WaveContext) => Promise<T>,
+    onAcquired?: () => void,
+    options?: { readonly kind?: 'free-pass' | 'roundtable' | 'exclusive'; readonly requireIdleRoom?: boolean },
+  ): Promise<T> {
+    this.assertAcceptsWork();
+    const kind = options?.kind ?? 'exclusive';
+    const requireIdleRoom = options?.requireIdleRoom ?? true;
+    const hasExclusiveRunning = [...this.activeWaves.values()].some((w) => w.kind === 'exclusive');
+    const hasRoundtableRunning = this.hasRoundtableRunning();
+
+    if (requireIdleRoom && this.activeWaves.size > 0) {
+      throw new TaskNotAcceptedError('Room already has an active turn wave in progress.');
+    }
+    if (!requireIdleRoom && hasExclusiveRunning) {
+      throw new TaskNotAcceptedError('当前正在进行投票或总结独占回合，请等待完成或中止后再发送。');
+    }
+    if (!requireIdleRoom && hasRoundtableRunning && kind !== 'free-pass') {
+      throw new TaskNotAcceptedError('当前正在进行圆桌讨论，不能同时启动另一个协议回合。');
+    }
+
+    onAcquired?.();
+    const controller = new AbortController();
+    const budget: WaveBudget = {
+      startedAt: Date.now(),
+      maxTurns: Math.max(0, this.config.maxTurnsPerWave ?? 0),
+      maxTokens: Math.max(0, this.config.maxWaveTokens ?? 0),
+      maxDurationMs: Math.max(0, this.config.maxWaveDurationMs ?? 0),
+      turnsStarted: 0,
+      tokensUsed: 0,
+    };
+    const durationTimer =
+      budget.maxDurationMs > 0
+        ? setTimeout(() => {
+            const label =
+              budget.maxDurationMs >= 1000
+                ? `${Math.round(budget.maxDurationMs / 1000)}s`
+                : `${budget.maxDurationMs}ms`;
+            this.tripWaveBudget(
+              budget,
+              controller,
+              `⚡ 已达到单波次总时长预算上限（${label}），已自动中止并熔断本波次。`,
+              true,
+            );
+          }, budget.maxDurationMs)
+        : undefined;
+    durationTimer?.unref();
+
+    // One id per wave: every turn it starts carries it (see `TurnRecord`).
+    const waveId = randomUUID();
+    const waveContext: WaveContext = { waveId, signal: controller.signal, controller, budget };
+    const wavePromise = fn(waveContext);
+    const record: ActiveWaveRecord = { waveId, kind, controller, promise: wavePromise, waveContext };
+    this.activeWaves.set(waveId, record);
+    try {
+      return await wavePromise;
+    } finally {
+      if (durationTimer) clearTimeout(durationTimer);
+      this.activeWaves.delete(waveId);
+    }
+  }
+
+  /** Wait for all active waves (if any) to finish settling after an abort. */
+  private async waitForActiveWaves(): Promise<void> {
+    const waves = [...this.activeWaves.values()].map((w) => w.promise.catch(() => undefined));
+    if (waves.length === 0) return;
+    await Promise.all(waves);
+  }
+
+  /** Wait for specific running or admission-queued agents' turns to finish settling after targeted abort. */
+  private async waitForAgentTurns(agentIds: readonly string[]): Promise<void> {
+    const pending: Promise<unknown>[] = [];
+    for (const id of agentIds) {
+      const turnId = this.busyTurnByAgent.get(id);
+      if (turnId) {
+        const p = this.activeTurnPromises.get(turnId);
+        if (p) pending.push(p.catch(() => undefined));
+      }
+      const waiters = this.pendingAgentWaiters.get(id);
+      if (waiters) {
+        for (const waiter of waiters) {
+          pending.push(waiter.settled.catch(() => undefined));
+        }
+      }
+    }
+    if (pending.length > 0) {
+      await Promise.all(pending);
+    }
+  }
+
+  /**
+   * Retire this room (it is about to be replaced, or the server is shutting down): no
+   * wave can start in it any more, queued steers are rejected and all running waves are
+   * aborted. Whatever runs in the workspace next can therefore never overlap with a
+   * turn started through this room.
+   */
+  seal(): void {
+    if (this.lifecycle !== 'active') return;
+    this.lifecycle = 'closing';
+    // Steers queued before this moment belong to the room that is being left. They are
+    // cancelled for good — also when the switch is later abandoned (see steerUserMessage).
+    this.steerEpoch += 1;
+    const closeReason = '会话切换或服务关闭，已中止进行中的回合';
+    for (const wave of this.activeWaves.values()) {
+      wave.waveContext.abortReason ??= closeReason;
+      wave.controller.abort();
+    }
+    for (const live of this.activeTurns.values()) {
+      live.abortReason ??= closeReason;
+      live.turnController.abort();
+    }
+    for (const waiters of this.pendingAgentWaiters.values()) {
+      for (const waiter of waiters) {
+        waiter.controller.abort();
+      }
+    }
+  }
+
+  /**
+   * Seal the room, then resolve once all waves and the steer queue have drained (the room
+   * is then `closed`). If they have not drained within `timeoutMs` the promise rejects
+   * instead — the caller must not move on while a turn may still be running — and the
+   * room is unsealed, because it remains the current room and has to keep working.
+   */
+  async close(timeoutMs = 5000): Promise<void> {
+    this.seal();
+    // Captured once: in a sealed room nothing new can be enqueued or started.
+    const waves = [...this.activeWaves.values()].map((w) => w.promise.catch(() => undefined));
+    const steers = this.steerChain;
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<'timed out'>((resolveTimedOut) => {
+      timer = setTimeout(() => resolveTimedOut('timed out'), timeoutMs);
+    });
+    try {
+      const drained = Promise.all([...waves, steers]).then(() => 'drained' as const);
+      if ((await Promise.race([drained, timedOut])) === 'timed out') {
+        this.lifecycle = 'active';
+        throw new Error(`房间的回合在 ${timeoutMs} ms 内未能停止，已取消本次操作，请稍后重试`);
+      }
+      this.inboxManager.disposeAll();
+      this.lifecycle = 'closed';
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Mid-flight Steer: abort the running wave(s) cleanly, wait for child processes to
+   * settle, and dispatch the steering input.
+   *
+   * Steers are serialized: each one waits until the previous steer has finished aborting
+   * its predecessor and has taken over the room, so two quick steers queue up instead of
+   * racing for the same slot.
+   */
+  async steerUserMessage(text: string, quote?: MessageQuote): Promise<void> {
+    // Checked before joining the queue as well as after leaving it: a room that is
+    // sealing must not be left with a steer that only fails once it reaches the front.
+    this.assertAcceptsWork();
+    const epoch = this.steerEpoch;
+    let markAcquired = () => {};
+    const acquired = new Promise<void>((resolveAcquired) => {
+      markAcquired = resolveAcquired;
+    });
+    const previous = this.steerChain;
+    this.steerChain = acquired;
+    await previous;
+    try {
+      this.assertFreePassAllowed('steer');
+      if (epoch !== this.steerEpoch) throw new TaskNotAcceptedError('房间已切换，请重新发送。');
+      if (this.activeWaves.size > 0) {
+        this.abortCurrentWave({ reason: '收到中途纠偏指令 (Steer)，已中止旧回合按新指示推进' });
+        this.emit({
+          type: 'notice',
+          level: 'info',
+          text: '⚡ 收到中途纠偏指令 (Steer)：已中止当前进行中的回合，立即按新指示推进。',
+        });
+        await this.waitForActiveWaves();
+      }
+      this.assertAcceptsWork();
+      if (epoch !== this.steerEpoch) {
+        // A room switch sealed this room while the steer was waiting. Even though the
+        // switch was abandoned and the room is active again, the user has been told the
+        // room was being switched: run the stale steer now would be a surprise.
+        throw new TaskNotAcceptedError('这条消息因房间切换已被取消，请重新发送。');
+      }
+      await this.sendUserMessage(text, markAcquired, quote);
+    } finally {
+      // Never keep later steers waiting, even if this one was rejected before acquiring.
+      markAcquired();
+    }
+  }
+
+  /**
+   * Run one step of a wave. A member never runs twice in the same step (first
+   * occurrence wins). Read-only turns (including protocol steps with
+   * `forceReadOnly: true`) cannot interfere with each other and run in parallel;
+   * as soon as agents may write to the shared workspace they take turns, so two
+   * CLIs never race on the same files, git index or build output. Any adapter
+   * lacking read-only isolation (`supportsReadOnly: false`) still serializes via
+   * the room write lease inside `executeAgentTurn`.
+   */
+  private async runTurnBatch(
+    turns: readonly TurnRequest[],
+    signal: AbortSignal,
+    budget?: WaveBudget,
+    options?: { readonly forceReadOnly?: boolean },
+  ): Promise<TurnOutcome[]> {
+    const seen = new Set<string>();
+    const queuedAt = Date.now();
+    const batch = turns.filter((turn) => {
+      if (seen.has(turn.agent.id)) return false;
+      seen.add(turn.agent.id);
+      return true;
+    });
+
+    if (this.config.permissionMode === 'read-only' || options?.forceReadOnly) {
+      return Promise.all(batch.map((turn) => turn.run(queuedAt)));
+    }
+
+    if (batch.length > 1) {
+      this.emit({
+        type: 'notice',
+        level: 'info',
+        text: `当前为写权限模式，${batch.length} 个成员将依次执行，避免同时改动同一工作区。`,
+      });
+    }
+    const outcomes: TurnOutcome[] = [];
+    for (const turn of batch) {
+      if (signal.aborted || budget?.trippedReason) break;
+      outcomes.push(await turn.run(queuedAt));
+      if (signal.aborted || budget?.trippedReason) break; // the remaining members were never started
+    }
+    return outcomes;
+  }
+
+  private buildTurnMeta(params: {
+    readonly agent: AgentConfig;
+    readonly durationMs: number;
+    readonly ttftMs?: number;
+    readonly timing: TurnDiagnostics['timing'];
+    readonly status?: TurnStatus;
+    readonly error?: string;
+    readonly usage?: TokenUsage;
+    readonly thinkingBuf: string;
+    readonly thinkingChannel?: ThinkingChannel;
+    readonly processSteps: readonly ProcessStep[];
+    readonly diagCommand?: string;
+    readonly diagArgs?: readonly string[];
+    readonly diagExitCode?: number | null;
+    readonly diagStderr?: string;
+    readonly toolsUsed: readonly string[];
+    readonly promptSummary?: TurnPromptSummary;
+    readonly configuredPermissionMode?: PermissionMode;
+    readonly effectivePermissionMode?: PermissionMode;
+    readonly hasWriteLease?: boolean;
+  }): Record<string, unknown> {
+    const {
+      agent,
+      durationMs,
+      ttftMs,
+      status,
+      error,
+      usage,
+      thinkingBuf,
+      thinkingChannel,
+      processSteps,
+      diagCommand,
+      diagArgs,
+      diagExitCode,
+      diagStderr,
+      toolsUsed,
+      promptSummary,
+      configuredPermissionMode,
+      effectivePermissionMode,
+      hasWriteLease,
+    } = params;
+
+    const cfgPerm = configuredPermissionMode ?? this.config.permissionMode;
+    const effPerm = effectivePermissionMode ?? cfgPerm;
+    const cleanStderr = diagStderr ? redactDiagnosticSecrets(diagStderr, agent) : undefined;
+    const diagnostics: TurnDiagnostics | undefined =
+      params.timing || diagCommand || promptSummary || ttftMs !== undefined
+        ? {
+            command: diagCommand ?? agent.command ?? agent.adapter,
+            args: sanitizeDiagnosticArgs(diagArgs ?? [], agent),
+            timing: params.timing,
+            durationMs,
+            ...(ttftMs !== undefined ? { ttftMs } : {}),
+            permissionMode: effPerm,
+            configuredPermissionMode: cfgPerm,
+            effectivePermissionMode: effPerm,
+            ...(hasWriteLease !== undefined ? { hasWriteLease } : {}),
+            ...(diagExitCode !== undefined ? { exitCode: diagExitCode } : {}),
+            ...(cleanStderr ? { stderr: cleanStderr } : {}),
+            ...(toolsUsed.length > 0 ? { toolsUsed } : {}),
+            ...(promptSummary ? { promptSummary } : {}),
+          }
+        : undefined;
+
+    const trimmedThinking = thinkingBuf.trim();
+    const thinkingTokens = usage?.thinkingTokens;
+    const processInfo: TurnProcess | undefined =
+      trimmedThinking || (thinkingTokens && thinkingTokens > 0) || processSteps.length > 0
+        ? {
+            ...(trimmedThinking ? { thinking: trimmedThinking, thinkingChannel: thinkingChannel ?? 'reasoning' } : {}),
+            ...(thinkingTokens && thinkingTokens > 0 ? { thinkingTokens } : {}),
+            ...(processSteps.length > 0 ? { steps: processSteps } : {}),
+          }
+        : undefined;
+
+    return {
+      durationMs,
+      sessionSlot: cfgPerm !== effPerm && effPerm === 'read-only' ? 'observer' : 'primary',
+      ...(status && status !== 'completed' ? { status } : {}),
+      ...(error ? { error } : {}),
+      ...(agent.avatar ? { avatar: agent.avatar } : {}),
+      ...(agent.model ? { model: agent.model } : {}),
+      ...(agent.reasoningEffort && agent.reasoningEffort !== 'auto' ? { effort: agent.reasoningEffort } : {}),
+      ...(usage ? { usage } : {}),
+      ...(processInfo ? { process: processInfo } : {}),
+      ...(diagnostics ? { diagnostics } : {}),
+    };
+  }
+
+  /**
+   * Open the execution record of a turn and register the turn as live. The record is
+   * journaled right away, so a turn that never finishes still leaves a trace.
+   */
+  private beginTurn(
+    opts: TurnExecutionOptions,
+    lease: { readonly effectivePermissionMode: PermissionMode; readonly hasWriteLease: boolean },
+  ): { turn: TurnRecord; live: MutableActiveTurn } {
+    const { agent, phase, directMessageFrom } = opts;
+    if (this.busyTurnByAgent.has(agent.id)) {
+      throw new Error(`Invariant violation: agent "${agent.id}" already has an active turn.`);
+    }
+    if (lease.hasWriteLease && this.writeLeaseHolder !== null) {
+      throw new Error(
+        `Invariant violation: write lease already held by "${this.writeLeaseHolder.agentId}" when starting "${agent.id}".`,
+      );
+    }
+    const turn: TurnRecord = {
+      id: randomUUID(),
+      waveId: opts.waveId,
+      effectivePermissionMode: lease.effectivePermissionMode,
+      agentId: agent.id,
+      ...(opts.parentTurnId ? { parentTurnId: opts.parentTurnId } : {}),
+      ...(opts.retryOf ? { retryOf: opts.retryOf } : {}),
+      ...(opts.replyToSeq !== undefined ? { replyToSeq: opts.replyToSeq } : {}),
+      ...(phase ? { phase } : {}),
+      startedAt: Date.now(),
+      status: 'running',
+      toolsUsed: [],
+    };
+    this.turns.push(turn);
+    if (this.persisted) this.store?.appendTurn(this.meta.id, turn);
+
+    const turnController = new AbortController();
+    const live: MutableActiveTurn = {
+      turnId: turn.id,
+      agentId: agent.id,
+      agentName: agent.name,
+      ...(agent.model ? { model: agent.model } : {}),
+      ...(phase ? { phase } : {}),
+      ...(opts.isAside ? { isAside: true } : {}),
+      ...(directMessageFrom ? { fromName: directMessageFrom } : {}),
+      turnController,
+      effectivePermissionMode: lease.effectivePermissionMode,
+      hasWriteLease: lease.hasWriteLease,
+      thinking: '',
+      steps: [],
+      text: '',
+      startedAt: turn.startedAt,
+    };
+    this.activeTurns.set(turn.id, live);
+    this.busyTurnByAgent.set(agent.id, turn.id);
+    if (lease.hasWriteLease) {
+      this.writeLeaseHolder = { turnId: turn.id, agentId: agent.id, agentName: agent.name };
+    }
+    return { turn, live };
+  }
+
+  /** Close a turn's record with its final status and journal it. */
+  private finishTurn(turn: TurnRecord, status: TurnStatus, detail: { error?: string; messageId?: string } = {}): void {
+    turn.status = status;
+    turn.finishedAt = Date.now();
+    if (detail.error) turn.error = detail.error;
+    if (detail.messageId) turn.messageId = detail.messageId;
+    this.activeTurns.delete(turn.id);
+    if (this.busyTurnByAgent.get(turn.agentId) === turn.id) {
+      this.busyTurnByAgent.delete(turn.agentId);
+    }
+    if (this.writeLeaseHolder?.turnId === turn.id) {
+      this.writeLeaseHolder = null;
+    }
+    if (this.persisted) this.store?.appendTurn(this.meta.id, turn);
+  }
+
+  private tryReserveWaveInvocation(
+    waveContext: WaveContext | undefined,
+    options: { readonly abortOnTrip?: boolean } = {},
+  ): boolean {
+    if (!waveContext) return true;
+    const { budget, controller } = waveContext;
+    const abortOnTrip = options.abortOnTrip !== false;
+    if (budget.trippedReason) return false;
+    if (budget.maxDurationMs > 0 && Date.now() - budget.startedAt >= budget.maxDurationMs) {
+      const label =
+        budget.maxDurationMs >= 1000
+          ? `${Math.round(budget.maxDurationMs / 1000)}s`
+          : `${budget.maxDurationMs}ms`;
+      this.tripWaveBudget(
+        budget,
+        controller,
+        `⚡ 已达到单波次总时长预算上限（${label}），已自动中止并熔断本波次。`,
+        abortOnTrip,
+      );
+      return false;
+    }
+    if (budget.maxTokens > 0 && budget.tokensUsed >= budget.maxTokens) {
+      this.tripWaveBudget(
+        budget,
+        controller,
+        `⚡ 已达到单波次 Token 预算上限（${budget.tokensUsed}/${budget.maxTokens}），已熔断后续执行并将控制权交回给你。`,
+        abortOnTrip,
+      );
+      return false;
+    }
+    if (budget.maxTurns > 0 && budget.turnsStarted >= budget.maxTurns) {
+      this.tripWaveBudget(
+        budget,
+        controller,
+        `⚡ 已达到单波次调用次数预算上限（${budget.maxTurns} 次），已熔断后续调用并将控制权交回给你。`,
+        false,
+      );
+      return false;
+    }
+    budget.turnsStarted += 1;
+    return true;
+  }
+
+  private async executeAgentTurn(opts: TurnExecutionOptions): Promise<TurnOutcome> {
+    const { agent, scenario, hop, phase, taskInstruction, directMessageFrom, pingPongWarning, signal, waveContext } = opts;
+    const adapter = this.adapters.get(agent.adapter);
+    const queuedAt = opts.queuedAt ?? Date.now();
+    const capabilities = resolveAdapterCapabilities(adapter, agent.adapter);
+    const forceReadOnly = Boolean(opts.forceReadOnly && capabilities.supportsReadOnly);
+
+    // Atomic single-agent mutex + adapter read-only capability admission barrier:
+    // While waiting we hold NEITHER an agent slot NOR the write lease, so deadlocks are
+    // structurally impossible. Once the loop exits, slot + lease acquisition happen with
+    // zero intervening awaits.
+    const waitController = new AbortController();
+    let resolveWaitSettled = () => {};
+    const waitSettled = new Promise<void>((resolve) => {
+      resolveWaitSettled = resolve;
+    });
+    const waiterRecord = { controller: waitController, settled: waitSettled };
+    let waiterSet = this.pendingAgentWaiters.get(agent.id);
+    if (!waiterSet) {
+      waiterSet = new Set();
+      this.pendingAgentWaiters.set(agent.id, waiterSet);
+    }
+    waiterSet.add(waiterRecord);
+
+    let notifiedWriteWait = false;
+    try {
+      while (true) {
+        if (signal.aborted || waitController.signal.aborted || waveContext?.budget.trippedReason) {
+          return { agent, status: 'canceled', error: waveContext?.budget.trippedReason };
+        }
+        const existingTurnId = this.busyTurnByAgent.get(agent.id);
+        if (existingTurnId) {
+          const existingPromise = this.activeTurnPromises.get(existingTurnId);
+          if (existingPromise) {
+            await waitForPromiseOrAbort(existingPromise, [signal, waitController.signal]);
+            continue;
+          }
+        }
+        const needsWriteLease = !forceReadOnly && this.config.permissionMode !== 'read-only' && !capabilities.supportsReadOnly;
+        if (needsWriteLease && this.writeLeaseHolder !== null) {
+          const holder = this.writeLeaseHolder;
+          const holderPromise = this.activeTurnPromises.get(holder.turnId);
+          if (!notifiedWriteWait) {
+            notifiedWriteWait = true;
+            this.emit({
+              type: 'notice',
+              level: 'info',
+              text: `⏳ ${holder.agentName} 正在持有工作区写锁，${agent.name}（${agent.adapter}）无法保证只读隔离，已排队等待写锁释放。`,
+            });
+          }
+          if (holderPromise) {
+            await waitForPromiseOrAbort(holderPromise, [signal, waitController.signal]);
+            continue;
+          }
+        }
+        break;
+      }
+    } finally {
+      waiterSet.delete(waiterRecord);
+      if (waiterSet.size === 0) {
+        this.pendingAgentWaiters.delete(agent.id);
+      }
+      resolveWaitSettled();
+    }
+
+    if (signal.aborted || waitController.signal.aborted || waveContext?.budget.trippedReason) {
+      return { agent, status: 'canceled', error: waveContext?.budget.trippedReason };
+    }
+
+    if (!this.tryReserveWaveInvocation(waveContext)) {
+      return { agent, status: 'canceled', error: waveContext?.budget.trippedReason };
+    }
+
+    // Workspace write-lease isolation: when room is in edit/full and another active agent
+    // already holds the write lease, concurrent read-only-capable observer turns auto-downgrade
+    // to read-only. Adapters without read-only guarantees waited above until the lease was free.
+    const configuredPermissionMode: PermissionMode = this.config.permissionMode;
+    let effectivePermissionMode: PermissionMode = configuredPermissionMode;
+    let hasWriteLease = false;
+    let writeLeaseHolderName: string | undefined;
+    if (configuredPermissionMode !== 'read-only') {
+      if (forceReadOnly) {
+        effectivePermissionMode = 'read-only';
+      } else if (this.writeLeaseHolder === null) {
+        hasWriteLease = true;
+      } else {
+        effectivePermissionMode = 'read-only';
+        writeLeaseHolderName = this.writeLeaseHolder.agentName;
+      }
+    }
+    const downgradedToReadOnly = effectivePermissionMode !== configuredPermissionMode;
+
+    const { turn, live: activeEntry } = this.beginTurn(opts, { effectivePermissionMode, hasWriteLease });
+    const startedAt = turn.startedAt;
+    const timing = new TurnTiming(queuedAt, startedAt);
+    const turnSignal = activeEntry.turnController.signal;
+    const onWaveAbort = () => activeEntry.turnController.abort();
+    if (signal.aborted) {
+      activeEntry.turnController.abort();
+    } else {
+      signal.addEventListener('abort', onWaveAbort, { once: true });
+    }
+
+    if (downgradedToReadOnly && writeLeaseHolderName) {
+      this.emit({
+        type: 'notice',
+        level: 'info',
+        text: `🔒 ${writeLeaseHolderName} 正在持有工作区写锁，${agent.name} 本轮自动以只读参谋视角并发参与。`,
+      });
+    }
+
+    let resolveTurnPromise = () => {};
+    const turnSettled = new Promise<void>((resolve) => {
+      resolveTurnPromise = resolve;
+    });
+    this.activeTurnPromises.set(turn.id, turnSettled);
+
+    // The single way a turn ends: its record is closed, journaled and announced.
+    let finished = false;
+    const finish = (
+      status: TurnStatus,
+      detail: { error?: string; message?: Message; undeliveredInbox?: readonly InboxItem[] } = {},
+    ): TurnOutcome => {
+      finished = true;
+      signal.removeEventListener('abort', onWaveAbort);
+      this.finishTurn(turn, status, { error: detail.error, messageId: detail.message?.id });
+      this.activeTurnPromises.delete(turn.id);
+      resolveTurnPromise();
+      this.emit({
+        type: 'turn_end',
+        agentId: agent.id,
+        agentName: agent.name,
+        status,
+        message: detail.message,
+        error: detail.error,
+        turnId: turn.id,
+        waveId: turn.waveId,
+      });
+      if (waveContext) {
+        const { budget, controller } = waveContext;
+        if (budget.maxTokens > 0 && budget.tokensUsed >= budget.maxTokens) {
+          this.tripWaveBudget(
+            budget,
+            controller,
+            `⚡ 已达到单波次 Token 预算上限（${budget.tokensUsed}/${budget.maxTokens}），已熔断后续执行并将控制权交回给你。`,
+            true,
+          );
+        } else if (budget.trippedReason && budget.maxDurationMs > 0 && Date.now() - budget.startedAt >= budget.maxDurationMs) {
+          if (!controller.signal.aborted) controller.abort();
+        }
+      }
+      return {
+        agent,
+        status,
+        message: detail.message,
+        error: detail.error,
+        turn,
+        ...(detail.undeliveredInbox?.length ? { undeliveredInbox: detail.undeliveredInbox } : {}),
+      };
+    };
+
+    try {
+      if (!adapter) {
+        const err = `未注册适配器：${agent.adapter}`;
+        this.emit({
+          type: 'turn_start', startedAt,
+          agentId: agent.id,
+          agentName: agent.name,
+          hop,
+          phase,
+          fromName: directMessageFrom,
+          turnId: turn.id,
+          waveId: turn.waveId,
+          configuredPermissionMode,
+          effectivePermissionMode,
+          hasWriteLease,
+        });
+        const saved = this.addMessage({
+          role: 'agent',
+          senderId: agent.id,
+          senderName: agent.name,
+          content: `⚠️ 回合失败：${err}`,
+          phase,
+          meta: this.buildTurnMeta({
+            agent,
+            durationMs: Date.now() - startedAt,
+            timing: timing.snapshot(Date.now()),
+            status: 'failed',
+            error: err,
+            thinkingBuf: '',
+            processSteps: [],
+            toolsUsed: [],
+            configuredPermissionMode,
+            effectivePermissionMode,
+            hasWriteLease,
+          }),
+        });
+        return finish('failed', { error: err, message: saved });
+      }
+
+      const slotKind: 'primary' | 'observer' | 'aside' =
+        scenario === 'roundtable-aside' ? 'aside' : downgradedToReadOnly ? 'observer' : 'primary';
+      const persistedRoot = this.getAgentState(agent.id);
+      let runtimeState: AgentSessionSlot =
+        slotKind === 'aside'
+          ? this.asideSessions.get(agent.id)
+            ? { ...this.asideSessions.get(agent.id)! }
+            : { lastSeenSeq: 0 }
+          : slotKind === 'observer'
+            ? persistedRoot.observerSession
+              ? { ...persistedRoot.observerSession }
+              : { lastSeenSeq: 0 }
+            : {
+                sessionId: persistedRoot.sessionId,
+                lastSeenSeq: persistedRoot.lastSeenSeq,
+                deliveredSeqs: persistedRoot.deliveredSeqs,
+                ...(persistedRoot.binding ? { binding: persistedRoot.binding } : {}),
+              };
+      let sessionState: 'fresh' | 'resumed' | 'unbound' = runtimeState.sessionId ? 'resumed' : 'fresh';
+      if (runtimeState.sessionId && !this.isSessionBindingValid(runtimeState, agent, effectivePermissionMode)) {
+        runtimeState = { sessionId: undefined, lastSeenSeq: 0 };
+        sessionState = 'unbound';
+        this.saveAgentSlotState(agent.id, slotKind, runtimeState);
+        if (slotKind === 'primary') {
+          this.emit({
+            type: 'notice',
+            level: 'info',
+            text: `${agent.name} 的运行配置或权限已变化，已重置原生会话绑定并切换为完整上下文。`,
+          });
+        }
+      }
+
+      const inboxConfig = this.inboxManager.openTurn({
+        turnId: turn.id,
+        agentId: agent.id,
+        agentName: agent.name,
+        adapter: agent.adapter,
+        agentEnv: agent.env,
+      });
+      const hookInfo = this.inboxManager.getTurnHookInfo(turn.id);
+
+      const messagesForContext = opts.visibleMessagesSnapshot ?? this.messages;
+      let latestVisibleSeq = 0;
+
+      this.emit({
+        type: 'turn_start', startedAt,
+        agentId: agent.id,
+        agentName: agent.name,
+        hop,
+        phase,
+        ...(opts.isAside ? { isAside: true } : {}),
+        fromName: directMessageFrom,
+        turnId: turn.id,
+        waveId: turn.waveId,
+        configuredPermissionMode,
+        effectivePermissionMode,
+        hasWriteLease,
+        hookSupported: hookInfo.hookSupported,
+        ...(hookInfo.hookStatus ? { hookStatus: hookInfo.hookStatus } : {}),
+      });
+
+      if (opts.inboxRelaySource) {
+        this.emit({
+          type: 'inbox_status',
+          turnId: opts.inboxRelaySource.turnId,
+          agentId: agent.id,
+          agentName: agent.name,
+          itemIds: opts.inboxRelaySource.itemIds,
+          seqs: opts.inboxRelaySource.seqs,
+          deliveryState: 'followup_started',
+        });
+      }
+
+      let accumulated = '';
+      let thinkingBuf = '';
+      let thinkingChannel: ThinkingChannel | undefined;
+      let finalOverride: string | undefined;
+      let errorMessage: string | undefined;
+      let discoveredSessionId = runtimeState.sessionId;
+      let usage: TokenUsage | undefined;
+      let diagStderr: string | undefined;
+      let diagExitCode: number | null | undefined;
+      let diagCommand: string | undefined;
+      let diagArgs: readonly string[] | undefined;
+      let ttftMs: number | undefined;
+      let promptSummary: TurnPromptSummary | undefined;
+      // Recorded on the turn as it happens: what the agent may have changed outside the timeline.
+      const toolsUsed = turn.toolsUsed;
+      const processSteps: ProcessStep[] = [];
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const attemptStartedAt = Date.now();
+        accumulated = '';
+        thinkingBuf = '';
+        thinkingChannel = undefined;
+        finalOverride = undefined;
+        errorMessage = undefined;
+        discoveredSessionId = runtimeState.sessionId;
+        let attemptUsage: TokenUsage | undefined;
+        diagStderr = undefined;
+        diagExitCode = undefined;
+        diagCommand = undefined;
+        diagArgs = undefined;
+        ttftMs = undefined;
+        processSteps.length = 0;
+
+        // Capture real-time progress snapshots of other peers currently executing in this room.
+        const livePeerTurns = (scenario === 'free-pass' || scenario === 'roundtable-aside') && this.activeTurns.size > 1
+          ? this.getActiveTurns().filter((t) => t.turnId !== turn.id && t.agentId !== agent.id)
+          : undefined;
+        const isStatelessHttp = agent.adapter === 'openai-api' || agent.adapter === 'anthropic-api';
+        latestVisibleSeq = messagesForContext.at(-1)?.seq ?? 0;
+        const assembled = assembleTurnPrompts({
+          agent,
+          allAgents: this.config.agents,
+          messages: messagesForContext,
+          sessionSlot: slotKind,
+          deliveredSeqs: runtimeState.deliveredSeqs,
+          relaySeqs: opts.inboxRelaySource?.seqs,
+          lastSeenSeq: runtimeState.lastSeenSeq,
+          hasNativeSession: Boolean(runtimeState.sessionId),
+          permissionMode: effectivePermissionMode,
+          pinnedBrief: this.meta.pinnedBrief,
+          scenario,
+          taskInstruction,
+          directMessageFrom,
+          pingPongWarning,
+          budgetChars: this.config.contextBudgetChars,
+          remainingHops: Math.max(0, this.config.maxAutoHops - hop),
+          livePeerTurns,
+          writeLeaseHolderName,
+          includeStructured: isStatelessHttp,
+          sessionState,
+          sessionId: runtimeState.sessionId,
+        });
+        const { prompt, structuredPrompt } = assembled;
+        promptSummary = assembled.summary;
+
+        try {
+          timing.beginAttempt(Date.now());
+          for await (const event of adapter.invoke({
+            onSpawn: () => timing.spawned(Date.now()),
+            agent,
+            prompt,
+            ...(structuredPrompt ? { structuredPrompt } : {}),
+            cwd: this.cwd,
+            sessionId: runtimeState.sessionId,
+            permissionMode: effectivePermissionMode,
+            allowEdit: effectivePermissionMode !== 'read-only',
+            timeoutMs: this.config.turnTimeoutMs,
+            signal: turnSignal,
+            ...(inboxConfig ? { inbox: inboxConfig } : {}),
+          })) {
+            const eventAt = Date.now();
+            timing.observe(event, eventAt);
+            if (event.type === 'tool_use' || event.type === 'text_delta' || event.type === 'thinking_delta') {
+              activeEntry.lastActivityAt = eventAt;
+            }
+            if (event.type === 'session_init') {
+              discoveredSessionId = event.sessionId;
+              // Persist discovered native sessionId early (into primary, observer, or aside slot) so mid-turn interrupts resume cleanly.
+              if (discoveredSessionId) {
+                this.saveAgentSlotState(agent.id, slotKind, {
+                  sessionId: discoveredSessionId,
+                  lastSeenSeq: runtimeState.lastSeenSeq,
+                  deliveredSeqs: runtimeState.deliveredSeqs,
+                  binding: {
+                    sessionId: discoveredSessionId,
+                    ...this.buildSessionBindingMeta(agent, effectivePermissionMode),
+                  },
+                });
+              }
+            } else if (event.type === 'thinking_delta') {
+              if (ttftMs === undefined) ttftMs = Math.max(0, Date.now() - attemptStartedAt);
+              thinkingBuf += event.text;
+              if (event.channel) thinkingChannel = event.channel;
+              activeEntry.thinking = thinkingBuf;
+              if (thinkingChannel) activeEntry.thinkingChannel = thinkingChannel;
+              this.emit({
+                type: 'thinking_delta',
+                agentId: agent.id,
+                agentName: agent.name,
+                text: event.text,
+                channel: event.channel,
+              });
+            } else if (event.type === 'text_delta') {
+              if (ttftMs === undefined) ttftMs = Math.max(0, Date.now() - attemptStartedAt);
+              accumulated += event.text;
+              activeEntry.text = accumulated;
+              activeEntry.tool = undefined;
+              this.emit({ type: 'text_delta', agentId: agent.id, agentName: agent.name, text: event.text });
+            } else if (event.type === 'tool_use') {
+              toolsUsed.push(event.toolName);
+              const step: ProcessStep = {
+                kind: 'tool',
+                offsetMs: Math.max(0, eventAt - startedAt),
+                name: event.toolName,
+                ...(event.summary ? { summary: event.summary } : {}),
+              };
+              processSteps.push(step);
+              activeEntry.steps.push(step);
+              activeEntry.tool = event.toolName;
+              this.emit({
+                type: 'tool_use',
+                agentId: agent.id,
+                agentName: agent.name,
+                toolName: event.toolName,
+                summary: event.summary,
+              });
+            } else if (event.type === 'error') {
+              errorMessage = event.message;
+            } else if (event.type === 'done') {
+              if (event.finalText && !accumulated.trim()) {
+                finalOverride = event.finalText;
+              }
+              if (event.usage) attemptUsage = event.usage;
+              if (event.stderr) diagStderr = event.stderr;
+              if (event.exitCode !== undefined) diagExitCode = event.exitCode;
+              if (event.command) diagCommand = event.command;
+              if (event.args) diagArgs = event.args;
+            }
+          }
+        } catch (err) {
+          if (!turnSignal.aborted) {
+            errorMessage = err instanceof Error ? err.message : String(err);
+          }
+        }
+
+        if (attemptUsage) {
+          usage = mergeTokenUsage(usage, attemptUsage);
+          if (waveContext) {
+            waveContext.budget.tokensUsed += getTokenUsageTotal(attemptUsage);
+          }
+        }
+
+        const attemptContent = (accumulated || finalOverride || '').trim();
+        const canSelfHeal =
+          attempt === 0 &&
+          !turnSignal.aborted &&
+          Boolean(runtimeState.sessionId) &&
+          Boolean(errorMessage) &&
+          toolsUsed.length === 0 &&
+          !attemptContent &&
+          isLikelySessionInvalidError(errorMessage!);
+        if (canSelfHeal) {
+          const staleId = runtimeState.sessionId!;
+          runtimeState = { sessionId: undefined, lastSeenSeq: 0 };
+          sessionState = 'unbound';
+          this.saveAgentSlotState(agent.id, slotKind, runtimeState);
+          // Defer aborting the wave until `finish()` so this turn still records its failure cleanly.
+          if (!this.tryReserveWaveInvocation(waveContext, { abortOnTrip: false })) {
+            break;
+          }
+          activeEntry.thinking = '';
+          activeEntry.text = '';
+          activeEntry.tool = undefined;
+          activeEntry.steps.length = 0;
+          this.emit({
+            type: 'notice',
+            level: 'warn',
+            text: `${agent.name} 原生会话（${staleId}）已失效，已自动解绑并用完整上下文重试一次。`,
+          });
+          continue;
+        }
+        break;
+      }
+
+      const { undelivered, deliveredItems, deliveredSeqs } = this.inboxManager.closeTurn(turn.id);
+      const durationMs = Date.now() - startedAt;
+      const partialContent = (accumulated || finalOverride || '').trim();
+
+      const persistedPhase = opts.messagePhase ?? phase;
+      const extraMeta = {
+        ...(opts.messageMeta ?? {}),
+        sessionSlot: slotKind,
+      };
+
+      if (turnSignal.aborted) {
+        const cancelReason =
+          activeEntry.abortReason ??
+          waveContext?.abortReason ??
+          waveContext?.budget.trippedReason ??
+          '回合被外部中止信号取消';
+        const canceledContent = partialContent
+          ? `${partialContent}\n\n> ⏹ **回合已中止**：${cancelReason}`
+          : thinkingBuf.trim() || processSteps.length > 0
+            ? `⏹ **回合在完成正文前已中止**：${cancelReason}\n\n（上方保留了已产出的思考与工具轨迹）`
+            : `⏹ **回合已中止（尚未产生输出）**：${cancelReason}`;
+        const saved = this.addMessage({
+          role: 'agent',
+          senderId: agent.id,
+          senderName: agent.name,
+          content: canceledContent,
+          phase: persistedPhase,
+          meta: {
+            ...extraMeta,
+            ...this.buildTurnMeta({
+              agent,
+              durationMs,
+              timing: timing.snapshot(startedAt + durationMs),
+              ttftMs,
+              status: 'canceled',
+              error: cancelReason,
+              usage,
+              thinkingBuf,
+              thinkingChannel,
+              processSteps,
+              diagCommand,
+              diagArgs,
+              diagExitCode,
+              diagStderr,
+              toolsUsed,
+              promptSummary,
+              configuredPermissionMode,
+              effectivePermissionMode,
+              hasWriteLease,
+            }),
+          },
+        });
+        return finish('canceled', { error: cancelReason, message: saved });
+      }
+
+      if (errorMessage || !partialContent) {
+        const finalErr = errorMessage || '模型未返回任何内容';
+        const failedContent = partialContent
+          ? `${partialContent}\n\n> ⚠️ **回合异常中断**：${finalErr}`
+          : `⚠️ **回合执行失败**：${finalErr}`;
+        const saved = this.addMessage({
+          role: 'agent',
+          senderId: agent.id,
+          senderName: agent.name,
+          content: failedContent,
+          phase: persistedPhase,
+          meta: {
+            ...extraMeta,
+            ...this.buildTurnMeta({
+              agent,
+              durationMs,
+              timing: timing.snapshot(startedAt + durationMs),
+              ttftMs,
+              status: 'failed',
+              error: finalErr,
+              usage,
+              thinkingBuf,
+              thinkingChannel,
+              processSteps,
+              diagCommand,
+              diagArgs,
+              diagExitCode,
+              diagStderr,
+              toolsUsed,
+              promptSummary,
+              configuredPermissionMode,
+              effectivePermissionMode,
+              hasWriteLease,
+            }),
+          },
+        });
+        return finish('failed', { error: finalErr, message: saved });
+      }
+
+      const saved = this.addMessage({
+        role: 'agent',
+        senderId: agent.id,
+        senderName: agent.name,
+        content: partialContent,
+        phase: persistedPhase,
+        meta: {
+          ...extraMeta,
+          ...this.buildTurnMeta({
+            agent,
+            durationMs,
+            timing: timing.snapshot(startedAt + durationMs),
+            ttftMs,
+            usage,
+            thinkingBuf,
+            thinkingChannel,
+            processSteps,
+            diagCommand,
+            diagArgs,
+            diagExitCode,
+            diagStderr,
+            toolsUsed,
+            promptSummary,
+            configuredPermissionMode,
+            effectivePermissionMode,
+            hasWriteLease,
+          }),
+        },
+      });
+
+      const consumed = [...new Set([...deliveredSeqs, ...(opts.inboxRelaySource?.seqs ?? [])])];
+      if (consumed.length) turn.consumedMessageSeqs = consumed;
+      const outstandingReceipts = [...new Set([...(runtimeState.deliveredSeqs ?? []), ...deliveredSeqs])]
+        .filter(seq => seq > latestVisibleSeq);
+      // Only advance lastSeenSeq to what this agent actually read (not saved.seq),
+      // so sibling replies that completed earlier in the same parallel wave are
+      // never skipped on the next turn. Primary, observer & aside slots stay isolated.
+      this.saveAgentSlotState(agent.id, slotKind, {
+        sessionId: discoveredSessionId,
+        lastSeenSeq: Math.max(runtimeState.lastSeenSeq, latestVisibleSeq),
+        ...(discoveredSessionId && outstandingReceipts.length ? { deliveredSeqs: outstandingReceipts } : {}),
+        ...(discoveredSessionId
+          ? {
+              binding: {
+                sessionId: discoveredSessionId,
+                ...this.buildSessionBindingMeta(agent, effectivePermissionMode),
+              },
+            }
+          : {}),
+      });
+
+      if (deliveredItems.length > 0) {
+        this.emit({
+          type: 'inbox_status',
+          turnId: turn.id,
+          agentId: agent.id,
+          agentName: agent.name,
+          itemIds: deliveredItems.map((it) => it.id),
+          seqs: deliveredItems.map((it) => it.seq).filter((s): s is number => typeof s === 'number'),
+          deliveryState: 'turn_completed',
+        });
+      }
+      if (opts.inboxRelaySource) {
+        this.emit({
+          type: 'inbox_status',
+          turnId: opts.inboxRelaySource.turnId,
+          agentId: agent.id,
+          agentName: agent.name,
+          itemIds: opts.inboxRelaySource.itemIds,
+          seqs: opts.inboxRelaySource.seqs,
+          deliveryState: 'turn_completed',
+        });
+      }
+
+      return finish('completed', { message: saved, undeliveredInbox: undelivered });
+    } finally {
+      if (!finished) {
+        this.inboxManager.closeTurn(turn.id);
+        signal.removeEventListener('abort', onWaveAbort);
+        this.finishTurn(turn, 'failed', { error: 'Unexpected turn termination' });
+        this.activeTurnPromises.delete(turn.id);
+        resolveTurnPromise();
+      }
+    }
+  }
+
+  private enqueueToRunningAgent(
+    agent: AgentConfig,
+    msg: {
+      readonly seq?: number;
+      readonly fromId: string;
+      readonly fromName: string;
+      readonly content: string;
+      readonly priority?: InboxPriority;
+    },
+  ): boolean {
+    const busyTurnId = this.busyTurnByAgent.get(agent.id);
+    if (!busyTurnId) return false;
+    const res = this.inboxManager.enqueue(busyTurnId, msg);
+    if (!res.ok) {
+      this.emit({ type: 'notice', level: 'warn', text: `${agent.name}：${res.reason}` });
+      return false;
+    }
+    const deliveryState: InboxDeliveryState = res.item.deliveryState ?? (res.hookSupported ? 'queued' : 'fallback_pending');
+    const preview = msg.content.replace(/\s+/g, ' ').trim().slice(0, 90);
+    this.emit({
+      type: 'inbox_queued',
+      turnId: busyTurnId,
+      agentId: agent.id,
+      agentName: agent.name,
+      itemId: res.item.id,
+      ...(msg.seq !== undefined ? { seq: msg.seq } : {}),
+      fromId: msg.fromId,
+      fromName: msg.fromName,
+      priority: res.item.priority,
+      preview,
+      hookSupported: res.hookSupported,
+      deliveryState,
+      ...(res.hookStatus ? { hookStatus: res.hookStatus } : {}),
+    });
+    return true;
+  }
+
+  private async runFreePassRelay(
+    initialBatch: PendingPass[],
+    enabled: AgentConfig[],
+    wave: WaveContext,
+    asideOptions?: { readonly maxHops: number },
+  ): Promise<void> {
+    let currentBatch = initialBatch;
+    let hop = 0;
+    const maxHops = asideOptions ? Math.min(this.config.maxAutoHops, asideOptions.maxHops) : this.config.maxAutoHops;
+
+    while (currentBatch.length > 0 && !wave.signal.aborted && !wave.budget.trippedReason) {
+      // Writable free-pass siblings cooperate in sequence. Parallel peers (read-only or aside) share a snapshot.
+      const stepSnapshot =
+        currentBatch.length > 1 && (this.config.permissionMode === 'read-only' || Boolean(asideOptions))
+          ? [...this.messages]
+          : undefined;
+      const chainByAgent = new Map(currentBatch.map((item) => [item.target.id, item.chain]));
+      const outcomes = await this.runTurnBatch(
+        currentBatch.map(
+          (item): TurnRequest => ({
+            agent: item.target,
+            run: (queuedAt) =>
+              this.executeAgentTurn({
+                queuedAt,
+                agent: item.target,
+                scenario: asideOptions ? 'roundtable-aside' : 'free-pass',
+                hop,
+                waveId: wave.waveId,
+                replyToSeq: wave.replyToSeq,
+                parentTurnId: item.parentTurnId,
+                retryOf: item.retryOf,
+                directMessageFrom: item.fromName,
+                pingPongWarning: item.warning,
+                taskInstruction: item.taskInstruction,
+                visibleMessagesSnapshot: stepSnapshot,
+                ...(asideOptions
+                  ? {
+                      forceReadOnly: true,
+                      isAside: true,
+                      phase: '旁路协作',
+                      messagePhase: 'roundtable:aside',
+                      messageMeta: { aside: true },
+                    }
+                  : {}),
+                signal: wave.signal,
+                waveContext: wave,
+                ...(item.inboxRelaySource ? { inboxRelaySource: item.inboxRelaySource } : {}),
+              }),
+          }),
+        ),
+        wave.signal,
+        wave.budget,
+        asideOptions ? { forceReadOnly: true } : undefined,
+      );
+
+      if (wave.signal.aborted || wave.budget.trippedReason) break;
+
+      const nextBatch: PendingPass[] = [];
+      const queuedTargetIds = new Set<string>();
+
+      for (const outcome of outcomes) {
+        if (outcome.status !== 'completed' || !outcome.message) continue;
+
+        // 1. Auto-relay any undelivered inbox messages that arrived during this turn
+        //    (e.g., pure thinking with no tool step, or adapters without Hook support).
+        if (outcome.undeliveredInbox && outcome.undeliveredInbox.length > 0 && hop < maxHops) {
+          if (!queuedTargetIds.has(outcome.agent.id)) {
+            const notes = outcome.undeliveredInbox
+              .map((it) => `- 来自 ${it.fromName}${it.priority === 'urgent' ? '（紧急）' : ''}：${it.content}`)
+              .join('\n');
+            queuedTargetIds.add(outcome.agent.id);
+            nextBatch.push({
+              target: outcome.agent,
+              chain: chainByAgent.get(outcome.agent.id) ?? [outcome.agent.id],
+              fromName: outcome.undeliveredInbox[outcome.undeliveredInbox.length - 1]?.fromName,
+              taskInstruction: `在你刚完成上一轮期间，收到以下尚未读取的补充消息，请直接吸收并回应或修正：\n${notes}`,
+              parentTurnId: outcome.turn?.id,
+              inboxRelaySource: {
+                turnId: outcome.turn?.id ?? '',
+                itemIds: outcome.undeliveredInbox.map((it) => it.id),
+                seqs: outcome.undeliveredInbox.map((it) => it.seq).filter((s): s is number => typeof s === 'number'),
+              },
+            });
+          }
+        }
+
+        // 2. Process explicit line-start A2A @mentions
+        const nextIds = parseA2AMentions(
+          outcome.message.content,
+          this.config.agents,
+          outcome.agent.id,
+          this.config.maxMentionsPerMessage,
+        );
+        if (nextIds.length === 0) continue;
+
+        if (hop >= maxHops) {
+          this.emit({
+            type: 'notice',
+            level: 'warn',
+            text: `已达到单轮最大自动传球深度 (${maxHops} 跳)，球权交回给你。可继续回复或 @ 任意成员推进。`,
+          });
+          return;
+        }
+
+        const chain = chainByAgent.get(outcome.agent.id) ?? [outcome.agent.id];
+        const acceptedTargetIds: string[] = [];
+
+        for (const targetId of nextIds) {
+          if (queuedTargetIds.has(targetId)) continue;
+          const targetAgent = enabled.find((a) => a.id === targetId);
+          if (!targetAgent) continue;
+
+          const decision = this.loopTracker.evaluatePass(chain, outcome.agent.id, targetId, this.config.agents);
+          this.pingPong.recordPass(outcome.agent.id, targetAgent.id, this.config.agents);
+          if (decision.action === 'break') {
+            this.emit({
+              type: 'notice',
+              level: 'warn',
+              text: `检测到传球环路持续循环（${decision.cycleNames.join(' → ')}），已自动熔断并交回人类拍板。`,
+            });
+            continue;
+          }
+
+          const warning = decision.action === 'warn' ? decision.warning : undefined;
+          if (warning) {
+            this.emit({ type: 'ping_pong_warning', agentId: targetAgent.id, warning });
+          }
+
+          // If the target agent is ALREADY executing in a concurrent wave, deliver mid-turn via Inbox
+          // instead of colliding or interrupting it!
+          if (this.busyTurnByAgent.has(targetId)) {
+            const delivered = this.enqueueToRunningAgent(targetAgent, {
+              seq: outcome.message.seq,
+              fromId: outcome.agent.id,
+              fromName: outcome.agent.name,
+              content: outcome.message.content,
+              priority: 'normal',
+            });
+            if (delivered) {
+              acceptedTargetIds.push(targetId);
+              queuedTargetIds.add(targetId);
+            }
+            continue;
+          }
+
+          acceptedTargetIds.push(targetId);
+          queuedTargetIds.add(targetId);
+          nextBatch.push({
+            target: targetAgent,
+            chain: [...chain, targetId],
+            fromId: outcome.agent.id,
+            fromName: outcome.agent.name,
+            warning,
+            parentTurnId: outcome.turn?.id,
+          });
+        }
+
+        if (acceptedTargetIds.length > 0) {
+          this.emit({
+            type: 'pass_ball',
+            fromId: outcome.agent.id,
+            fromName: outcome.agent.name,
+            toIds: acceptedTargetIds,
+            hop: hop + 1,
+          });
+        }
+      }
+
+      currentBatch = nextBatch;
+      hop += 1;
+    }
+  }
+
+  /**
+   * Mode 1: Free-pass discussion with deterministic @mention routing and
+   * line-start A2A pass-the-ball relays.
+   */
+  async sendUserMessage(text: string, onAcquired?: () => void, quote?: MessageQuote): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    const enabled = this.getEnabledAgents();
+    if (enabled.length === 0) {
+      this.emit({ type: 'notice', level: 'error', text: '当前没有启用的 Agent，请先使用 /agents 检查配置。' });
+      return;
+    }
+
+    const parsed = parseUserMentions(trimmed, this.config.agents);
+    const initialTargets =
+      parsed.targets.length > 0
+        ? parsed.targets
+            .map((id) => enabled.find((a) => a.id === id))
+            .filter((a): a is AgentConfig => Boolean(a))
+        : this.resolveFallbackTargets();
+
+    let requestSeq: number | undefined;
+    await this.runWithWaveController(
+      async (wave) => {
+        await this.runFreePassRelay(
+          initialTargets.map((target) => ({ target, chain: [target.id] })),
+          enabled,
+          { ...wave, replyToSeq: requestSeq },
+        );
+      },
+      () => {
+        // Recorded only once the room lock is held: a message the busy (or closing) room
+        // rejects must never land in the timeline as an orphan that nobody answers.
+        // Human speaking resets the ping-pong streak between agents.
+        this.pingPong.reset();
+        requestSeq = this.addMessage({
+          role: 'user',
+          senderId: 'user',
+          senderName: 'You',
+          content: trimmed,
+          targets: initialTargets.map((a) => a.id),
+          ...(quote ? { meta: { quote } } : {}),
+        }).seq;
+        onAcquired?.();
+      },
+      { kind: 'free-pass', requireIdleRoom: true },
+    );
+  }
+
+  /**
+   * Live-collaboration dispatch:
+   * - `mode === 'auto'` (default):
+   *   - Idle targets launch immediately in a concurrent free-pass wave (reading live peer progress;
+   *     auto-downgraded to read-only if another active turn holds the workspace write lease).
+   *   - Busy targets receive the message via their mid-turn Hook inbox without interruption!
+   * - `mode === 'steer'`:
+   *   - If explicit @targets are specified and other peers are running, performs targeted abort/restart
+   *     only on those targets; otherwise falls back to full-room `steerUserMessage`.
+   */
+  async dispatchUserMessage(
+    text: string,
+    options: { mode?: 'auto' | 'steer'; priority?: InboxPriority; quote?: MessageQuote } = {},
+  ) {
+    return this.acceptUserMessage(text, options).completion;
+  }
+
+  private assertFreePassAllowed(mode: 'auto' | 'steer' = 'steer'): void {
+    this.assertAcceptsWork();
+    if ([...this.activeWaves.values()].some((w) => w.kind === 'exclusive')) {
+      throw new TaskNotAcceptedError('独占协议进行中，请等待完成或显式中止。');
+    }
+    if (mode === 'steer' && this.hasRoundtableRunning()) {
+      throw new TaskNotAcceptedError('圆桌进行中不支持全局急刹重跑，请直接 @ 成员递纸条或并发旁路询问，或点击“中止”结束圆桌。');
+    }
+  }
+
+  private areAllTargetsRunningAside(targets: readonly AgentConfig[]): boolean {
+    if (targets.length === 0) return false;
+    return targets.every((a) => {
+      const turnId = this.busyTurnByAgent.get(a.id);
+      return Boolean(turnId && this.activeTurns.get(turnId)?.isAside);
+    });
+  }
+
+  /** All capacity checks precede the first mutation, in the same JS tick. */
+  acceptUserMessage(text: string, options: { mode?: 'auto' | 'steer'; priority?: InboxPriority; quote?: MessageQuote } = {}) {
+    const mode = options.mode ?? 'auto';
+    this.assertFreePassAllowed(mode === 'steer' ? 'auto' : 'auto');
+    const trimmed = text.trim();
+    const enabled = this.getEnabledAgents();
+    const parsed = parseUserMentions(trimmed, this.config.agents);
+    const resolvedTargets = parsed.targets.length
+      ? parsed.targets.map(id => enabled.find(a => a.id === id)).filter((a): a is AgentConfig => !!a)
+      : this.resolveFallbackTargets();
+    if (!trimmed || !resolvedTargets.length || resolvedTargets.length < parsed.targets.length) {
+      throw new TaskNotAcceptedError('消息为空或目标不可用。');
+    }
+    if (mode === 'steer' && this.hasRoundtableRunning()) {
+      if (parsed.targets.length === 0 || !this.areAllTargetsRunningAside(resolvedTargets)) {
+        throw new TaskNotAcceptedError('圆桌进行中不支持急刹重跑圆桌节点，请直接 @ 该成员递纸条，或点击“中止”结束圆桌。');
+      }
+    }
+    const busyTargets = resolvedTargets.filter(a => mode === 'auto' && this.busyTurnByAgent.has(a.id));
+    const idleTargets = resolvedTargets.filter(a => !busyTargets.includes(a));
+    for (const target of busyTargets) {
+      const turnId = this.busyTurnByAgent.get(target.id);
+      if (!turnId || !this.inboxManager.canEnqueue(turnId)) {
+        throw new TaskNotAcceptedError(target.name + ' 的信箱已满或已关闭，本条消息未发送给任何成员。');
+      }
+    }
+    const completion = this.executeAcceptedMessage(trimmed, enabled, resolvedTargets, busyTargets, idleTargets,
+      parsed.targets.length > 0, mode, options.priority ?? 'normal', options.quote);
+    return { inboxTargets: busyTargets.map(a => a.id), startedTargets: idleTargets.map(a => a.id), completion };
+  }
+
+  private async executeAcceptedMessage(
+    trimmed: string, enabled: AgentConfig[], resolvedTargets: AgentConfig[], busyTargets: AgentConfig[],
+    idleTargets: AgentConfig[], hasExplicitTargets: boolean, mode: 'auto' | 'steer', priority: InboxPriority, quote?: MessageQuote,
+  ): Promise<{ mode: 'started' | 'concurrent' | 'inbox' | 'mixed' | 'steered'; inboxTargets: string[]; startedTargets: string[] }> {
+    if (mode === 'steer') {
+      const otherBusyNow = [...this.busyTurnByAgent.keys()].some(
+        (id) => !resolvedTargets.some((t) => t.id === id),
+      );
+      if (hasExplicitTargets && otherBusyNow) {
+        // Serialize targeted steers through steerChain (releasing as soon as the replacement
+        // wave has started) so back-to-back forced steers on the same agent never overlap
+        // or accidentally fall back to a full-room abort that kills concurrent peers.
+        this.assertAcceptsWork();
+        const epoch = this.steerEpoch;
+        let markAcquired = () => {};
+        const acquired = new Promise<void>((resolveAcquired) => {
+          markAcquired = resolveAcquired;
+        });
+        const previous = this.steerChain;
+        this.steerChain = acquired;
+        await previous;
+        try {
+          this.assertFreePassAllowed('auto');
+          const asideAtResume = this.hasRoundtableRunning();
+          if (asideAtResume && !this.areAllTargetsRunningAside(resolvedTargets)) {
+            throw new TaskNotAcceptedError('圆桌进行中不支持急刹重跑圆桌节点，请直接 @ 该成员递纸条，或点击“中止”结束圆桌。');
+          }
+          if (epoch !== this.steerEpoch) {
+            throw new TaskNotAcceptedError('这条消息因房间切换已被取消，请重新发送。');
+          }
+          const targetIds = resolvedTargets.map((a) => a.id);
+          const abortedAgents: AgentConfig[] = [];
+          for (const a of resolvedTargets) {
+            if (this.abortCurrentWave({ agentId: a.id, reason: '收到定向急刹纠偏指令，已中止旧回合重跑' })) {
+              abortedAgents.push(a);
+            }
+          }
+          if (abortedAgents.length > 0) {
+            this.emit({
+              type: 'notice',
+              level: 'info',
+              text: `⚡ 定向急刹纠偏：仅中止 ${abortedAgents.map((a) => a.name).join('、')}，不影响其他进行中的队友。`,
+            });
+            await this.waitForAgentTurns(targetIds);
+          }
+          this.assertAcceptsWork();
+          if (epoch !== this.steerEpoch) {
+            throw new TaskNotAcceptedError('这条消息因房间切换已被取消，请重新发送。');
+          }
+          const asideAfterWait = this.hasRoundtableRunning();
+          let requestSeq: number | undefined;
+          await this.runWithWaveController(
+            async (wave) => {
+              await this.runFreePassRelay(
+                resolvedTargets.map((target) => ({ target, chain: [target.id] })),
+                enabled,
+                { ...wave, replyToSeq: requestSeq },
+                asideAfterWait ? { maxHops: 2 } : undefined,
+              );
+            },
+            () => {
+              this.pingPong.reset();
+              requestSeq = this.addMessage({
+                role: 'user',
+                senderId: 'user',
+                senderName: 'You',
+                content: trimmed,
+                targets: targetIds,
+                ...(asideAfterWait ? { phase: 'roundtable:aside' } : {}),
+                ...(quote || asideAfterWait
+                  ? {
+                      meta: {
+                        ...(quote ? { quote } : {}),
+                        ...(asideAfterWait ? { aside: true } : {}),
+                      },
+                    }
+                  : {}),
+              }).seq;
+              markAcquired();
+            },
+            { kind: 'free-pass', requireIdleRoom: false },
+          );
+          return { mode: 'steered', inboxTargets: [], startedTargets: targetIds };
+        } finally {
+          markAcquired();
+        }
+      }
+
+      await this.steerUserMessage(trimmed, quote);
+      return { mode: 'steered', inboxTargets: [], startedTargets: resolvedTargets.map((a) => a.id) };
+    }
+
+    // Normal idle room start
+    if (this.activeWaves.size === 0 && busyTargets.length === 0) {
+      await this.sendUserMessage(trimmed, undefined, quote);
+      return { mode: 'started', inboxTargets: [], startedTargets: idleTargets.map((a) => a.id) };
+    }
+
+    // Room is busy in free-pass or roundtable mode: record the user message once,
+    // whisper to busy targets, and launch a concurrent side wave for idle targets.
+    const isRoundtableAside = this.hasRoundtableRunning();
+    this.pingPong.reset();
+    const busyMeta =
+      busyTargets.length > 0
+        ? {
+            delivery: idleTargets.length > 0 ? 'mixed' : 'inbox',
+            inboxTargets: busyTargets.map((a) => a.id),
+            priority,
+          }
+        : {};
+    const userMsgMeta: Record<string, unknown> = {
+      ...busyMeta,
+      ...(quote ? { quote } : {}),
+      ...(isRoundtableAside ? { aside: true } : {}),
+    };
+    const userMsg = this.addMessage({
+      role: 'user',
+      senderId: 'user',
+      senderName: 'You',
+      content: trimmed,
+      targets: resolvedTargets.map((a) => a.id),
+      ...(isRoundtableAside ? { phase: 'roundtable:aside' } : {}),
+      ...(Object.keys(userMsgMeta).length > 0 ? { meta: userMsgMeta } : {}),
+    });
+
+    const deliveredInboxIds: string[] = [];
+    const inboxContent = quote?.excerpt
+      ? `> [引用${quote.seq != null ? ` #${String(quote.seq).padStart(3, '0')}` : ''}${quote.senderName ? ` ${quote.senderName}` : ''}] ${quote.excerpt}\n\n${trimmed}`
+      : trimmed;
+    for (const target of busyTargets) {
+      if (
+        this.enqueueToRunningAgent(target, {
+          seq: userMsg.seq,
+          fromId: 'user',
+          fromName: 'You',
+          content: inboxContent,
+          priority,
+        })
+      ) {
+        deliveredInboxIds.push(target.id);
+      }
+    }
+
+    if (idleTargets.length > 0) {
+      await this.runWithWaveController(
+        async (wave) => {
+          await this.runFreePassRelay(
+            idleTargets.map((target) => ({ target, chain: [target.id] })),
+            enabled,
+            { ...wave, replyToSeq: userMsg.seq },
+            isRoundtableAside ? { maxHops: 2 } : undefined,
+          );
+        },
+        undefined,
+        { kind: 'free-pass', requireIdleRoom: false },
+      );
+    }
+
+    const resultMode =
+      deliveredInboxIds.length > 0 && idleTargets.length > 0
+        ? 'mixed'
+        : deliveredInboxIds.length > 0
+          ? 'inbox'
+          : 'concurrent';
+    return {
+      mode: resultMode,
+      inboxTargets: deliveredInboxIds,
+      startedTargets: idleTargets.map((a) => a.id),
+    };
+  }
+
+  /**
+   * Continue or retry specific (or all missing/failed) targets from the latest user turn
+   * without duplicating the user's message.
+   */
+  validateContinue(agentIds?: readonly string[], replyToSeq?: number, messageId?: string): void {
+    this.assertAcceptsWork();
+    const user = this.lastUserMessage();
+    const pending = this.getPendingWork();
+    const selected = pending.filter(p => !agentIds?.length || agentIds.includes(p.agent.id));
+    if (!user || !selected.length || (replyToSeq !== undefined && user.seq !== replyToSeq) ||
+        agentIds?.some(id => !selected.some(p => p.agent.id === id))) {
+      throw new TaskNotAcceptedError('该请求已结束、已过期或属于独占协议，无法通过普通补答重试。');
+    }
+    for (const p of selected) {
+      const turn = this.turns.find(t => t.id === p.retryOf);
+      if (messageId && turn?.messageId !== messageId) throw new TaskNotAcceptedError('该回合已过期。');
+      const old = this.messages.find(m => m.id === turn?.messageId)?.meta?.diagnostics as TurnDiagnostics | undefined;
+      const previous = turn?.effectivePermissionMode ?? old?.effectivePermissionMode ?? old?.permissionMode;
+      if ((previous === 'read-only' && this.config.permissionMode !== 'read-only') ||
+          (previous === 'edit' && this.config.permissionMode === 'full')) {
+        throw new TaskNotAcceptedError('重试不能扩大原回合权限，请先切回原权限。');
+      }
+    }
+  }
+
+  async continuePendingTargets(agentIds?: readonly string[]): Promise<void> {
+    this.validateContinue(agentIds);
+    const enabled = this.getEnabledAgents();
+    if (enabled.length === 0) {
+      this.emit({ type: 'notice', level: 'error', text: '当前没有启用的 Agent，请先检查配置。' });
+      return;
+    }
+
+    const pending = this.getPendingWork();
+    const retryOfByAgent = new Map(pending.map((p) => [p.agent.id, p.retryOf]));
+    const targets =
+      agentIds && agentIds.length > 0
+        ? [...new Set(agentIds.map((id) => id.trim()).filter(Boolean))]
+            .map((id) => enabled.find((a) => a.id === id))
+            .filter((a): a is AgentConfig => Boolean(a))
+        : pending.map((p) => p.agent);
+
+    if (targets.length === 0) {
+      this.emit({ type: 'notice', level: 'info', text: '当前没有待继续或待重试的成员。' });
+      return;
+    }
+
+    // These turns complete the latest user request; each one says which earlier turn it re-runs.
+    const requestSeq = this.lastUserMessage()?.seq;
+    await this.runWithWaveController(
+      async (wave) => {
+        await this.runFreePassRelay(
+          targets.map((target) => ({
+            target,
+            chain: [target.id],
+            taskInstruction: '上一轮由你的节点执行的响应未完成（中断/异常），请直接针对最新用户请求补全或给出你的完整回复。',
+            retryOf: retryOfByAgent.get(target.id),
+          })),
+          enabled,
+          { ...wave, replyToSeq: requestSeq },
+        );
+      },
+      () => {
+        this.pingPong.reset();
+      },
+    );
+  }
+
+  protocolRoster(kind: 'roundtable' | 'vote') {
+    const all = this.getEnabledAgents();
+    const participants = all.filter(a => resolveAdapterCapabilities(this.adapters.get(a.adapter), a.adapter).supportsReadOnly);
+    const excluded = all.filter(a => !participants.includes(a));
+    const exclusion = excluded.length ? '不支持只读隔离，已排除：' + excluded.map(a => a.name).join('、') : '';
+    const minimum = kind === 'roundtable' ? 2 : 1;
+    if (participants.length < minimum) throw new TaskNotAcceptedError(
+      (kind === 'roundtable' ? '圆桌' : '投票') + '至少需要 ' + minimum + ' 位支持只读隔离的成员。' + exclusion);
+    return { all, participants, excluded, exclusion };
+  }
+
+  /**
+   * Mode 2: Structured Roundtable Brainstorm (inspired by Clowder's collaborative-thinking):
+   * Phase 1: Blind parallel ideation (anti-anchoring)
+   * Phase 2: Cross-examination (agents see each other's Phase 1 ideas and challenge/build)
+   * Phase 3: Fan-in synthesis (consensus + preserved disagreements + human tradeoffs)
+   */
+  async runRoundtable(
+    topic: string,
+    options?: { readonly synthesizerId?: string; readonly crossRounds?: number; readonly strict?: boolean },
+  ): Promise<void> {
+    const trimmed = topic.trim();
+    if (!trimmed) return;
+
+    const { participants, exclusion } = this.protocolRoster('roundtable');
+    const isProtocolMsg = (m: Message) => m.phase !== 'roundtable:aside' && m.meta?.aside !== true;
+    const carriedInboxByAgent = new Map<string, { turnId: string; agentName: string; items: InboxItem[] }>();
+    const stashUndelivered = (outcomes: readonly TurnOutcome[], phaseLabel: string) => {
+      for (const outcome of outcomes) {
+        const items = outcome.undeliveredInbox;
+        if (!items || items.length === 0) continue;
+        const prev = carriedInboxByAgent.get(outcome.agent.id);
+        const mergedItems = prev ? [...prev.items, ...items] : [...items];
+        carriedInboxByAgent.set(outcome.agent.id, {
+          turnId: outcome.turn?.id || prev?.turnId || '',
+          agentName: outcome.agent.name,
+          items: mergedItems,
+        });
+        this.emit({
+          type: 'inbox_status',
+          turnId: outcome.turn?.id ?? '',
+          agentId: outcome.agent.id,
+          agentName: outcome.agent.name,
+          itemIds: items.map((it) => it.id),
+          seqs: items.map((it) => it.seq).filter((s): s is number => typeof s === 'number'),
+          deliveryState: 'fallback_pending',
+        });
+        this.emit({
+          type: 'notice',
+          level: 'info',
+          text: `⏳ ${outcome.agent.name} 在${phaseLabel}收尾时收到 ${items.length} 条未读纸条，将在下一阶段自动带入。`,
+        });
+      }
+    };
+    const popCarriedForAgent = (agentId: string) => {
+      const entry = carriedInboxByAgent.get(agentId);
+      if (!entry || entry.items.length === 0) return undefined;
+      carriedInboxByAgent.delete(agentId);
+      const notes = entry.items
+        .map((it) => `- 来自 ${it.fromName}${it.priority === 'urgent' ? '（紧急）' : ''}：${it.content}`)
+        .join('\n');
+      return {
+        noteBlock: `[上一阶段收尾时未读的补充纸条]\n${notes}`,
+        inboxRelaySource: {
+          turnId: entry.turnId,
+          itemIds: entry.items.map((it) => it.id),
+          seqs: entry.items.map((it) => it.seq).filter((s): s is number => typeof s === 'number'),
+        },
+      };
+    };
+
+    let requestSeq: number | undefined;
+    await this.runWithWaveController(
+      async (wave) => {
+        const { waveId, signal, budget } = wave;
+        this.asideSessions.clear();
+        this.activeProtocol = 'roundtable';
+        this.emit({ type: 'protocol_state', protocol: 'roundtable' });
+        try {
+          if (exclusion) this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', content: exclusion, phase: 'roundtable:excluded' });
+          const parallelHint = this.config.permissionMode !== 'read-only' ? '，只读并发' : '';
+          // Phase 1: Blind Parallel Ideation
+          this.emit({
+            type: 'phase_change',
+            mode: 'roundtable',
+            phase: 'phase-1-blind',
+            detail: `阶段 1/3：${participants.map((p) => p.name).join(' / ')} 独立盲发思考（互不可见，防锚定${parallelHint}）${exclusion}`,
+          });
+
+          const blindSnapshot = this.messages.filter(isProtocolMsg);
+          const phase1Outcomes = await this.runTurnBatch(
+            participants.map(
+              (agent): TurnRequest => ({
+                agent,
+                run: (queuedAt) =>
+                  this.executeAgentTurn({
+                    queuedAt,
+                    agent,
+                    scenario: 'roundtable-blind',
+                    hop: 0,
+                    waveId,
+                    replyToSeq: requestSeq,
+                    phase: '阶段1·独立思考',
+                    taskInstruction: `议题：${trimmed}\n请先完全独立形成你的方案/判断与推理链。`,
+                    visibleMessagesSnapshot: blindSnapshot,
+                    forceReadOnly: true,
+                    signal,
+                    waveContext: wave,
+                  }),
+              }),
+            ),
+            signal,
+            budget,
+            { forceReadOnly: true },
+          );
+
+          if (signal.aborted || budget.trippedReason) return;
+          stashUndelivered(phase1Outcomes, '阶段 1');
+
+          const phase1Completed = phase1Outcomes.filter((o) => o.status === 'completed');
+          const phase1Failed = phase1Outcomes.filter((o) => o.status !== 'completed');
+          if (phase1Completed.length < 2) {
+            const abortReason = `圆桌阶段 1 有效参与不足（${phase1Completed.length}/${participants.length} 位完成；缺席：${formatOutcomeGapList(phase1Failed) || '无'}），已中止进入交叉质询与综合阶段，避免单边或空转结论。`;
+            this.addMessage({
+              role: 'system',
+              senderId: 'system',
+              senderName: 'System',
+              content: `⚠️ ${abortReason}`,
+              phase: 'roundtable:aborted',
+            });
+            this.emit({ type: 'notice', level: 'error', text: abortReason });
+            return;
+          }
+
+          // Phase 2: Cross-Examination
+          const crossRounds = Math.max(1, Math.min(2, options?.crossRounds ?? 1));
+          const strict = Boolean(options?.strict);
+          const roundFailures: Array<{ readonly round: number; readonly failed: TurnOutcome[] }> = [];
+          let lastRoundOutcomes: TurnOutcome[] = [];
+          for (let round = 1; round <= crossRounds; round += 1) {
+            this.emit({
+              type: 'phase_change',
+              mode: 'roundtable',
+              phase: `phase-2-cross-${round}`,
+              detail: `阶段 2/3（第 ${round}/${crossRounds} 轮${strict ? ' · 严格反虚假共识' : ''}${parallelHint}）：各方互看观点并展开交叉质询`,
+            });
+
+            const crossSnapshot = this.messages.filter(isProtocolMsg);
+            lastRoundOutcomes = await this.runTurnBatch(
+              participants.map(
+                (agent): TurnRequest => ({
+                  agent,
+                  run: (queuedAt) => {
+                    const carried = popCarriedForAgent(agent.id);
+                    const baseInstruction = strict
+                      ? '严格质询：对任何核心结论不得仅表示同意——必须提出具体反例、失效边界，或明确写明你核查了什么事实才不反对。'
+                      : '请审阅其他队友刚刚发表的观点：指出关键分歧、反例、盲区，或值得合并采纳的亮点。';
+                    return this.executeAgentTurn({
+                      queuedAt,
+                      agent,
+                      scenario: strict ? 'roundtable-cross-strict' : 'roundtable-cross',
+                      hop: round,
+                      waveId,
+                      replyToSeq: requestSeq,
+                      phase: `阶段2·交叉质询#${round}${strict ? ' [严格]' : ''}`,
+                      taskInstruction: carried ? `${baseInstruction}\n\n${carried.noteBlock}` : baseInstruction,
+                      visibleMessagesSnapshot: crossSnapshot,
+                      forceReadOnly: true,
+                      signal,
+                      waveContext: wave,
+                      ...(carried ? { inboxRelaySource: carried.inboxRelaySource } : {}),
+                    });
+                  },
+                }),
+              ),
+              signal,
+              budget,
+              { forceReadOnly: true },
+            );
+
+            if (signal.aborted || budget.trippedReason) return;
+            stashUndelivered(lastRoundOutcomes, `阶段 2 第 ${round} 轮`);
+            const failedThisRound = lastRoundOutcomes.filter((o) => o.status !== 'completed');
+            if (failedThisRound.length > 0) {
+              roundFailures.push({ round, failed: failedThisRound });
+            }
+            if (lastRoundOutcomes.every((o) => o.status !== 'completed')) {
+              break;
+            }
+          }
+
+          const phase2Completed = lastRoundOutcomes.filter((o) => o.status === 'completed');
+          const phase2Failed = lastRoundOutcomes.filter((o) => o.status !== 'completed');
+          if (phase2Completed.length === 0) {
+            const abortReason = `圆桌阶段 2 交叉质询无人成功完成（缺席：${formatOutcomeGapList(phase2Failed)}），已中止进入阶段 3 综合。`;
+            this.addMessage({
+              role: 'system',
+              senderId: 'system',
+              senderName: 'System',
+              content: `⚠️ ${abortReason}`,
+              phase: 'roundtable:aborted',
+            });
+            this.emit({ type: 'notice', level: 'error', text: abortReason });
+            return;
+          }
+
+          const healthyPhase2Ids = new Set(phase2Completed.map((o) => o.agent.id));
+          const absenceNotes: string[] = exclusion ? [exclusion] : [];
+          if (phase1Failed.length > 0) {
+            absenceNotes.push(`阶段 1 缺席：${formatOutcomeGapList(phase1Failed)}`);
+          }
+          for (const entry of roundFailures) {
+            const roundPrefix = crossRounds > 1 ? `阶段 2 第 ${entry.round} 轮` : '阶段 2';
+            const items = entry.failed
+              .map((o) => {
+                const base = o.error ? `${o.agent.name}（${o.error}）` : o.agent.name;
+                const recovered = crossRounds > 1 && entry.round < crossRounds && healthyPhase2Ids.has(o.agent.id);
+                return recovered ? `${base}[后续轮次已恢复]` : base;
+              })
+              .join('、');
+            absenceNotes.push(`${roundPrefix} 缺席：${items}`);
+          }
+          if (absenceNotes.length > 0) {
+            const disclosureText = `圆桌部分成员缺席（${absenceNotes.join('；')}），阶段 3 综合仅覆盖已成功参与成员的观点。`;
+            this.addMessage({
+              role: 'system',
+              senderId: 'system',
+              senderName: 'System',
+              content: `ℹ️ ${disclosureText}`,
+              phase: 'roundtable:disclosure',
+            });
+            this.emit({ type: 'notice', level: 'warn', text: disclosureText });
+          }
+
+          // Phase 3: Fan-in Synthesis
+          const synthesizer =
+            (options?.synthesizerId
+              ? participants.find((a) => a.id === options.synthesizerId)
+              : participants.find((a) => healthyPhase2Ids.has(a.id))) ?? participants[0];
+          if (!synthesizer) return;
+
+          this.emit({
+            type: 'phase_change',
+            mode: 'roundtable',
+            phase: 'phase-3-synthesis',
+            detail: `阶段 3/3：由 ${synthesizer.name} 扇入综合（保留分歧，输出结论与待拍板项）`,
+          });
+
+          const synthCarried = popCarriedForAgent(synthesizer.id);
+          const extraCarried = [...carriedInboxByAgent.entries()];
+          carriedInboxByAgent.clear();
+          const extraCarriedNote =
+            extraCarried.length > 0
+              ? `[其他成员在阶段 2 收尾时未读的补充纸条，请在综合时一并纳入考量]\n${extraCarried
+                  .map(([, v]) =>
+                    v.items
+                      .map((it) => `- 给 ${v.agentName}（来自 ${it.fromName}${it.priority === 'urgent' ? '·紧急' : ''}）：${it.content}`)
+                      .join('\n'),
+                  )
+                  .join('\n')}`
+              : undefined;
+
+          const synthesisInstruction = [
+            `请围绕议题「${trimmed}」综合全体观点，产出结构化结论。严禁抹平不同意见。`,
+            ...(absenceNotes.length > 0
+              ? [`[缺席披露] 本场圆桌存在成员缺席（${absenceNotes.join('；')}），请在纪要中明确标注该视角缺失，切勿将其视为同意。`]
+              : []),
+            ...(synthCarried ? [synthCarried.noteBlock] : []),
+            ...(extraCarriedNote ? [extraCarriedNote] : []),
+          ].join('\n\n');
+
+          let synthesisOutcome = await this.executeAgentTurn({
+            agent: synthesizer,
+            scenario: strict ? 'roundtable-synthesis-strict' : 'roundtable-synthesis',
+            hop: crossRounds + 1,
+            waveId,
+            replyToSeq: requestSeq,
+            phase: `阶段3·扇入综合${strict ? ' [严格]' : ''}`,
+            taskInstruction: synthesisInstruction,
+            visibleMessagesSnapshot: this.messages.filter(isProtocolMsg),
+            forceReadOnly: true,
+            signal,
+            waveContext: wave,
+            ...(synthCarried ? { inboxRelaySource: synthCarried.inboxRelaySource } : {}),
+          });
+          if (synthesisOutcome.status === 'completed' && extraCarried.length > 0) {
+            for (const [peerId, entry] of extraCarried) {
+              this.emit({
+                type: 'inbox_status',
+                turnId: entry.turnId,
+                agentId: peerId,
+                agentName: entry.agentName,
+                itemIds: entry.items.map((it) => it.id),
+                seqs: entry.items.map((it) => it.seq).filter((s): s is number => typeof s === 'number'),
+                deliveryState: 'turn_completed',
+              });
+            }
+          }
+          if (
+            synthesisOutcome.status === 'completed' &&
+            synthesisOutcome.undeliveredInbox &&
+            synthesisOutcome.undeliveredInbox.length > 0 &&
+            !signal.aborted &&
+            !budget.trippedReason
+          ) {
+            const leftover = synthesisOutcome.undeliveredInbox;
+            const relaySource = {
+              turnId: synthesisOutcome.turn?.id ?? '',
+              itemIds: leftover.map((it) => it.id),
+              seqs: leftover.map((it) => it.seq).filter((s): s is number => typeof s === 'number'),
+            };
+            this.emit({
+              type: 'inbox_status',
+              turnId: relaySource.turnId,
+              agentId: synthesizer.id,
+              agentName: synthesizer.name,
+              itemIds: relaySource.itemIds,
+              seqs: relaySource.seqs,
+              deliveryState: 'fallback_pending',
+            });
+            this.emit({
+              type: 'notice',
+              level: 'info',
+              text: `🔄 ${synthesizer.name} 在综合收尾时收到 ${leftover.length} 条未读纸条，自动补一轮吸收修正。`,
+            });
+            const notes = leftover
+              .map((it) => `- 来自 ${it.fromName}${it.priority === 'urgent' ? '（紧急）' : ''}：${it.content}`)
+              .join('\n');
+            synthesisOutcome = await this.executeAgentTurn({
+              agent: synthesizer,
+              scenario: strict ? 'roundtable-synthesis-strict' : 'roundtable-synthesis',
+              hop: crossRounds + 2,
+              waveId,
+              replyToSeq: requestSeq,
+              parentTurnId: synthesisOutcome.turn?.id,
+              phase: '阶段3·吸收补充纸条',
+              taskInstruction: `在你刚完成阶段 3 综合期间，收到以下尚未读取的补充纸条，请直接吸收并对综合结论做必要修正：\n${notes}`,
+              visibleMessagesSnapshot: this.messages.filter(isProtocolMsg),
+              forceReadOnly: true,
+              signal,
+              waveContext: wave,
+              inboxRelaySource: relaySource,
+            });
+          }
+          if (synthesisOutcome.status === 'completed' && synthesisOutcome.message) {
+            this.recordDecisionLedger(
+              extractDecisionLedger(synthesisOutcome.message.content, {
+                sourceTurnId: synthesisOutcome.turn?.id,
+                sourceMessageId: synthesisOutcome.message.id,
+                sourcePhase: synthesisOutcome.message.phase,
+                topic: trimmed,
+              }),
+            );
+          }
+        } finally {
+          this.activeProtocol = null;
+          this.emit({ type: 'protocol_state', protocol: null });
+        }
+      },
+      () => {
+        // Recorded only once the room lock is held, so a roundtable the busy (or closing)
+        // room rejects leaves no topic message behind.
+        this.pingPong.reset();
+        requestSeq = this.addMessage({
+          role: 'user',
+          senderId: 'user',
+          senderName: 'You',
+          content: `[圆桌脑暴议题] ${trimmed}`,
+          phase: 'roundtable:topic',
+          targets: participants.map((a) => a.id),
+        }).seq;
+      },
+      { kind: 'roundtable', requireIdleRoom: true },
+    );
+  }
+
+  /**
+   * Mode 3: Independent Parallel Vote with [VOTE:option] extraction & tally.
+   */
+  async runVote(question: string, options: readonly string[]): Promise<VoteResult | null> {
+    const { all, participants, excluded, exclusion } = this.protocolRoster('vote');
+    if (options.length < 2) {
+      this.emit({ type: 'notice', level: 'warn', text: '投票至少需要 1 位启用 Agent 和 2 个选项。' });
+      return null;
+    }
+
+    const votePrompt = buildVotePrompt(question, options);
+
+    let requestSeq: number | undefined;
+    return this.runWithWaveController(async (wave) => {
+      const { waveId, signal, budget } = wave;
+      this.activeProtocol = 'vote';
+      this.emit({ type: 'protocol_state', protocol: 'vote' });
+      try {
+        this.emit({
+          type: 'phase_change',
+          mode: 'vote',
+          phase: 'voting',
+          detail: `独立投票中（${participants.map((p) => p.name).join(' / ')}${this.config.permissionMode !== 'read-only' ? '，只读并发' : ''}）${exclusion}`,
+        });
+
+        const snapshot = [...this.messages];
+        const outcomes = await this.runTurnBatch(
+          participants.map(
+            (agent): TurnRequest => ({
+              agent,
+              run: (queuedAt) =>
+                this.executeAgentTurn({
+                  queuedAt,
+                  agent,
+                  scenario: 'vote',
+                  hop: 0,
+                  waveId,
+                  replyToSeq: requestSeq,
+                  phase: '投票',
+                  taskInstruction: votePrompt,
+                  visibleMessagesSnapshot: snapshot,
+                  forceReadOnly: true,
+                  signal,
+                  waveContext: wave,
+                }),
+            }),
+          ),
+          signal,
+          budget,
+          { forceReadOnly: true },
+        );
+
+        const outcomeByAgentId = new Map(outcomes.map((o) => [o.agent.id, o]));
+        const responses = outcomes
+          .filter((o): o is TurnOutcome & { message: Message } => o.status === 'completed' && Boolean(o.message))
+          .map((o) => ({ agentId: o.agent.id, agentName: o.agent.name, content: o.message.content }));
+
+        if (signal.aborted && (!budget.trippedReason || responses.length === 0)) {
+          return null;
+        }
+
+        const failedVoters: FailedVoter[] = all
+          .filter((agent) => {
+            const o = outcomeByAgentId.get(agent.id);
+            return !o || o.status !== 'completed' || !o.message;
+          })
+          .map((agent) => {
+            const o = outcomeByAgentId.get(agent.id);
+            const reason = excluded.includes(agent) ? '不支持只读隔离，已排除' :
+              o?.error ??
+              budget.trippedReason ??
+              (o?.status === 'canceled' ? '已中止' : '未完成');
+            return {
+              agentId: agent.id,
+              agentName: agent.name,
+              ...(reason ? { reason } : {}),
+            };
+          });
+
+      const result = tallyVotes(question, options, responses, {
+        totalParticipants: all.length,
+        failedVoters,
+      });
+      if (result.failedVoters && result.failedVoters.length > 0) {
+        this.emit({
+          type: 'notice',
+          level: 'warn',
+          text: `投票中有 ${result.failedVoters.length}/${all.length} 位成员缺席：${result.failedVoters.map((f) => f.displayName ?? f.agentName).join('、')}`,
+        });
+      }
+      this.addMessage({
+        role: 'system',
+        senderId: 'system',
+        senderName: 'System',
+        content: formatVoteResultMarkdown(result),
+        phase: 'vote:result',
+        meta: { voteResult: result },
+      });
+        this.emit({ type: 'vote_result', result });
+        return result;
+      } finally {
+        this.activeProtocol = null;
+        this.emit({ type: 'protocol_state', protocol: null });
+      }
+    }, () => {
+      // Recorded only once the room lock is held, so a vote the busy (or closing) room
+      // rejects leaves no call message behind.
+      requestSeq = this.addMessage({
+        role: 'user',
+        senderId: 'user',
+        senderName: 'You',
+        content: `[发起投票] ${question}\n选项：${options.map((o, i) => `${i + 1}. ${o}`).join(' | ')}`,
+        phase: 'vote:call',
+        targets: participants.map((a) => a.id),
+      }).seq;
+    });
+  }
+
+  /**
+   * Ask a designated (or first enabled) agent to summarize the room so far.
+   */
+  async summarize(agentIdOrHandle?: string): Promise<void> {
+    const enabled = this.getEnabledAgents();
+    if (enabled.length === 0) return;
+
+    const normalized = agentIdOrHandle?.trim().toLowerCase().replace(/^@/, '');
+    const target =
+      (normalized
+        ? enabled.find(
+            (a) =>
+              a.id.toLowerCase() === normalized ||
+              a.aliases.some((al) => al.toLowerCase().replace(/^@/, '') === normalized),
+          )
+        : undefined) ?? enabled[0];
+    if (!target) return;
+
+    // A summary answers no user request: its turn is not tied to the latest one.
+    await this.runWithWaveController(async (wave) => {
+      const outcome = await this.executeAgentTurn({
+        agent: target,
+        scenario: 'summarize',
+        hop: 0,
+        waveId: wave.waveId,
+        phase: '讨论总结',
+        taskInstruction: '请对目前为止整个讨论室的内容做一次清晰、凝练的结构化总结，区分共识、分歧与下一步行动。',
+        signal: wave.signal,
+        waveContext: wave,
+      });
+      if (outcome.status === 'completed' && outcome.message) {
+        this.recordDecisionLedger(
+          extractDecisionLedger(outcome.message.content, {
+            sourceTurnId: outcome.turn?.id,
+            sourceMessageId: outcome.message.id,
+            sourcePhase: outcome.message.phase,
+          }),
+        );
+      }
+    });
+  }
+
+  exportMarkdown(): string {
+    const agentStatesObj: Record<string, AgentRuntimeState> = {};
+    for (const [id, st] of this.agentStates.entries()) {
+      agentStatesObj[id] = st;
+    }
+    return exportSessionMarkdown({
+      meta: { ...this.meta, updatedAt: Date.now() },
+      messages: [...this.messages],
+      agentStates: agentStatesObj,
+    });
+  }
+}

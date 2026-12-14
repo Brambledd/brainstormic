@@ -1,0 +1,713 @@
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join, resolve } from 'node:path';
+import type {
+  AgentRuntimeState,
+  DecisionLedger,
+  Message,
+  ModelTokenBreakdown,
+  SessionMeta,
+  SessionRecord,
+  SessionSummary,
+  TokenUsage,
+  TurnRecord,
+  TurnStatus,
+} from './types.js';
+
+const GREETING_ONLY_RE = /^(?:你好|您好|hi|hello|hey|在吗|测试|test|ping|ok|好的)[!！。.?？\s]*$/i;
+// A leading `@handle` in any script (handles are not restricted to ASCII) — not an email's `@`.
+const LEADING_HANDLE_RE = /(?:^|\s)@[^\s,.:;!?()[\]{}<>，。！？、：；（）【】《》「」『』〈〉]+/gu;
+
+/**
+ * Derive a concise, human-readable conversation title from user input
+ * (inspired by Clowder AI's deriveAutoThreadTitle & DSH session titling):
+ * - Strips bracket tags (`[圆桌脑暴议题]`, `[发起投票]`), leading `@handles`,
+ *   fenced code blocks, and excess whitespace.
+ * - Extracts the first meaningful clause (up to 28 chars).
+ */
+export function deriveSessionTitle(raw: string, maxChars = 28): string | null {
+  if (!raw) return null;
+  let cleaned = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/^\[(?:圆桌脑暴议题|发起投票)\]\s*/u, '')
+    .replace(LEADING_HANDLE_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return null;
+
+  // Prefer the first line / primary sentence if it's already descriptive
+  const firstClause = cleaned.split(/[\n。！？!?]/u).map((s) => s.trim()).find(Boolean) ?? cleaned;
+  cleaned = firstClause.length >= 6 ? firstClause : cleaned;
+
+  if (cleaned.length > maxChars) {
+    return `${cleaned.slice(0, maxChars).trimEnd()}…`;
+  }
+  return cleaned;
+}
+
+export function isLowSignalGreeting(text: string): boolean {
+  const cleaned = text.replace(LEADING_HANDLE_RE, ' ').trim();
+  return !cleaned || GREETING_ONLY_RE.test(cleaned);
+}
+
+/**
+ * Derive a display title for an existing message timeline when no manual title exists:
+ * prefers the first substantive user message (skipping bare greetings like "你好"),
+ * falling back to the first user message, then "新讨论室".
+ */
+export function deriveTitleFromMessages(messages: readonly Message[], pinnedBrief?: string): string {
+  const userMsgs = messages.filter((m) => m.role === 'user');
+  const substantive = userMsgs.find((m) => !isLowSignalGreeting(m.content));
+  const candidate = substantive ?? userMsgs[0];
+  if (candidate) {
+    const derived = deriveSessionTitle(candidate.content);
+    if (derived) return derived;
+  }
+  if (pinnedBrief?.trim()) {
+    const fromBrief = deriveSessionTitle(pinnedBrief);
+    if (fromBrief) return fromBrief;
+  }
+  return '新讨论室';
+}
+
+export function derivePreviewFromMessages(messages: readonly Message[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || m.role === 'system') continue;
+    const flat = m.content.replace(/```[\s\S]*?```/g, '[代码]').replace(/\s+/g, ' ').trim();
+    if (!flat) continue;
+    const prefix = m.role === 'user' ? 'You: ' : `${m.senderName}: `;
+    const line = `${prefix}${flat}`;
+    return line.length > 56 ? `${line.slice(0, 56).trimEnd()}…` : line;
+  }
+  return '尚无对话内容';
+}
+
+type JournalEntry =
+  | { readonly type: 'meta'; readonly meta: SessionMeta }
+  | { readonly type: 'message'; readonly message: Message }
+  | { readonly type: 'agent_state'; readonly agentId: string; readonly state: AgentRuntimeState }
+  | { readonly type: 'turn'; readonly turn: TurnRecord }
+  | { readonly type: 'ledger'; readonly ledger: DecisionLedger | null };
+
+/**
+ * Session ids double as file names, so only plain identifiers are accepted: anything
+ * with path separators or `..` could reach (or delete) journals outside `sessions/`.
+ */
+function isSafeSessionId(sessionId: string): boolean {
+  return /^(?!\.\.?$)[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(sessionId) && !sessionId.includes('..');
+}
+
+const SESSION_INDEX_VERSION = 2;
+const SESSION_INDEX_FILE = '.session-index.json';
+const TAIL_ANCHOR_BYTES = 64;
+
+interface SessionIndexEntry {
+  size: number;
+  mtimeMs: number;
+  ino?: number;
+  offset: number;
+  tailAnchor?: string;
+  meta: SessionMeta | null;
+  messageCount: number;
+  lastMessageTimestamp?: number;
+  participants: string[];
+  seenFirstUser: boolean;
+  firstUserTitle: string | null;
+  hasSubstantiveUser: boolean;
+  substantiveUserTitle: string | null;
+  lastPreview: string | null;
+}
+
+interface PersistedSessionIndex {
+  readonly version: number;
+  readonly entries: Record<string, SessionIndexEntry>;
+}
+
+export interface SessionIndexStats {
+  readonly cacheHits: number;
+  readonly incrementalReads: number;
+  readonly fullReads: number;
+}
+
+export class SessionStore {
+  private readonly dir: string;
+  private readonly indexPath: string;
+  private readonly index = new Map<string, SessionIndexEntry>();
+  private indexLoaded = false;
+  private stats = { cacheHits: 0, incrementalReads: 0, fullReads: 0 };
+
+  constructor(baseDir: string) {
+    this.dir = resolve(baseDir, '.brainstormic', 'sessions');
+    this.indexPath = join(this.dir, SESSION_INDEX_FILE);
+  }
+
+  getIndexStats(): SessionIndexStats {
+    return { ...this.stats };
+  }
+
+  private ensureDir(): void {
+    if (!existsSync(this.dir)) {
+      mkdirSync(this.dir, { recursive: true });
+    }
+  }
+
+  private ensureIndexLoaded(): void {
+    if (this.indexLoaded) return;
+    this.indexLoaded = true;
+    if (!existsSync(this.indexPath)) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.indexPath, 'utf-8')) as Partial<PersistedSessionIndex>;
+      if (raw.version !== SESSION_INDEX_VERSION || !raw.entries || typeof raw.entries !== 'object') return;
+      for (const [id, entry] of Object.entries(raw.entries)) {
+        if (!isSafeSessionId(id) || !entry || typeof entry !== 'object') continue;
+        if (typeof entry.size !== 'number' || typeof entry.mtimeMs !== 'number' || typeof entry.offset !== 'number') {
+          continue;
+        }
+        this.index.set(id, {
+          ...entry,
+          participants: Array.isArray(entry.participants) ? [...entry.participants] : [],
+        });
+      }
+    } catch {
+      // Rebuild transparently if index file is missing or corrupt
+    }
+  }
+
+  private saveIndex(): void {
+    try {
+      this.ensureDir();
+      const entries: Record<string, SessionIndexEntry> = {};
+      for (const [id, entry] of this.index.entries()) {
+        entries[id] = entry;
+      }
+      const payload: PersistedSessionIndex = {
+        version: SESSION_INDEX_VERSION,
+        entries,
+      };
+      writeFileSync(this.indexPath, JSON.stringify(payload), 'utf-8');
+    } catch {
+      // Non-fatal on read-only workspaces
+    }
+  }
+
+  private applyJournalLine(entry: SessionIndexEntry, line: string): boolean {
+    if (!line) return true;
+    let parsed: JournalEntry;
+    try {
+      parsed = JSON.parse(line) as JournalEntry;
+    } catch {
+      return false;
+    }
+    if (parsed.type === 'meta') {
+      entry.meta = parsed.meta;
+    } else if (parsed.type === 'message') {
+      const m = parsed.message;
+      entry.messageCount += 1;
+      entry.lastMessageTimestamp = m.timestamp;
+      if (m.role === 'agent' && !entry.participants.includes(m.senderId)) {
+        entry.participants.push(m.senderId);
+      }
+      if (m.role === 'user') {
+        if (!entry.seenFirstUser) {
+          entry.seenFirstUser = true;
+          entry.firstUserTitle = deriveSessionTitle(m.content);
+        }
+        if (!entry.hasSubstantiveUser && !isLowSignalGreeting(m.content)) {
+          entry.hasSubstantiveUser = true;
+          entry.substantiveUserTitle = deriveSessionTitle(m.content);
+        }
+      }
+      if (m.role !== 'system') {
+        const flat = m.content.replace(/```[\s\S]*?```/g, '[代码]').replace(/\s+/g, ' ').trim();
+        if (flat) {
+          const prefix = m.role === 'user' ? 'You: ' : `${m.senderName}: `;
+          const previewLine = `${prefix}${flat}`;
+          entry.lastPreview = previewLine.length > 56 ? `${previewLine.slice(0, 56).trimEnd()}…` : previewLine;
+        }
+      }
+    }
+    return true;
+  }
+
+  private readRange(filePath: string, offset: number, length: number): Buffer {
+    const buf = Buffer.allocUnsafe(length);
+    const fd = openSync(filePath, 'r');
+    try {
+      let totalRead = 0;
+      while (totalRead < length) {
+        const n = readSync(fd, buf, totalRead, length - totalRead, offset + totalRead);
+        if (n <= 0) break;
+        totalRead += n;
+      }
+      return totalRead === length ? buf : buf.subarray(0, totalRead);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  private consumeJournalChunk(entry: SessionIndexEntry, delta: Buffer): number {
+    let lineStart = 0;
+    let consumed = 0;
+    for (let i = 0; i < delta.length; i += 1) {
+      if (delta[i] === 0x0a) {
+        const line = delta.subarray(lineStart, i).toString('utf-8').trim();
+        this.applyJournalLine(entry, line);
+        lineStart = i + 1;
+        consumed = lineStart;
+      }
+    }
+    if (lineStart < delta.length) {
+      const tail = delta.subarray(lineStart).toString('utf-8').trim();
+      if (!tail) {
+        consumed = delta.length;
+      } else if (this.applyJournalLine(entry, tail)) {
+        consumed = delta.length;
+      }
+    }
+    return consumed;
+  }
+
+  private indexSessionFile(id: string, filePath: string, size: number, mtimeMs: number, ino: number): {
+    readonly entry: SessionIndexEntry;
+    readonly changed: boolean;
+  } {
+    const prev = this.index.get(id);
+    const sameInode = prev?.ino === undefined || ino === 0 || prev.ino === ino;
+    if (prev && sameInode && prev.size === size && prev.mtimeMs === mtimeMs) {
+      this.stats.cacheHits += 1;
+      return { entry: prev, changed: false };
+    }
+
+    const canTryIncremental = Boolean(
+      prev &&
+        sameInode &&
+        prev.offset > 0 &&
+        prev.tailAnchor !== undefined &&
+        size > prev.size &&
+        size > prev.offset,
+    );
+
+    if (canTryIncremental && prev) {
+      const anchorStart = Math.max(0, prev.offset - TAIL_ANCHOR_BYTES);
+      const anchorLen = prev.offset - anchorStart;
+      const chunk = this.readRange(filePath, anchorStart, size - anchorStart);
+      if (chunk.length >= anchorLen && chunk.subarray(0, anchorLen).toString('base64') === prev.tailAnchor) {
+        this.stats.incrementalReads += 1;
+        const entry: SessionIndexEntry = {
+          ...prev,
+          participants: [...prev.participants],
+        };
+        const consumed = this.consumeJournalChunk(entry, chunk.subarray(anchorLen));
+        const totalChunkConsumed = anchorLen + consumed;
+        entry.offset = prev.offset + consumed;
+        entry.tailAnchor = chunk
+          .subarray(Math.max(0, totalChunkConsumed - TAIL_ANCHOR_BYTES), totalChunkConsumed)
+          .toString('base64');
+        entry.size = size;
+        entry.mtimeMs = mtimeMs;
+        entry.ino = ino;
+        this.index.set(id, entry);
+        return { entry, changed: true };
+      }
+    }
+
+    this.stats.fullReads += 1;
+    const entry: SessionIndexEntry = {
+      size: 0,
+      mtimeMs: 0,
+      ino,
+      offset: 0,
+      meta: null,
+      messageCount: 0,
+      participants: [],
+      seenFirstUser: false,
+      firstUserTitle: null,
+      hasSubstantiveUser: false,
+      substantiveUserTitle: null,
+      lastPreview: null,
+    };
+
+    if (size > 0) {
+      const chunk = this.readRange(filePath, 0, size);
+      const consumed = this.consumeJournalChunk(entry, chunk);
+      entry.offset = consumed;
+      entry.tailAnchor = chunk
+        .subarray(Math.max(0, consumed - TAIL_ANCHOR_BYTES), consumed)
+        .toString('base64');
+    }
+
+    entry.size = size;
+    entry.mtimeMs = mtimeMs;
+    entry.ino = ino;
+    this.index.set(id, entry);
+    return { entry, changed: true };
+  }
+
+  private entryToSummary(entry: SessionIndexEntry): SessionSummary | null {
+    if (!entry.meta) return null;
+    const candidateTitle = entry.hasSubstantiveUser ? entry.substantiveUserTitle : entry.firstUserTitle;
+    const displayTitle =
+      entry.meta.title?.trim() ||
+      candidateTitle ||
+      (entry.meta.pinnedBrief?.trim() ? deriveSessionTitle(entry.meta.pinnedBrief) : null) ||
+      '新讨论室';
+    return {
+      ...entry.meta,
+      updatedAt: entry.lastMessageTimestamp ?? entry.meta.updatedAt,
+      displayTitle,
+      preview: entry.lastPreview ?? '尚无对话内容',
+      messageCount: entry.messageCount,
+      participants: [...entry.participants],
+    };
+  }
+
+  getSessionPath(sessionId: string): string {
+    return join(this.dir, `${sessionId}.jsonl`);
+  }
+
+  createSession(meta: SessionMeta): void {
+    this.ensureDir();
+    this.ensureIndexLoaded();
+    this.index.delete(meta.id);
+    const entry: JournalEntry = { type: 'meta', meta };
+    writeFileSync(this.getSessionPath(meta.id), `${JSON.stringify(entry)}\n`, 'utf-8');
+  }
+
+  appendMeta(meta: SessionMeta): void {
+    this.ensureDir();
+    const entry: JournalEntry = { type: 'meta', meta };
+    appendFileSync(this.getSessionPath(meta.id), `${JSON.stringify(entry)}\n`, 'utf-8');
+  }
+
+  appendMessage(sessionId: string, message: Message): void {
+    this.ensureDir();
+    const entry: JournalEntry = { type: 'message', message };
+    appendFileSync(this.getSessionPath(sessionId), `${JSON.stringify(entry)}\n`, 'utf-8');
+  }
+
+  saveAgentState(sessionId: string, agentId: string, state: AgentRuntimeState): void {
+    this.ensureDir();
+    const entry: JournalEntry = { type: 'agent_state', agentId, state };
+    appendFileSync(this.getSessionPath(sessionId), `${JSON.stringify(entry)}\n`, 'utf-8');
+  }
+
+  /** Append the current state of a turn. A later entry for the same `turn.id` supersedes earlier ones. */
+  appendTurn(sessionId: string, turn: TurnRecord): void {
+    this.ensureDir();
+    const entry: JournalEntry = { type: 'turn', turn };
+    appendFileSync(this.getSessionPath(sessionId), `${JSON.stringify(entry)}\n`, 'utf-8');
+  }
+
+  appendLedger(sessionId: string, ledger: DecisionLedger | null): void {
+    this.ensureDir();
+    const entry: JournalEntry = { type: 'ledger', ledger };
+    appendFileSync(this.getSessionPath(sessionId), `${JSON.stringify(entry)}\n`, 'utf-8');
+  }
+
+  loadSession(sessionId: string): SessionRecord | null {
+    if (!isSafeSessionId(sessionId)) return null;
+    const filePath = this.getSessionPath(sessionId);
+    if (!existsSync(filePath)) return null;
+
+    const lines = readFileSync(filePath, 'utf-8').split(/\r?\n/);
+    let meta: SessionMeta | null = null;
+    const messages: Message[] = [];
+    const agentStates: Record<string, AgentRuntimeState> = {};
+    // First appearance fixes a turn's position; the last entry for it carries its final state.
+    const turns: TurnRecord[] = [];
+    const turnIndex = new Map<string, number>();
+    let decisionLedger: DecisionLedger | undefined;
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const entry = JSON.parse(trimmed) as JournalEntry;
+        if (entry.type === 'meta') {
+          meta = entry.meta;
+        } else if (entry.type === 'message') {
+          messages.push(entry.message);
+        } else if (entry.type === 'agent_state') {
+          agentStates[entry.agentId] = entry.state;
+        } else if (entry.type === 'turn') {
+          const at = turnIndex.get(entry.turn.id);
+          if (at === undefined) {
+            turnIndex.set(entry.turn.id, turns.length);
+            turns.push(entry.turn);
+          } else {
+            turns[at] = entry.turn;
+          }
+        } else if (entry.type === 'ledger') {
+          decisionLedger = entry.ledger ?? undefined;
+        }
+      } catch {
+        // Skip malformed trailing line after abrupt termination
+      }
+    }
+
+    if (!meta) return null;
+    const updatedAt = messages[messages.length - 1]?.timestamp ?? meta.updatedAt;
+    return {
+      meta: { ...meta, updatedAt },
+      messages,
+      agentStates,
+      turns,
+      ...(decisionLedger ? { decisionLedger } : {}),
+    };
+  }
+
+  listSessions(): SessionSummary[] {
+    if (!existsSync(this.dir)) return [];
+    this.ensureIndexLoaded();
+    const summaries: SessionSummary[] = [];
+    const activeIds = new Set<string>();
+    let indexChanged = false;
+
+    for (const file of readdirSync(this.dir)) {
+      if (!file.endsWith('.jsonl')) continue;
+      const id = file.slice(0, -'.jsonl'.length);
+      if (!isSafeSessionId(id)) continue;
+      activeIds.add(id);
+
+      const filePath = this.getSessionPath(id);
+      let st;
+      try {
+        st = statSync(filePath);
+      } catch {
+        continue;
+      }
+      if (!st.isFile()) continue;
+
+      const { entry, changed } = this.indexSessionFile(id, filePath, st.size, st.mtimeMs, st.ino);
+      if (changed) indexChanged = true;
+      const summary = this.entryToSummary(entry);
+      if (summary) summaries.push(summary);
+    }
+
+    for (const cachedId of [...this.index.keys()]) {
+      if (!activeIds.has(cachedId)) {
+        this.index.delete(cachedId);
+        indexChanged = true;
+      }
+    }
+    if (indexChanged) {
+      this.saveIndex();
+    }
+
+    summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+    return summaries;
+  }
+
+  renameSession(sessionId: string, newTitle: string): SessionMeta | null {
+    const record = this.loadSession(sessionId);
+    if (!record) return null;
+    const trimmed = newTitle.trim();
+    const updatedMeta: SessionMeta = {
+      ...record.meta,
+      title: trimmed || undefined,
+      titlePinned: Boolean(trimmed),
+      updatedAt: Date.now(),
+    };
+    this.appendMeta(updatedMeta);
+    return updatedMeta;
+  }
+
+  deleteSession(sessionId: string): boolean {
+    if (!isSafeSessionId(sessionId)) return false;
+    const filePath = this.getSessionPath(sessionId);
+    if (!existsSync(filePath)) return false;
+    unlinkSync(filePath);
+    this.ensureIndexLoaded();
+    if (this.index.delete(sessionId)) {
+      this.saveIndex();
+    }
+    return true;
+  }
+}
+
+/**
+ * The execution records of a session, in start order.
+ *
+ * Journals written since turns were recorded carry `turn` entries (`recorded`). Older
+ * journals only hold the replies and traces in `messages`, so equivalent records are
+ * derived from those — a reloaded room then behaves the same either way.
+ */
+export function rebuildTurns(messages: readonly Message[], recorded: readonly TurnRecord[] = []): TurnRecord[] {
+  const turns: TurnRecord[] = recorded.map((turn) => ({ ...turn, toolsUsed: [...turn.toolsUsed] }));
+  const recordedMessageIds = new Set(turns.map((turn) => turn.messageId).filter((id): id is string => Boolean(id)));
+
+  let replyToSeq: number | undefined;
+  for (const m of messages) {
+    if (m.role === 'user') {
+      replyToSeq = m.seq;
+      continue;
+    }
+    if (m.role !== 'agent' || recordedMessageIds.has(m.id)) continue;
+    const status = (m.meta?.status as TurnStatus | undefined) ?? 'completed';
+    const error = m.meta?.error;
+    turns.push({
+      id: m.id,
+      waveId: 'legacy',
+      agentId: m.senderId,
+      ...(replyToSeq !== undefined ? { replyToSeq } : {}),
+      ...(m.phase ? { phase: m.phase } : {}),
+      startedAt: m.timestamp,
+      finishedAt: m.timestamp,
+      status,
+      toolsUsed: [...((m.meta?.diagnostics as { toolsUsed?: readonly string[] } | undefined)?.toolsUsed ?? [])],
+      ...(typeof error === 'string' ? { error } : {}),
+      messageId: m.id,
+    });
+  }
+
+  turns.sort((a, b) => a.startedAt - b.startedAt);
+
+  // A turn still `running` in the journal never finished: the process went away first.
+  for (const turn of turns) {
+    if (turn.status === 'running') {
+      turn.status = 'canceled';
+      turn.error = '进程在回合完成前退出';
+    }
+  }
+  return turns;
+}
+
+export function exportSessionMarkdown(record: SessionRecord): string {
+  const created = new Date(record.meta.createdAt).toISOString();
+  const lines: string[] = [
+    `# Brainstormic 讨论纪要${record.meta.title ? `：${record.meta.title}` : ''}`,
+    '',
+    `- **Session ID**: \`${record.meta.id}\``,
+    `- **时间**: ${created}`,
+    `- **工作目录**: \`${record.meta.cwd}\``,
+    `- **消息总数**: ${record.messages.length}`,
+    '',
+    '---',
+    '',
+  ];
+
+  for (const msg of record.messages) {
+    const time = new Date(msg.timestamp).toLocaleTimeString('zh-CN', { hour12: false });
+    const phase = msg.phase ? ` · ${msg.phase}` : '';
+    lines.push(`## ${msg.senderName}${phase} (${time})`);
+    lines.push('');
+    lines.push(msg.content.trim());
+    lines.push('');
+  }
+
+  return lines.join('\n');
+}
+
+export function summarizeTokenBreakdown(messages: readonly Message[]): {
+  totalTokens: number;
+  byModel: ModelTokenBreakdown[];
+} {
+  const buckets = new Map<
+    string,
+    {
+      key: string;
+      senderId: string;
+      senderName: string;
+      avatar?: string;
+      model?: string;
+      turns: number;
+      inputTokens: number;
+      outputTokens: number;
+      thinkingTokens: number;
+      totalTokens: number;
+      durationMs: number;
+      ttftSumMs: number;
+      ttftCount: number;
+      hasUsage: boolean;
+    }
+  >();
+
+  let totalTokens = 0;
+
+  for (const m of messages) {
+    if (m.role !== 'agent') continue;
+    const model = typeof m.meta?.model === 'string' && m.meta.model.trim() ? m.meta.model.trim() : undefined;
+    const avatar = typeof m.meta?.avatar === 'string' && m.meta.avatar.trim() ? m.meta.avatar.trim() : undefined;
+    const key = `${m.senderId}::${model ?? ''}`;
+
+    let entry = buckets.get(key);
+    if (!entry) {
+      entry = {
+        key,
+        senderId: m.senderId,
+        senderName: m.senderName,
+        ...(avatar ? { avatar } : {}),
+        ...(model ? { model } : {}),
+        turns: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 0,
+        durationMs: 0,
+        ttftSumMs: 0,
+        ttftCount: 0,
+        hasUsage: false,
+      };
+      buckets.set(key, entry);
+    }
+
+    entry.turns += 1;
+    if (typeof m.meta?.durationMs === 'number') {
+      entry.durationMs += m.meta.durationMs;
+    }
+    const diag = m.meta?.diagnostics as { ttftMs?: unknown } | undefined;
+    if (typeof diag?.ttftMs === 'number' && Number.isFinite(diag.ttftMs)) {
+      entry.ttftSumMs += diag.ttftMs;
+      entry.ttftCount += 1;
+    }
+
+    const u = m.meta?.usage as TokenUsage | undefined;
+    if (u) {
+      const inp = typeof u.inputTokens === 'number' ? u.inputTokens : 0;
+      const out = typeof u.outputTokens === 'number' ? u.outputTokens : 0;
+      const think = typeof u.thinkingTokens === 'number' ? u.thinkingTokens : 0;
+      const msgTotal = typeof u.totalTokens === 'number' ? u.totalTokens : inp + out;
+
+      if (inp > 0 || out > 0 || think > 0 || msgTotal > 0) {
+        entry.hasUsage = true;
+      }
+      entry.inputTokens += inp;
+      entry.outputTokens += out;
+      entry.thinkingTokens += think;
+      entry.totalTokens += msgTotal;
+      totalTokens += msgTotal;
+    }
+  }
+
+  const byModel = [...buckets.values()]
+    .map((entry) => ({
+      key: entry.key,
+      senderId: entry.senderId,
+      senderName: entry.senderName,
+      ...(entry.avatar ? { avatar: entry.avatar } : {}),
+      ...(entry.model ? { model: entry.model } : {}),
+      turns: entry.turns,
+      inputTokens: entry.inputTokens,
+      outputTokens: entry.outputTokens,
+      thinkingTokens: entry.thinkingTokens,
+      totalTokens: entry.totalTokens,
+      durationMs: entry.durationMs,
+      ...(entry.ttftCount > 0 ? { avgTtftMs: Math.round(entry.ttftSumMs / entry.ttftCount) } : {}),
+      hasUsage: entry.hasUsage,
+    }))
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.durationMs - a.durationMs || b.turns - a.turns);
+  return { totalTokens, byModel };
+}

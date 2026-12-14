@@ -1,0 +1,37 @@
+{
+  "name": "brainstormic",
+  "version": "0.1.0",
+  "description": "Lightweight multi-agent CLI brainstorming engine & terminal room",
+  "type": "module",
+  "bin": {
+    "brainstormic": "./dist/cli/index.js"
+  },
+  "exports": {
+    ".": "./dist/index.js",
+    "./core": "./dist/core/index.js",
+    "./adapters": "./dist/adapters/index.js"
+  },
+  "scripts": {
+    "dev": "tsx src/cli/index.ts",
+    "web": "tsx src/cli/index.ts web",
+    "web:e2e": "node scripts/e2e.mjs --serve",
+    "test:e2e": "node scripts/e2e.mjs",
+    "check:web": "node scripts/check-web-syntax.mjs",
+    "verify": "pnpm typecheck && pnpm check:web && pnpm test && pnpm test:e2e",
+    "doctor": "tsx src/cli/index.ts doctor",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "playwright-core": "^1.66.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

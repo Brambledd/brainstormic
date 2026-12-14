@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "defaultMode": "free-pass",
+  "fallbackTarget": "last-responder",
+  "allowEdit": false,
+  "maxAutoHops": 6,
+  "pingPongThreshold": 2,
+  "maxMentionsPerMessage": 2,
+  "turnTimeoutMs": 900000,
+  "contextBudgetChars": 24000,
+  "maxTurnsPerWave": 24,
+  "maxWaveTokens": 0,
+  "maxWaveDurationMs": 0,
+  "agents": [
+    {
+      "id": "claude",
+      "name": "Claude",
+      "adapter": "claude",
+      "aliases": ["@claude", "@opus", "@sonnet"],
+      "role": "系统架构与第一性原理分析，擅长拆解问题本质、识别隐含前提和长期演进成本",
+      "enabled": true
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "adapter": "codex",
+      "aliases": ["@codex", "@gpt"],
+      "role": "工程落地、边界条件与风险审查，擅长挑刺、找反例、评估实现复杂度与安全隐患",
+      "enabled": true
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini",
+      "adapter": "gemini",
+      "aliases": ["@gemini"],
+      "role": "发散联想、产品体验与跨领域视角，擅长提出跳出框架的替代方案与用户视角洞察",
+      "enabled": true
+    },
+    {
+      "id": "agy",
+      "name": "AGY",
+      "adapter": "agy",
+      "aliases": ["@agy"],
+      "role": "全栈协同与综合收敛，擅长把多方分歧整理成结构化取舍与可执行方案",
+      "enabled": false
+    }
+  ]
+}
