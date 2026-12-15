@@ -1,4 +1,5 @@
-import { apiFetch, copyToClipboard, el, escapeAttr, state, toast } from './state.js';
+import { bindRemote, localView, refreshRemote, renderIncoming, renderRemoteHeader, resetRemote } from './git-remote.js';
+import { apiFetch, copyToClipboard, el, escapeAttr, getActiveWorkspaceLabel, scopeKey, state, toast } from './state.js';
 import {
   abortGitDiffRequest,
   initGitDiff,
@@ -84,7 +85,7 @@ export function renderGitTopbarButton() {
     return;
   }
 
-  const s = state.git.status;
+  const s = localView(state.git.status);
   if (!s) {
     el.gitBranchName.textContent = 'Git';
     btn.title = 'Git 审查与本地提交 (/git)';
@@ -102,18 +103,20 @@ export function renderGitTopbarButton() {
   const syncBits = [];
   if (typeof s.ahead === 'number' && s.ahead > 0) syncBits.push(`↑${s.ahead}`);
   if (typeof s.behind === 'number' && s.behind > 0) syncBits.push(`↓${s.behind}`);
+  if (!s.review || state.git.remote?.error) syncBits.length = 0;
   const fullBranch = syncBits.length > 0 ? `${branchLabel} ${syncBits.join('')}` : branchLabel;
 
   el.gitBranchName.textContent = fullBranch;
   btn.title = `分支：${fullBranch}（点击打开 Git 审查面板）`;
-  btn.setAttribute('aria-label', `Git 分支 ${fullBranch}`);
+  btn.title += ' · 本地变更 ' + s.counts.uniqueFiles + ' 个文件';
+  btn.setAttribute('aria-label', 'Git 分支 ' + fullBranch + ' · 本地变更 ' + s.counts.uniqueFiles + ' 个文件');
 
   if (s.counts?.conflicted > 0 || s.operation) {
     btn.classList.add('is-conflict');
     el.gitBranchCount.textContent = '· 冲突';
     el.gitBranchCount.classList.remove('hidden');
   } else if (s.counts?.uniqueFiles > 0) {
-    el.gitBranchCount.textContent = `· ${s.counts.uniqueFiles}`;
+    el.gitBranchCount.textContent = `· 本地 ${s.counts.uniqueFiles}`;
     el.gitBranchCount.classList.remove('hidden');
   }
 }
@@ -134,7 +137,8 @@ export async function fetchGitStatus(force = false) {
   if (statusAbort) statusAbort.abort();
   const seq = ++statusSeq;
   statusAbort = new AbortController();
-  const capturedSession = state.sessionId;
+  const capturedScope = scopeKey();
+  const capturedEpoch = state.epoch;
   activeStatusForce = force;
   state.git.loading = true;
   state.git.error = null;
@@ -145,13 +149,14 @@ export async function fetchGitStatus(force = false) {
       const res = await apiFetch(`/api/git/status${force ? '?refresh=1' : ''}`, {
         signal: statusAbort.signal,
       });
-      if (seq !== statusSeq || state.sessionId !== capturedSession) {
+      if (seq !== statusSeq || scopeKey() !== capturedScope || state.epoch !== capturedEpoch) {
         return activeStatusPromise && activeStatusPromise !== run ? activeStatusPromise : null;
       }
       if (!res || typeof res !== 'object' || typeof res.availability !== 'string') {
         throw new Error('服务返回的 Git 状态格式无效');
       }
       state.git.status = res;
+      void refreshRemote();
       state.git.error = null;
       if (force) state.git.staleNotice = null;
       return res;
@@ -184,8 +189,10 @@ function getPushSummary(s) {
   const remotes = Array.isArray(s?.remotes) ? s.remotes : [];
   const hasRemote = remotes.length > 0;
   const hasUpstream = Boolean(s?.upstream);
-  const ahead = typeof s?.ahead === 'number' ? s.ahead : 0;
-  const behind = typeof s?.behind === 'number' ? s.behind : 0;
+  const alternate = hasUpstream && state.git.pushRemote && !s.upstream.startsWith(state.git.pushRemote+'/');
+  const checkTarget = alternate || (hasUpstream && (!s.review || state.git.remote?.error));
+  const ahead = !alternate && typeof s?.ahead === 'number' ? s.ahead : 0;
+  const behind = !checkTarget && typeof s?.behind === 'number' ? s.behind : 0;
   const canPublish = !hasUpstream && hasRemote && !s?.unborn && !s?.detached;
   const writable = Boolean(
     s?.availability === 'ready' &&
@@ -195,8 +202,8 @@ function getPushSummary(s) {
       s.counts?.conflicted === 0 &&
       !s.operation,
   );
-  const canPush = writable && behind === 0 && ((hasUpstream && ahead > 0) || canPublish);
-  return { remotes, hasRemote, hasUpstream, ahead, behind, canPublish, canPush };
+  const canPush = writable && behind === 0 && (checkTarget || (hasUpstream && ahead > 0) || canPublish);
+  return { checkTarget, remotes, hasRemote, hasUpstream, ahead, behind, canPublish, canPush };
 }
 
 async function runBatchStage(action, { fileIds = null, all = false, openCommitAfter = false } = {}) {
@@ -208,7 +215,8 @@ async function runBatchStage(action, { fileIds = null, all = false, openCommitAf
   }
 
   const requestId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  const capturedSession = state.sessionId;
+  const capturedScope = scopeKey();
+  const capturedEpoch = state.epoch;
   state.git.busyOp = true;
   renderGitPanel();
 
@@ -223,7 +231,7 @@ async function runBatchStage(action, { fileIds = null, all = false, openCommitAf
         requestId,
       }),
     });
-    if (state.sessionId !== capturedSession) return;
+    if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
     if (res?.status) {
       state.git.status = res.status;
       state.git.staleNotice = null;
@@ -354,6 +362,26 @@ function renderRepoTab(s) {
     return;
   }
 
+  if (state.removedWorkspace) {
+    hidePush();
+    appendNote(el.gitBannerArea, `工作区「${state.removedWorkspace.name}」已从列表移除，已停止仓库读取与写入。`, 'warn');
+    el.gitFootHint.textContent = '请先返回启动项目或选择其他工作区。';
+    el.btnGitPrimary.textContent = '不可操作';
+    el.btnGitPrimary.disabled = true;
+    el.btnGitPrimary.onclick = null;
+    return;
+  }
+
+  if (state.workspaceAvailability && state.workspaceAvailability !== 'ready') {
+    hidePush();
+    appendNote(el.gitBannerArea, state.workspaceAvailabilityReason || '工作区目录不可访问，Git 操作已停用。', 'err');
+    el.gitFootHint.textContent = '请在页面上方重新检测目录或返回启动项目。';
+    el.btnGitPrimary.textContent = '不可操作';
+    el.btnGitPrimary.disabled = true;
+    el.btnGitPrimary.onclick = null;
+    return;
+  }
+
   if (state.git.error) {
     appendNote(el.gitBannerArea, state.git.error, 'err');
   }
@@ -400,7 +428,7 @@ function renderRepoTab(s) {
       const pushNowBtn = document.createElement('button');
       pushNowBtn.type = 'button';
       pushNowBtn.className = 'mini-link';
-      pushNowBtn.textContent = pushInfo.canPublish ? '推送新分支' : `立即推送 ↑${pushInfo.ahead}`;
+      pushNowBtn.textContent = pushInfo.checkTarget ? '核对推送' : pushInfo.canPublish ? '推送新分支' : `立即推送 ↑${pushInfo.ahead}`;
       pushNowBtn.addEventListener('click', () => void openPushReviewDialog(false));
       acts.appendChild(pushNowBtn);
     }
@@ -468,6 +496,17 @@ function renderRepoTab(s) {
   }
 
   const canWrite = Boolean(s.permissions?.canWrite);
+  if (s.files.length) {
+    const labels = { modified:'修改', added:'新增', deleted:'删除', untracked:'未跟踪', renamed:'重命名',
+      copied:'复制', conflicted:'冲突', typechange:'类型变更' };
+    const unique = new Map(s.files.map(f => [f.path, f.kind]));
+    const counts = {};
+    for (const kind of unique.values()) counts[kind] = (counts[kind] || 0) + 1;
+    const summary = document.createElement('div');
+    summary.className = 'git-local-summary';
+    summary.textContent = Object.entries(labels).filter(([k])=>counts[k]).map(([k,v])=>v+' '+counts[k]).join('   ·   ');
+    el.gitFilesList.append(summary);
+  }
   const stagedFiles = s.files.filter((f) => f.layer === 'staged');
   const unstagedFiles = s.files.filter((f) => f.layer === 'unstaged');
   const eligibleStaged = stagedFiles.filter(isEligibleForQuickStage);
@@ -554,7 +593,7 @@ function renderRepoTab(s) {
     if (pushInfo.behind > 0) {
       pushBtn.textContent = `需拉取 ↓${pushInfo.behind}`;
       pushBtn.disabled = true;
-      pushBtn.title = `本地落后远端 ${pushInfo.behind} 个提交，请先在终端 pull 后再推送`;
+      pushBtn.title = `本地落后远端 ${pushInfo.behind} 个提交，请先查看远端更新`;
       pushBtn.onclick = null;
     } else if (!pushInfo.hasRemote) {
       pushBtn.textContent = '推送';
@@ -566,11 +605,14 @@ function renderRepoTab(s) {
       pushBtn.disabled = true;
       pushBtn.title = state.git.staleNotice || s.permissions?.writeDisabledReason || '当前不可推送';
       pushBtn.onclick = null;
+    } else if (state.git.busyOp) {
+      pushBtn.textContent = '推送';
+      pushBtn.disabled = true;
     } else if (pushInfo.canPush) {
-      pushBtn.textContent = pushInfo.canPublish ? '推送分支' : `推送 ↑${pushInfo.ahead}`;
+      pushBtn.textContent = pushInfo.checkTarget ? '核对推送' : pushInfo.canPublish ? '推送分支' : `推送 ↑${pushInfo.ahead}`;
       pushBtn.disabled = state.git.busyOp;
-      pushBtn.title = pushInfo.canPublish
-        ? `推送当前分支到 ${pushInfo.remotes.includes('origin') ? 'origin' : pushInfo.remotes[0]} 并建立追踪`
+      pushBtn.title = pushInfo.checkTarget ? '检查目标分支后核对提交' : pushInfo.canPublish
+        ? `推送当前分支到 ${state.git.pushRemote} 并建立追踪`
         : `推送 ${pushInfo.ahead} 个本地提交到 ${s.upstream}`;
       if (s.files.length === 0) {
         pushBtn.classList.add('is-emphasized');
@@ -623,7 +665,7 @@ function renderRepoTab(s) {
     el.btnGitPrimary.title = '查看首个文件差异';
     el.btnGitPrimary.onclick = () => void openRepoFileDiff(unstagedFiles[0]);
   } else if (pushInfo.canPush) {
-    el.gitFootHint.textContent = pushInfo.canPublish
+    el.gitFootHint.textContent = pushInfo.checkTarget ? '推送前将单独核对目标分支。' : pushInfo.canPublish
       ? `本地分支 ${s.branch || 'HEAD'} 尚未推送到远端，点击右侧「推送分支」发布。`
       : `本地领先 ${s.upstream} 共 ${pushInfo.ahead} 个提交，点击右侧推送。`;
     el.btnGitPrimary.textContent = '工作区干净';
@@ -694,7 +736,7 @@ function renderTurnTab() {
     }
   }
 
-  el.gitFootHint.textContent = '历史快照只读展示；提交版本请切换回「当前仓库」核对暂存区。';
+  el.gitFootHint.textContent = '历史快照只读展示；提交版本请切换回「本地变更」核对暂存区。';
   el.btnGitPrimary.textContent = '↩ 回滚此回合修改';
   el.btnGitPrimary.disabled = Boolean(state.isBusy || state.git.busyOp);
   el.btnGitPrimary.onclick = () => void hooks.triggerCheckpointRollback(snap.turnId);
@@ -704,7 +746,7 @@ export function renderGitPanel() {
   renderGitTopbarButton();
   if (!el.gitRail) return;
 
-  const s = state.git.status;
+  const s = localView(state.git.status);
   if (!state.git.supported) {
     el.gitRailBranchName.textContent = '当前服务不支持 Git';
     el.gitRailUpstream.textContent = '';
@@ -717,23 +759,27 @@ export function renderGitPanel() {
   } else {
     el.gitRailBranchName.textContent = s.detached ? '游离 HEAD' : s.branch || 'HEAD';
     el.gitRailUpstream.textContent = s.upstream
-      ? `${s.upstream}${typeof s.ahead === 'number' && s.ahead > 0 ? ` ↑${s.ahead}` : ''}${typeof s.behind === 'number' && s.behind > 0 ? ` ↓${s.behind}` : ''}`
+      ? '跟踪 ' + s.upstream
       : Array.isArray(s.remotes) && s.remotes.length > 0
         ? `远端 ${s.remotes.includes('origin') ? 'origin' : s.remotes[0]} · 未追踪`
         : '未配置远端';
   }
-  const cwdShort = (state.cwd || '').split(/[\\/]/).filter(Boolean).pop() || state.cwd || '工作区';
-  el.gitRailScope.textContent = `${cwdShort} · 所有讨论室共享`;
+  const cwdShort = getActiveWorkspaceLabel('工作区');
+  el.gitRailUpstream.title = s?.upstream || '';
+  el.gitRailScope.textContent = `${cwdShort} · 本项目内所有讨论室共享`;
+  if (state.cwd) el.gitRailScope.title = state.cwd;
 
+  renderRemoteHeader(s);
   const hasSnap = Boolean(state.git.turnSnapshot);
   if (el.gitTabTurn) el.gitTabTurn.hidden = !hasSnap;
   if (!hasSnap && state.git.tab === 'turn') state.git.tab = 'repo';
 
   const isTurn = state.git.tab === 'turn' && hasSnap;
-  el.gitTabRepo?.setAttribute('aria-selected', String(!isTurn));
+  el.gitTabRepo?.setAttribute('aria-selected', String(state.git.tab === 'repo'));
   el.gitTabTurn?.setAttribute('aria-selected', String(isTurn));
 
-  if (isTurn) renderTurnTab();
+  if (state.git.tab === 'remote') renderIncoming(s);
+  else if (isTurn) renderTurnTab();
   else renderRepoTab(s);
 }
 
@@ -757,7 +803,8 @@ export async function openTurnSnapshot(meta) {
   if (snapshotAbort) snapshotAbort.abort();
   const seq = ++snapshotSeq;
   snapshotAbort = new AbortController();
-  const capturedSession = state.sessionId;
+  const capturedScope = scopeKey();
+  const capturedEpoch = state.epoch;
 
   state.git.turnSnapshot = {
     turnId: meta.turnId,
@@ -774,14 +821,14 @@ export async function openTurnSnapshot(meta) {
     const report = await apiFetch(`/api/checkpoints/${encodeURIComponent(meta.turnId)}/diff`, {
       signal: snapshotAbort.signal,
     });
-    if (seq !== snapshotSeq || state.sessionId !== capturedSession) return;
+    if (seq !== snapshotSeq || scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
     state.git.turnSnapshot = {
       ...state.git.turnSnapshot,
       loading: false,
       report,
     };
   } catch (err) {
-    if (err.name === 'AbortError' || seq !== snapshotSeq || state.sessionId !== capturedSession) return;
+    if (err.name === 'AbortError' || seq !== snapshotSeq || scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
     state.git.turnSnapshot = {
       ...state.git.turnSnapshot,
       loading: false,
@@ -791,8 +838,16 @@ export async function openTurnSnapshot(meta) {
   renderGitPanel();
 }
 
-export function onSessionChangedForGit() {
+export function onSessionChangedForGit(workspaceChanged = false) {
+  resetRemote();
   abortGitDiffRequest();
+  if (statusAbort) {
+    statusAbort.abort();
+    statusAbort = null;
+  }
+  statusSeq += 1;
+  activeStatusPromise = null;
+  activeStatusForce = false;
   if (snapshotAbort) {
     snapshotAbort.abort();
     snapshotAbort = null;
@@ -800,18 +855,26 @@ export function onSessionChangedForGit() {
   snapshotSeq += 1;
   invalidateCommitPlan();
   invalidatePushPlan();
+  state.git.busyOp = false;
+  if (workspaceChanged) {
+    state.git.status = null;
+    state.git.error = null;
+    state.git.loading = false;
+  }
   state.git.turnSnapshot = null;
   state.git.staleNotice = null;
   state.git.lastCommitSuccess = null;
   state.git.lastPushSuccess = null;
-  if (state.git.tab === 'turn') state.git.tab = 'repo';
+  if (workspaceChanged || state.git.tab === 'turn') state.git.tab = 'repo';
   if (el.gitDialog?.open) el.gitDialog.close();
+  renderGitTopbarButton();
   if (state.rightPanelMode === 'git') {
     renderGitPanel();
   }
 }
 
 export function bindGitEvents() {
+  bindRemote(renderGitPanel, fetchGitStatus);
   el.btnToggleGit?.addEventListener('click', () => {
     if (state.rightPanelMode === 'git') closeGitPanel(false);
     else openGitPanel('repo');

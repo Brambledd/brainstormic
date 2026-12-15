@@ -10,6 +10,7 @@ import {
   escapeAttr,
   formatTime,
   formatTokenCount,
+  getActiveWorkspaceLabel,
   getNodeColor,
   getRoomAgents,
   isAgentInRoom,
@@ -76,7 +77,7 @@ export function renderHeaderAndConsole() {
       el.btnCopySessionId.classList.add('hidden');
     }
   }
-  el.cwdDisplay.textContent = state.cwd.split(/[\\/]/).filter(Boolean).pop() || state.cwd;
+  el.cwdDisplay.textContent = getActiveWorkspaceLabel(state.cwd);
   el.cwdDisplay.title = state.cwd;
 
   const busy = state.isBusy || state.activeTurns.size > 0;
@@ -87,7 +88,7 @@ export function renderHeaderAndConsole() {
     : '就绪';
 
   const tok = state.totalTokens || 0;
-  el.tokenLabel.textContent = formatTokenCount(tok) + ' tokens';
+  el.tokenLabel.textContent = formatTokenCount(tok);
   if (el.btnTokenBreakdown) {
     el.btnTokenBreakdown.title = `本会话累计 ${tok.toLocaleString()} tokens（点击展开各模型消耗明细）`;
   }

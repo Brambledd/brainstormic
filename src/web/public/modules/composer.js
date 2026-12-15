@@ -9,6 +9,7 @@ import {
   getRoomAgents,
   isAgentInRoom,
   PERM_META,
+  scopeKey,
   state,
   toast,
 } from './state.js';
@@ -64,20 +65,22 @@ export function clearComposerQuote() {
   renderComposerQuote();
 }
 
-export function saveSessionDraft(sessionId) {
-  if (!sessionId || !el.msgInput) return;
+export function saveSessionDraft(targetScope) {
+  const key = targetScope && String(targetScope).includes('::') ? targetScope : scopeKey(state.workspaceId, targetScope || state.sessionId);
+  if (!key || !el.msgInput) return;
   const text = el.msgInput.value;
   const quote = state.activeQuote ? { ...state.activeQuote } : null;
   if (!text && !quote) {
-    state.draftsBySession.delete(sessionId);
+    state.draftsBySession.delete(key);
   } else {
-    state.draftsBySession.set(sessionId, { text, quote });
+    state.draftsBySession.set(key, { text, quote });
   }
 }
 
-export function restoreSessionDraft(sessionId) {
+export function restoreSessionDraft(targetScope) {
   if (!el.msgInput) return;
-  const saved = sessionId ? state.draftsBySession.get(sessionId) : null;
+  const key = targetScope && String(targetScope).includes('::') ? targetScope : scopeKey(state.workspaceId, targetScope || state.sessionId);
+  const saved = key ? state.draftsBySession.get(key) : null;
   el.msgInput.value = saved?.text || '';
   state.activeQuote = saved?.quote ? { ...saved.quote } : null;
   renderComposerQuote();
@@ -701,11 +704,13 @@ export function updatePrimaryButton() {
     chip.textContent = '发给 ' + names;
     chip.title = names + ' · ' + routing + '（点击写入点名）';
   }
-  if (text && !chip.hidden && absentNames.length === 0 && routePreview?.session === state.sessionId &&
+  const curScope = scopeKey();
+  if (text && !chip.hidden && absentNames.length === 0 && routePreview?.session === curScope &&
       routePreview.text === text && routePreview.routing !== routing) toast('目标状态已变化，当前将' + routing);
-  routePreview = { text, routing, session: state.sessionId };
+  routePreview = { text, routing, session: curScope };
+  const blockedByWorkspace = Boolean(state.removedWorkspace || (state.workspaceAvailability && state.workspaceAvailability !== 'ready'));
   document.getElementById('stop-all').classList.toggle('hidden', !busy || hasText);
-  el.btnPrimaryAction.disabled = !hasText;
+  el.btnPrimaryAction.disabled = !hasText || blockedByWorkspace;
   el.btnPrimaryAction.classList.remove('mode-abort', 'mode-steer', 'mode-concurrent', 'mode-inbox');
   const isRoundtable = state.activeProtocol === 'roundtable';
   const isVote = state.activeProtocol === 'vote';
@@ -774,7 +779,15 @@ async function submitComposer(forceMode) {
   const text = el.msgInput.value.trim();
 
   if (!text) return;
+  if (state.removedWorkspace) {
+    return toast('当前工作区已从列表移除，请先返回启动项目或选择其他工作区。', 'error');
+  }
+  if (state.workspaceAvailability && state.workspaceAvailability !== 'ready') {
+    return toast(state.workspaceAvailabilityReason || '工作区目录不可用，请先重新检测或返回启动项目。', 'error');
+  }
+  const sentWorkspaceId = state.workspaceId;
   const sentSessionId = state.sessionId;
+  const sentScope = scopeKey(sentWorkspaceId, sentSessionId);
   const sentToken = ++submitVersion;
 
   if (busy && state.composerMode !== 'free') return toast('请等当前任务结束后再启动圆桌或投票');
@@ -798,13 +811,13 @@ async function submitComposer(forceMode) {
         }),
       });
     } catch (err) {
-      if (state.sessionId === sentSessionId && !el.msgInput.value.trim()) {
+      if (scopeKey() === sentScope && !el.msgInput.value.trim()) {
         el.msgInput.value = text;
         setComposerMode('roundtable');
         resizeComposerInput();
         updatePrimaryButton();
-      } else if (state.sessionId !== sentSessionId && !state.draftsBySession.has(sentSessionId)) {
-        state.draftsBySession.set(sentSessionId, { text, quote: null });
+      } else if (scopeKey() !== sentScope && !state.draftsBySession.has(sentScope)) {
+        state.draftsBySession.set(sentScope, { text, quote: null });
       }
       toast(err.message, 'error');
     }
@@ -826,13 +839,13 @@ async function submitComposer(forceMode) {
         body: JSON.stringify({ question: text, options: opts }),
       });
     } catch (err) {
-      if (state.sessionId === sentSessionId && !el.msgInput.value.trim()) {
+      if (scopeKey() === sentScope && !el.msgInput.value.trim()) {
         el.msgInput.value = text;
         setComposerMode('vote');
         resizeComposerInput();
         updatePrimaryButton();
-      } else if (state.sessionId !== sentSessionId && !state.draftsBySession.has(sentSessionId)) {
-        state.draftsBySession.set(sentSessionId, { text, quote: null });
+      } else if (scopeKey() !== sentScope && !state.draftsBySession.has(sentScope)) {
+        state.draftsBySession.set(sentScope, { text, quote: null });
       }
       toast(err.message, 'error');
     }
@@ -846,7 +859,7 @@ async function submitComposer(forceMode) {
   updatePrimaryButton();
   hooks.renderContextRibbon();
   const mode = forceMode === 'steer' ? 'steer' : 'auto';
-  const signature = JSON.stringify([sentSessionId, text, mode, sentQuote]);
+  const signature = JSON.stringify([sentWorkspaceId, sentSessionId, text, mode, sentQuote]);
   const clientRequestId = retryDraft?.signature === signature ? retryDraft.clientRequestId : (crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-'));
   retryDraft = undefined;
   try {
@@ -870,7 +883,7 @@ async function submitComposer(forceMode) {
       }),
     });
   } catch (err) {
-    if (state.sessionId === sentSessionId) {
+    if (scopeKey() === sentScope) {
       if (!el.msgInput.value.trim() && submitVersion === sentToken) {
         retryDraft = { signature, clientRequestId };
         el.msgInput.value = text;
@@ -881,8 +894,8 @@ async function submitComposer(forceMode) {
         toast(`发送失败（已保留你新编辑的草稿）：${err.message}`, 'error');
         return;
       }
-    } else if (!state.draftsBySession.has(sentSessionId)) {
-      state.draftsBySession.set(sentSessionId, { text, quote: sentQuote });
+    } else if (!state.draftsBySession.has(sentScope)) {
+      state.draftsBySession.set(sentScope, { text, quote: sentQuote });
     }
     toast(err.message, 'error');
   }

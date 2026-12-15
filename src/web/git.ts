@@ -7,6 +7,7 @@ export interface GitHttpContext {
   readonly searchParams: URLSearchParams;
   readonly view: string;
   readonly sessionId: string;
+  readonly epoch?: number;
   readonly readBody: () => Promise<Record<string, unknown>>;
   readonly checkRoom: () => void;
   readonly setPanelVisible: (view: string, visible: boolean) => void;
@@ -24,7 +25,7 @@ function requireViewAndSession(view: string, sessionId: string): void {
 }
 
 export async function handleGitRoute(git: GitService, ctx: GitHttpContext, res: ServerResponse): Promise<boolean> {
-  const { method, pathname, searchParams, view, sessionId, readBody, checkRoom, setPanelVisible, sendJson } = ctx;
+  const { method, pathname, searchParams, view, sessionId, epoch = 0, readBody, checkRoom, setPanelVisible, sendJson } = ctx;
   if (!pathname.startsWith('/api/git')) return false;
 
   try {
@@ -60,6 +61,7 @@ export async function handleGitRoute(git: GitService, ctx: GitHttpContext, res: 
         ...(planId ? { planId } : {}),
         view,
         sessionId,
+        epoch,
       });
       sendJson(res, 200, diff);
       return true;
@@ -75,7 +77,7 @@ export async function handleGitRoute(git: GitService, ctx: GitHttpContext, res: 
         throw new GitServiceError(400, 'INVALID_PARAMS', '缺少有效的 fileToken 或 requestId。');
       }
       const action = pathname === '/api/git/stage' ? 'stage' : 'unstage';
-      const result = await git.mutateStage({ action, fileToken, requestId, view, sessionId });
+      const result = await git.mutateStage({ action, fileToken, requestId, view, sessionId, epoch });
       sendJson(res, 200, result);
       return true;
     }
@@ -115,7 +117,7 @@ export async function handleGitRoute(git: GitService, ctx: GitHttpContext, res: 
       if (!revision) {
         throw new GitServiceError(400, 'INVALID_PARAMS', '缺少当前仓库状态 revision。');
       }
-      const plan = await git.prepareCommit({ revision, view, sessionId });
+      const plan = await git.prepareCommit({ revision, view, sessionId, epoch });
       sendJson(res, 200, plan);
       return true;
     }
@@ -130,8 +132,19 @@ export async function handleGitRoute(git: GitService, ctx: GitHttpContext, res: 
       if (!planId || !requestId || requestId.length > 128) {
         throw new GitServiceError(400, 'INVALID_PARAMS', '缺少有效的 planId 或 requestId。');
       }
-      const result = await git.commit({ planId, message, requestId, view, sessionId });
+      const result = await git.commit({ planId, message, requestId, view, sessionId, epoch });
       sendJson(res, 200, result);
+      return true;
+    }
+
+    if (method === 'POST' && ['/api/git/fetch','/api/git/incoming-diff','/api/git/pull'].includes(pathname)) {
+      requireViewAndSession(view, sessionId);
+      const body = await readBody();
+      checkRoom();
+      const data = pathname === '/api/git/fetch' ? await git.remoteStatus(body.force === true)
+        : pathname === '/api/git/incoming-diff' ? await git.incomingDiff(String(body.oid || ''))
+        : await git.pull(body, checkRoom);
+      sendJson(res, 200, data);
       return true;
     }
 
@@ -143,7 +156,7 @@ export async function handleGitRoute(git: GitService, ctx: GitHttpContext, res: 
       if (!revision) {
         throw new GitServiceError(400, 'INVALID_PARAMS', '缺少当前仓库状态 revision。');
       }
-      const plan = await git.preparePush({ revision, view, sessionId });
+      const plan = await git.preparePush({ remote: typeof body.remote === "string" ? body.remote : undefined, revision, view, sessionId, epoch });
       sendJson(res, 200, plan);
       return true;
     }
@@ -157,7 +170,7 @@ export async function handleGitRoute(git: GitService, ctx: GitHttpContext, res: 
       if (!planId || !requestId || requestId.length > 128) {
         throw new GitServiceError(400, 'INVALID_PARAMS', '缺少有效的 planId 或 requestId。');
       }
-      const result = await git.push({ planId, requestId, view, sessionId });
+      const result = await git.push({ planId, requestId, view, sessionId, epoch, checkRoom });
       sendJson(res, 200, result);
       return true;
     }

@@ -963,6 +963,10 @@ export class BrainstormRoom {
     this.emitter.emit('event', event);
   }
 
+  emitExternalNotice(text: string, level: 'info' | 'warn' | 'error' = 'info'): void {
+    this.emit({ type: 'notice', level, text });
+  }
+
   abortCurrentWave(target?: { readonly agentId?: string; readonly turnId?: string; readonly reason?: string }): boolean {
     if (target?.turnId && target.agentId && this.busyTurnByAgent.get(target.agentId) !== target.turnId) return false;
     if (target?.turnId && !target.agentId) {

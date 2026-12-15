@@ -17,7 +17,10 @@ class FixtureAdapter extends CustomCliAdapter {
   }
 }
 const adapters = new Map([['custom-cli', new FixtureAdapter()]]);
-const handle = await startWebServer({ adapters, cwd, config, configPath: sourcePath, host: '127.0.0.1', port: 0 });
+const handle = await startWebServer({
+  adapters, cwd, config, configPath: sourcePath, host: '127.0.0.1', port: 0,
+  pickFolder: async () => process.env.BRAINSTORMIC_E2E_FOLDER || null,
+});
 process.once('disconnect', async () => {
   const closing = handle.close();
   handle.server.closeAllConnections();

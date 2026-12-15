@@ -12,8 +12,9 @@ import { minimap } from './minimap.js';
 import { fetchGitStatus, onSessionChangedForGit, renderGitPanel, renderGitTopbarButton } from './git-panel.js';
 import { primeCommitDraftFromTurn } from './git-commit.js';
 import { scrollController } from './scroll-controller.js';
-import { el, pushTelemetry, state, toast, viewParams } from './state.js';
+import { el, pushTelemetry, scopeKey, state, toast, viewParams } from './state.js';
 import { renderStudioNodeList } from './studio.js';
+import { renderWorkspaceRecoveryBanner } from './workspaces.js';
 import {
   appendMessageCard,
   appendPhaseBanner,
@@ -35,20 +36,42 @@ import {
 import { invalidateVisualCache } from './visuals.js';
 
 export function applyStateSync(snapshot, patch = false) {
+  const prevWorkspaceId = state.workspaceId;
   const prevSessionId = state.sessionId;
+  const prevScope = scopeKey(prevWorkspaceId, prevSessionId);
+  const nextWorkspaceId = snapshot.workspaceId || prevWorkspaceId || 'ws-startup';
+  const nextScope = scopeKey(nextWorkspaceId, snapshot.sessionId);
   const visualsChanged = patch && (
     JSON.stringify(snapshot.config.agents) !== JSON.stringify(state.config?.agents) ||
     JSON.stringify(snapshot.roomMemberIds) !== JSON.stringify(state.roomMemberIds)
   );
-  const sessionChanged = snapshot.sessionId !== prevSessionId;
-  if (sessionChanged && prevSessionId) {
-    scrollController.saveSessionPosition(prevSessionId);
-    saveSessionDraft(prevSessionId);
+  const workspaceChanged = nextWorkspaceId !== prevWorkspaceId;
+  const scopeChanged = nextScope !== prevScope;
+  if (scopeChanged && prevScope) {
+    scrollController.saveSessionPosition(prevScope);
+    saveSessionDraft(prevScope);
   }
 
+  state.workspaceId = nextWorkspaceId;
+  state.workspaceName = snapshot.workspaceName || state.workspaceName || '';
+  state.workspaceDisplayPath = snapshot.workspaceDisplayPath || state.workspaceDisplayPath || '';
+  state.isStartupWorkspace = snapshot.isStartupWorkspace !== false;
+  state.workspaceAvailability = snapshot.workspaceAvailability || 'ready';
+  state.workspaceAvailabilityReason = snapshot.workspaceAvailabilityReason || '';
+  state.removedWorkspace = null;
+  if (typeof snapshot.epoch === 'number') state.epoch = snapshot.epoch;
+  state.workspacesEnabled = Boolean(snapshot.capabilities?.workspaces);
+  if (typeof snapshot.registryRevision === 'number') state.registryRevision = snapshot.registryRevision;
+  if (Array.isArray(snapshot.workspaces)) state.workspaces = snapshot.workspaces;
+
   state.sessionId = snapshot.sessionId;
-  if (sessionChanged) {
-    try { sessionStorage.setItem('brainstormic.session', state.sessionId); } catch { /* disabled */ }
+  if (scopeChanged) {
+    try {
+      sessionStorage.setItem('brainstormic.workspace', state.workspaceId);
+      sessionStorage.setItem('brainstormic.session', state.sessionId);
+    } catch {
+      /* disabled */
+    }
   }
   state.backgroundSessions = !!snapshot.backgroundSessions;
   state.git.supported = Boolean(snapshot.capabilities?.git);
@@ -70,6 +93,13 @@ export function applyStateSync(snapshot, patch = false) {
   state.hasExplicitMembers = Boolean(snapshot.hasExplicitMembers);
   state.messages = snapshot.messages || [];
   state.sessions = snapshot.sessions || [];
+  state.sessionsByWorkspace.set(state.workspaceId, {
+    revision:
+      typeof snapshot.sessionListRevision === 'number'
+        ? snapshot.sessionListRevision
+        : (state.sessionsByWorkspace.get(state.workspaceId)?.revision ?? 0),
+    sessions: state.sessions,
+  });
   state.pendingTargets = snapshot.pendingTargets || [];
   invalidateVisualCache();
 
@@ -78,16 +108,19 @@ export function applyStateSync(snapshot, patch = false) {
 
   hydrateActiveTurns(snapshot.activeTurns);
 
-  if (!prevSessionId) void runDoctorCheck(true);
-  if (sessionChanged) {
+  if (!prevSessionId || workspaceChanged) {
+    if (workspaceChanged) state.doctorById.clear();
+    void runDoctorCheck(true);
+  }
+  if (scopeChanged) {
     clearTelemetry();
     state.lastWaveAgents.clear();
     state.lastFailureHint = null;
     state.pingPongHit = false;
-    restoreSessionDraft(snapshot.sessionId);
+    restoreSessionDraft(nextScope);
     renderTimelineFull();
-    scrollController.restoreSessionPosition(snapshot.sessionId);
-    onSessionChangedForGit();
+    scrollController.restoreSessionPosition(nextScope);
+    onSessionChangedForGit(workspaceChanged);
     if (state.git.supported) void fetchGitStatus(false);
   } else if (!patch) {
     for (const m of state.messages) {
@@ -98,6 +131,7 @@ export function applyStateSync(snapshot, patch = false) {
     refreshRenderedCardVisuals();
     if (!state.messages.length) renderTimelineFull();
   }
+  renderWorkspaceRecoveryBanner();
   renderHeaderAndConsole();
   if (!state.renamingSessionId) renderSessionList();
   renderNodesAndInspector();
@@ -119,6 +153,8 @@ export function handleWireEvent(ev) {
   switch (ev.type) {
     case 'git_changed': {
       if (!state.git.supported) break;
+      if (ev.workspaceId && ev.workspaceId !== state.workspaceId) break;
+      if (ev.reason === 'push') state.git.remote = null;
       if (state.git.status && ev.revision && ev.revision !== state.git.status.revision) {
         if (state.git.activePlan || el.gitDialog?.open) {
           state.git.staleNotice = '仓库状态已发生变化，请刷新并核对后再操作。';
@@ -128,14 +164,63 @@ export function handleWireEvent(ev) {
       break;
     }
 
-    case 'session_list': {
-      state.sessions = ev.sessions;
-      const current = ev.sessions.find(s => s.id === state.sessionId);
-      const waiting = current?.activity === 'waiting';
-      if (waiting || state.waitingForWorkspace || (current?.activity === 'running' && !state.isBusy)) {
-        state.waitingForWorkspace = waiting;
-        state.isBusy = waiting || current?.activity === 'running' || state.activeTurns.size > 0;
+    case 'workspace_list': {
+      if (typeof ev.registryRevision === 'number') state.registryRevision = ev.registryRevision;
+      if (Array.isArray(ev.workspaces)) state.workspaces = ev.workspaces;
+      const curWs = (state.workspaces || []).find((w) => w.id === state.workspaceId);
+      if (curWs) {
+        state.workspaceAvailability = curWs.availability || 'ready';
+        state.workspaceAvailabilityReason = curWs.availabilityReason || '';
+        renderWorkspaceRecoveryBanner();
+        updatePrimaryButton();
+      }
+      if (!state.renamingSessionId) renderSessionList();
+      break;
+    }
+
+    case 'workspace_removed': {
+      if (ev.workspaces?.workspaces) {
+        state.workspaces = ev.workspaces.workspaces;
+        state.registryRevision = ev.workspaces.registryRevision || state.registryRevision;
+      }
+      if (!state.workspaceId || ev.workspaceId === state.workspaceId) {
+        state.removedWorkspace = {
+          id: ev.workspaceId,
+          name: ev.name || ev.workspaceId,
+          rootPath: ev.rootPath || '',
+        };
+        if (typeof ev.epoch === 'number') state.epoch = ev.epoch;
+        state.sessionId = '';
+        state.isBusy = false;
+        state.activeTurns.clear();
+        onSessionChangedForGit(true);
+        renderWorkspaceRecoveryBanner();
         renderHeaderAndConsole();
+        updatePrimaryButton();
+        if (state.rightPanelMode === 'git') renderGitPanel();
+      }
+      if (!state.renamingSessionId) renderSessionList();
+      break;
+    }
+
+    case 'session_list': {
+      const wsId = ev.workspaceId || state.workspaceId || 'ws-startup';
+      const prevCached = state.sessionsByWorkspace.get(wsId);
+      const rev = typeof ev.revision === 'number' ? ev.revision : 0;
+      if (prevCached && rev > 0 && rev < prevCached.revision) break;
+      state.sessionsByWorkspace.set(wsId, {
+        revision: Math.max(rev, prevCached?.revision ?? 0),
+        sessions: ev.sessions || [],
+      });
+      if (wsId === state.workspaceId) {
+        state.sessions = ev.sessions || [];
+        const current = state.sessions.find((s) => s.id === state.sessionId);
+        const waiting = current?.activity === 'waiting';
+        if (waiting || state.waitingForWorkspace || (current?.activity === 'running' && !state.isBusy)) {
+          state.waitingForWorkspace = waiting;
+          state.isBusy = waiting || current?.activity === 'running' || state.activeTurns.size > 0;
+          renderHeaderAndConsole();
+        }
       }
       if (!state.renamingSessionId) renderSessionList();
       break;
@@ -392,11 +477,15 @@ export function handleWireEvent(ev) {
 }
 
 export function connectSse() {
+  let workspace = state.workspaceId;
   let session = state.sessionId;
+  if (!workspace) {
+    try { workspace = sessionStorage.getItem('brainstormic.workspace') || ''; } catch { /* disabled */ }
+  }
   if (!session) {
     try { session = sessionStorage.getItem('brainstormic.session') || ''; } catch { /* disabled */ }
   }
-  const es = new EventSource('/api/events?compact=1&' + viewParams(session));
+  const es = new EventSource('/api/events?compact=1&folderPicker=1&' + viewParams(session, workspace));
   es.onopen = () => {
     el.sseLed.className = 'led led-green';
   };
@@ -409,8 +498,13 @@ export function connectSse() {
   es.onmessage = (msg) => {
     try {
       const ev = JSON.parse(msg.data);
-      if (ev.type === 'state_patch' && (ev.state.sessionId !== state.sessionId ||
-          ev.count !== state.messages.length || ev.lastId !== state.messages.at(-1)?.id)) {
+      if (
+        ev.type === 'state_patch' &&
+        ((ev.state.workspaceId && ev.state.workspaceId !== state.workspaceId) ||
+          ev.state.sessionId !== state.sessionId ||
+          ev.count !== state.messages.length ||
+          ev.lastId !== state.messages.at(-1)?.id)
+      ) {
         es.close();
         connectSse();
         return;

@@ -42,6 +42,7 @@ writeFileSync(join(cwd, nestedRel), 'export const status = "initial";\n', 'utf-8
 gitSync(['add', '.gitignore', 'README.md', nestedRel]);
 gitSync(['commit', '-m', 'initial commit']);
 gitSync(['remote', 'add', 'origin', bareRemote]);
+gitSync(['remote','add','upstream',bareRemote]);
 gitSync(['push', '-u', 'origin', 'master']);
 
 // Create pre-staged README change + unstaged nested change + untracked keep.txt
@@ -100,7 +101,7 @@ async function verify(url) {
 
     // 1. Topbar status & mutual exclusion with right inspector
     await page.locator('#git-branch-name').getByText('master').waitFor();
-    await page.locator('#git-branch-count').getByText('· 2').waitFor();
+    await page.locator('#git-branch-count').getByText('· 本地 2').waitFor();
     await page.locator('#btn-toggle-right').click();
     await page.locator('#panel-rules').waitFor({ state: 'visible' });
     await page.locator('#btn-toggle-git').click();
@@ -124,7 +125,7 @@ async function verify(url) {
 
     // 3. Repo tab -> screenshot -> Diff -> Stage -> Prepare Commit -> Stale check -> Real Commit
     await page.locator('#git-tab-repo').click();
-    await page.locator('#git-branch-count').getByText('· 3').waitFor();
+    await page.locator('#git-branch-count').getByText('· 本地 3').waitFor();
     await page.screenshot({ path: join(shotsDir, 'desktop-default.png') });
 
     const nestedRow = page.locator('#git-files-list .git-file-row', { hasText: 'with-an-extra-long-module-filename-for-layout-check.ts' }).first();
@@ -180,6 +181,37 @@ async function verify(url) {
     await keepStagedRow.locator('.git-row-stage-btn').click();
     await page.locator('#btn-git-primary').getByText('暂存并提交 · 1').waitFor();
 
+    // Peer updates the tracked branch. A read must not touch refs or the dirty worktree.
+    const peer = await mkdtemp(join(tmpdir(), 'bs-peer-'));
+    const before = gitSync(['rev-parse','HEAD']);
+    try {
+      gitSync(['clone',bareRemote,'.'],peer);
+      writeFileSync(join(peer,'incoming.ts'),'export const incoming = true;\n');
+      gitSync(['add','incoming.ts'],peer);
+      gitSync(['commit','-m','来自协作者的更新'],peer);
+      gitSync(['push','origin','master'],peer);
+    } finally { await rm(peer,{recursive:true,force:true,maxRetries:4}); }
+    await page.locator('#btn-git-fetch').click();
+    await page.locator('#git-tab-remote').getByText('远端更新 ↓1').waitFor();
+    assert.equal(gitSync(['rev-parse','origin/master']),before);
+    await page.locator('#git-push-remote').selectOption('upstream');
+    await page.locator('#btn-git-push').getByText('核对推送').waitFor();
+    await page.screenshot({path:join(shotsDir,'local-status.png')});
+    await page.locator('#git-tab-remote').click();
+    assert.ok(await page.locator('#btn-git-primary').isDisabled());
+    await page.screenshot({path:join(shotsDir,'remote-updates.png')});
+    await page.locator('.git-incoming-row').click();
+    await page.locator('.git-incoming-patch .plus',{hasText:'incoming = true'}).waitFor();
+    await page.screenshot({path:join(shotsDir,'incoming-diff.png')});
+    await page.keyboard.press('Escape');
+    await rm(join(cwd,'keep.txt'));
+    await page.locator('#btn-git-refresh').click();
+    await page.locator('#btn-git-primary:enabled').click();
+    await page.getByRole('button',{name:'确认拉取'}).click();
+    await page.locator('#git-dialog').waitFor({state:'hidden',timeout:30000});
+    assert.equal(gitSync(['rev-parse','HEAD']),gitSync(['rev-parse','master'],bareRemote));
+    await page.locator('#git-tab-repo').click();
+
     // 4. Conflict state & screenshot
     gitSync(['checkout', '-b', 'branch-b']);
     writeFileSync(join(cwd, 'README.md'), 'Branch B version\n', 'utf-8');
@@ -220,7 +252,7 @@ async function verify(url) {
     }
 
     assert.deepEqual(errors, []);
-    console.log('PASS Git E2E 全流程（顶栏状态、互斥侧栏、快照引用、部分暂存、过期拦截、本地提交、冲突态与 390/320px 响应式）');
+    console.log('PASS Git E2E 全流程（顶栏状态、互斥侧栏、快照引用、部分暂存、过期拦截、本地提交、推送目标、远端差异、脏工作区拦截、确认快进、冲突态与 390/320px 响应式）');
   } finally {
     await browser.close();
   }

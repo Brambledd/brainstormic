@@ -1,6 +1,15 @@
 import { minimap } from './minimap.js';
 import { apiFetch, viewParams, copyToClipboard, el, escapeAttr, formatCompactSessionTime, getNodeColor, getRoomAgents, state, toast } from './state.js';
 import { resolveAgentVisual } from './visuals.js';
+import {
+  bindWorkspaceEvents,
+  chooseWorkspace,
+  getRememberedMembersForWorkspace,
+  initWorkspaces,
+  renderWorkspaceGroupedList,
+  saveRememberedMembersForWorkspace,
+  selectWorkspace,
+} from './workspaces.js';
 
 let hooks = {
   openNodeStudio: () => {},
@@ -86,7 +95,136 @@ const activityLabels = {
   running: '运行中', waiting: '等待写入', completed: '已完成', failed: '失败', canceled: '已中止',
 };
 
+function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspace = true, isActive = false } = {}) {
+  const isRenaming = isCurrentWorkspace && state.renamingSessionId === s.id;
+  const item = document.createElement('div');
+  item.className = `session-item ${isActive ? 'active' : ''}`;
+
+  const activity = activityLabels[s.activity];
+  const dotIds = s.participants?.length ? s.participants : (s.memberIds || []);
+  const dotsHtml = dotIds
+    .map((pid) => `<span class="session-dot" style="background:${getNodeColor(pid)}"></span>`)
+    .join('');
+
+  if (isRenaming) {
+    item.innerHTML = `
+      <input type="text" class="session-rename-input" value="" placeholder="输入会话标题..." />
+      <div class="session-item-meta"><span>ENTER 保存 · ESC 取消</span></div>
+    `;
+    const input = item.querySelector('.session-rename-input');
+    input.value = s.displayTitle || '';
+    const commit = async () => {
+      const nextTitle = input.value.trim();
+      state.renamingSessionId = null;
+      if (nextTitle && nextTitle !== s.displayTitle) {
+        try {
+          await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ title: nextTitle }),
+          });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      } else {
+        renderSessionList();
+      }
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void commit();
+      } else if (e.key === 'Escape') {
+        state.renamingSessionId = null;
+        renderSessionList();
+      }
+    });
+    input.addEventListener('blur', () => void commit());
+    requestAnimationFrame(() => {
+      input.focus();
+      input.select();
+    });
+    return item;
+  }
+
+  const actionsHtml = isCurrentWorkspace
+    ? `
+      <button type="button" class="sess-act-btn" data-act="copy-id" title="复制 Session ID"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
+      <button type="button" class="sess-act-btn" data-act="rename" title="重命名"><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg></button>
+      <button type="button" class="sess-act-btn danger" data-act="delete" title="删除"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></button>
+    `
+    : `<button type="button" class="sess-act-btn" data-act="copy-id" title="复制 Session ID"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>`;
+
+  item.innerHTML = `
+    <div class="session-item-top"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>
+      <div class="session-item-title"></div>
+      <div class="session-item-actions">${actionsHtml}</div>
+    </div>
+    <div class="session-item-preview"></div>
+    <div class="session-item-meta">
+      ${activity ? `<span class="session-activity ${s.activity}">${activity}</span>` : `<span class="session-dots">${dotsHtml}</span>`}
+      <span>${s.forkedFrom ? `⑂ #${String(s.forkedFrom.seq).padStart(3, '0')} · ` : ''}${s.messageCount || 0}条 · ${formatCompactSessionTime(s.updatedAt)}</span>
+    </div>
+  `;
+  item.tabIndex = 0;
+  item.addEventListener('keydown', (event) => {
+    if (event.target === item && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      item.click();
+    }
+  });
+  item.title = `Session ID: ${s.id}`;
+  item.querySelector('.session-item-title').textContent = s.displayTitle || '新讨论室';
+  item.querySelector('.session-item-preview').textContent = s.messageCount ? s.preview || '' : '';
+
+  item.addEventListener('click', async (e) => {
+    const actBtn = e.target.closest('[data-act]');
+    if (actBtn) {
+      e.stopPropagation();
+      const act = actBtn.getAttribute('data-act');
+      if (act === 'copy-id') {
+        void copyToClipboard(s.id, `已复制 Session ID：${s.id}`);
+      } else if (act === 'rename' && isCurrentWorkspace) {
+        state.renamingSessionId = s.id;
+        renderSessionList();
+      } else if (act === 'delete' && isCurrentWorkspace) {
+        const busy = s.activity === 'running' || s.activity === 'waiting' || (isActive && state.isBusy);
+        if (busy && !window.confirm('删除此会话将中止其中的任务并删除记录。确定删除吗？')) return;
+        try {
+          await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      }
+      return;
+    }
+    if (isCurrentWorkspace && s.id === state.sessionId) return closeMobileSessions();
+    if (!isCurrentWorkspace && workspaceId) {
+      await selectWorkspace(workspaceId, s.id);
+      return;
+    }
+    try {
+      await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/load`, {
+        method: 'POST',
+        body: JSON.stringify(workspaceId ? { workspaceId } : {}),
+      });
+      closeMobileSessions();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  return item;
+}
+
 export function renderSessionList() {
+  el.btnAddWorkspace?.classList.toggle('hidden', !state.workspacesEnabled);
+
+  if (state.workspacesEnabled && Array.isArray(state.workspaces) && state.workspaces.length > 0) {
+    renderWorkspaceGroupedList({ renderSessionCard: buildSessionCard });
+    return;
+  }
+
   const filter = state.sessionFilter.trim().toLowerCase();
   const list = [];
   const seen = new Set();
@@ -126,116 +264,13 @@ export function renderSessionList() {
   }
 
   for (const s of filtered) {
-    const isActive = s.id === state.sessionId;
-    const isRenaming = state.renamingSessionId === s.id;
-    const item = document.createElement('div');
-    item.className = `session-item ${isActive ? 'active' : ''}`;
-
-    const activity = activityLabels[s.activity];
-    const dotIds = s.participants?.length ? s.participants : (s.memberIds || []);
-    const dotsHtml = dotIds
-      .map((pid) => `<span class="session-dot" style="background:${getNodeColor(pid)}"></span>`)
-      .join('');
-
-    if (isRenaming) {
-      item.innerHTML = `
-        <input type="text" class="session-rename-input" value="" placeholder="输入会话标题..." />
-        <div class="session-item-meta"><span>ENTER 保存 · ESC 取消</span></div>
-      `;
-      const input = item.querySelector('.session-rename-input');
-      input.value = s.displayTitle || '';
-      const commit = async () => {
-        const nextTitle = input.value.trim();
-        state.renamingSessionId = null;
-        if (nextTitle && nextTitle !== s.displayTitle) {
-          try {
-            await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}`, {
-              method: 'PATCH',
-              body: JSON.stringify({ title: nextTitle }),
-            });
-          } catch (err) {
-            toast(err.message, 'error');
-          }
-        } else {
-          renderSessionList();
-        }
-      };
-      input.addEventListener('keydown', (e) => {
-        if (e.isComposing || e.keyCode === 229) return;
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          void commit();
-        } else if (e.key === 'Escape') {
-          state.renamingSessionId = null;
-          renderSessionList();
-        }
-      });
-      input.addEventListener('blur', () => void commit());
-      el.sessionList.appendChild(item);
-      requestAnimationFrame(() => {
-        input.focus();
-        input.select();
-      });
-      continue;
-    }
-
-    item.innerHTML = `
-      <div class="session-item-top"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>
-        <div class="session-item-title"></div>
-        <div class="session-item-actions">
-          <button type="button" class="sess-act-btn" data-act="copy-id" title="复制 Session ID"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
-          <button type="button" class="sess-act-btn" data-act="rename" title="重命名"><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg></button>
-          <button type="button" class="sess-act-btn danger" data-act="delete" title="删除"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></button>
-        </div>
-      </div>
-      <div class="session-item-preview"></div>
-      <div class="session-item-meta">
-        ${activity ? `<span class="session-activity ${s.activity}">${activity}</span>` : `<span class="session-dots">${dotsHtml}</span>`}
-        <span>${s.forkedFrom ? `⑂ #${String(s.forkedFrom.seq).padStart(3, '0')} · ` : ''}${s.messageCount || 0}条 · ${formatCompactSessionTime(s.updatedAt)}</span>
-      </div>
-    `;
-    item.tabIndex = 0;
-    item.addEventListener('keydown', (event) => {
-      if (event.target === item && (event.key === 'Enter' || event.key === ' ')) {
-        event.preventDefault();
-        item.click();
-      }
-    });
-    item.title = `Session ID: ${s.id}`;
-    item.querySelector('.session-item-title').textContent = s.displayTitle || '新讨论室';
-    item.querySelector('.session-item-preview').textContent = s.messageCount ? s.preview || '' : '';
-
-    item.addEventListener('click', async (e) => {
-      const actBtn = e.target.closest('[data-act]');
-      if (actBtn) {
-        e.stopPropagation();
-        const act = actBtn.getAttribute('data-act');
-        if (act === 'copy-id') {
-          void copyToClipboard(s.id, `已复制 Session ID：${s.id}`);
-        } else if (act === 'rename') {
-          state.renamingSessionId = s.id;
-          renderSessionList();
-        } else if (act === 'delete') {
-          const busy = s.activity === 'running' || s.activity === 'waiting' || (isActive && state.isBusy);
-          if (busy && !window.confirm('删除此会话将中止其中的任务并删除记录。确定删除吗？')) return;
-          try {
-            await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
-          } catch (err) {
-            toast(err.message, 'error');
-          }
-        }
-        return;
-      }
-      if (s.id === state.sessionId) return closeMobileSessions();
-      try {
-        await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/load`, { method: 'POST' });
-        closeMobileSessions();
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    });
-
-    el.sessionList.appendChild(item);
+    el.sessionList.appendChild(
+      buildSessionCard(s, {
+        workspaceId: state.workspaceId,
+        isCurrentWorkspace: true,
+        isActive: s.id === state.sessionId,
+      }),
+    );
   }
 }
 
@@ -648,17 +683,19 @@ export function bindInspectorEvents() {
     if (restoreFocus) el.btnNewSession?.focus();
   };
 
-  const createSessionWithMembers = async (memberIds) => {
+  const createSessionWithMembers = async (memberIds, targetWorkspaceId = state.workspaceId) => {
     try {
+      const wsId = targetWorkspaceId || state.workspaceId || 'ws-startup';
+      saveRememberedMembersForWorkspace(wsId, memberIds);
       state.lastNewSessionMemberIds = [...memberIds];
-      try {
-        localStorage.setItem('bs.lastRoomMembers', JSON.stringify(memberIds));
-      } catch {
-        // ignore
-      }
+      const requestId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
       await apiFetch('/api/sessions/new', {
         method: 'POST',
-        body: JSON.stringify({ memberIds }),
+        body: JSON.stringify({
+          memberIds,
+          ...(wsId ? { targetWorkspaceId: wsId } : {}),
+          requestId,
+        }),
       });
       closeNewSessionPopover(false);
       closeMobileSessions();
@@ -669,31 +706,45 @@ export function bindInspectorEvents() {
     }
   };
 
-  const openNewSessionPopover = () => {
+  const openNewSessionPopover = (preferredWorkspaceId = null) => {
     const allAgents = state.config?.agents || [];
-    if (allAgents.length === 0) {
-      void createSessionWithMembers([]);
+    const availableWorkspaces = (state.workspaces || []).filter((w) => w.availability === 'ready');
+    const showWsSelect = state.workspacesEnabled;
+    let targetWsId =
+      (preferredWorkspaceId && availableWorkspaces.some((w) => w.id === preferredWorkspaceId) ? preferredWorkspaceId : null) ||
+      (!state.removedWorkspace && availableWorkspaces.some((w) => w.id === state.workspaceId) ? state.workspaceId : null) ||
+      availableWorkspaces[0]?.id ||
+      state.workspaceId ||
+      'ws-startup';
+
+    if (allAgents.length === 0 && !showWsSelect) {
+      void createSessionWithMembers([], targetWsId);
       return;
     }
     if (!el.newSessionPopover) {
-      void createSessionWithMembers(allAgents.filter((a) => a.enabled).map((a) => a.id));
+      void createSessionWithMembers(allAgents.filter((a) => a.enabled).map((a) => a.id), targetWsId);
       return;
     }
 
-    const validIds = new Set(allAgents.map((a) => a.id));
-    const saved = Array.isArray(state.lastNewSessionMemberIds)
-      ? state.lastNewSessionMemberIds.filter((id) => validIds.has(id))
-      : null;
-    const defaultIds =
-      saved !== null
-        ? saved
-        : allAgents.filter((a) => a.enabled).map((a) => a.id);
-    const selected = new Set(defaultIds);
+    let selected = new Set(getRememberedMembersForWorkspace(targetWsId, allAgents));
+
+    const wsSelectHtml = showWsSelect
+      ? `
+        <section class="room-folders" aria-label="工作区">
+          <div class="picker-head"><span class="picker-title">工作区</span></div>
+          <div id="new-room-workspaces"></div>
+          <button type="button" class="room-folder room-folder-add" id="btn-room-add-workspace" aria-haspopup="dialog">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加工作区
+          </button>
+        </section>
+      `
+      : '';
 
     el.newSessionPopover.innerHTML = `
+      ${wsSelectHtml}
       <div class="picker-head">
-        <span class="picker-title">选择带入新讨论室的成员</span>
-        <button type="button" class="mini-link" id="btn-new-room-toggle-all"></button>
+        <span class="picker-title">参与讨论的智能体</span>
+        ${allAgents.length > 0 ? '<button type="button" class="mini-link" id="btn-new-room-toggle-all"></button>' : ''}
       </div>
       <div class="picker-list" id="new-room-picker-list"></div>
       <div class="picker-foot">
@@ -702,39 +753,90 @@ export function bindInspectorEvents() {
       </div>
     `;
 
+    const folders = el.newSessionPopover.querySelector('#new-room-workspaces');
+    const addFolder = el.newSessionPopover.querySelector('#btn-room-add-workspace');
     const listEl = el.newSessionPopover.querySelector('#new-room-picker-list');
     const toggleAllBtn = el.newSessionPopover.querySelector('#btn-new-room-toggle-all');
     const confirmBtn = el.newSessionPopover.querySelector('#btn-confirm-new-session');
     const cancelBtn = el.newSessionPopover.querySelector('#btn-cancel-new-session');
 
     const syncControls = () => {
-      const allChecked = allAgents.length > 0 && selected.size === allAgents.length;
-      toggleAllBtn.textContent = allChecked ? '清空' : '全选';
+      if (toggleAllBtn) {
+        const allChecked = allAgents.length > 0 && selected.size === allAgents.length;
+        toggleAllBtn.textContent = allChecked ? '清空' : '全选';
+      }
       confirmBtn.textContent = selected.size > 0 ? `创建 (${selected.size})` : '创建空白室';
     };
 
-    for (const agent of allAgents) {
-      const visual = resolveAgentVisual(agent.id);
-      const row = document.createElement('label');
-      row.className = 'picker-row';
-      row.innerHTML = `
-        <input type="checkbox" value="${escapeAttr(agent.id)}" ${selected.has(agent.id) ? 'checked' : ''} />
-        <span class="led led-green" style="background:${visual.color};flex:none"></span>
-        <span class="picker-row-main">
-          <span class="picker-row-name">${escapeAttr(visual.name)}</span>
-          <span class="picker-row-meta">${escapeAttr(agent.model || agent.adapter)}</span>
-        </span>
-      `;
-      const cb = row.querySelector('input');
-      cb.addEventListener('change', () => {
-        if (cb.checked) selected.add(agent.id);
-        else selected.delete(agent.id);
+    if (folders) {
+      const choices = new Map();
+      const pickTarget = (id, keepMembers = false) => {
+        choices.set(targetWsId, selected);
+        targetWsId = id;
+        selected = keepMembers ? new Set(selected) :
+          choices.get(id) ?? new Set(getRememberedMembersForWorkspace(id, allAgents));
+        for (const cb of listEl.querySelectorAll('input[type="checkbox"]')) cb.checked = selected.has(cb.value);
+        for (const row of folders.children) row.setAttribute('aria-pressed', String(row.dataset.workspaceId === id));
         syncControls();
-      });
-      listEl.appendChild(row);
+      };
+      const renderFolders = () => {
+        folders.replaceChildren();
+        for (const ws of state.workspaces.filter((item) => item.availability === 'ready')) {
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = 'room-folder';
+          row.dataset.workspaceId = ws.id;
+          row.title = ws.rootPath || ws.displayPath || ws.name;
+          row.setAttribute('aria-pressed', String(ws.id === targetWsId));
+          row.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>
+            <span></span><svg class="icon folder-tick" aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>`;
+          row.querySelector('span').textContent = ws.displayPath || ws.name;
+          row.onclick = () => pickTarget(ws.id);
+          folders.append(row);
+        }
+        requestAnimationFrame(() => folders.querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest' }));
+      };
+      renderFolders();
+      addFolder.onclick = async () => {
+        const open = () => folders.isConnected && !el.newSessionPopover.classList.contains('hidden');
+        confirmBtn.disabled = folders.inert = listEl.inert = true;
+        if (toggleAllBtn) toggleAllBtn.disabled = true;
+        const id = await chooseWorkspace(addFolder, open);
+        confirmBtn.disabled = folders.inert = listEl.inert = false;
+        if (toggleAllBtn) toggleAllBtn.disabled = false;
+        if (!id || !open()) return;
+        pickTarget(id, true);
+        renderFolders();
+        folders.querySelector('[aria-pressed=true]')?.focus({ preventScroll: true });
+      };
     }
 
-    toggleAllBtn.addEventListener('click', () => {
+    if (allAgents.length === 0) {
+      listEl.innerHTML = '<div class="picker-empty">暂无已配置智能体，将创建空白讨论室</div>';
+    } else {
+      for (const agent of allAgents) {
+        const visual = resolveAgentVisual(agent.id);
+        const row = document.createElement('label');
+        row.className = 'picker-row';
+        row.innerHTML = `
+          <input type="checkbox" value="${escapeAttr(agent.id)}" ${selected.has(agent.id) ? 'checked' : ''} />
+          <span class="led led-green" style="background:${visual.color};flex:none"></span>
+          <span class="picker-row-main">
+            <span class="picker-row-name">${escapeAttr(visual.name)}</span>
+            <span class="picker-row-meta">${escapeAttr(agent.model || agent.adapter)}</span>
+          </span>
+        `;
+        const cb = row.querySelector('input');
+        cb.addEventListener('change', () => {
+          if (cb.checked) selected.add(agent.id);
+          else selected.delete(agent.id);
+          syncControls();
+        });
+        listEl.appendChild(row);
+      }
+    }
+
+    toggleAllBtn?.addEventListener('click', () => {
       const selectAll = selected.size < allAgents.length;
       selected.clear();
       if (selectAll) {
@@ -748,7 +850,7 @@ export function bindInspectorEvents() {
     cancelBtn.addEventListener('click', () => closeNewSessionPopover(true));
     confirmBtn.addEventListener('click', () => {
       const ordered = allAgents.map((a) => a.id).filter((id) => selected.has(id));
-      void createSessionWithMembers(ordered);
+      void createSessionWithMembers(ordered, targetWsId);
     });
 
     el.newSessionPopover.onkeydown = (e) => {
@@ -757,10 +859,10 @@ export function bindInspectorEvents() {
         e.preventDefault();
         e.stopPropagation();
         closeNewSessionPopover(true);
-      } else if (e.key === 'Enter' && e.target?.tagName !== 'BUTTON') {
+      } else if (e.key === 'Enter' && e.target?.tagName !== 'BUTTON' && !confirmBtn.disabled) {
         e.preventDefault();
         const ordered = allAgents.map((a) => a.id).filter((id) => selected.has(id));
-        void createSessionWithMembers(ordered);
+        void createSessionWithMembers(ordered, targetWsId);
       }
     };
 
@@ -769,6 +871,13 @@ export function bindInspectorEvents() {
     el.btnNewSession?.setAttribute('aria-expanded', 'true');
     requestAnimationFrame(() => confirmBtn.focus());
   };
+
+  initWorkspaces({
+    renderSessionList,
+    openNewSessionForWorkspace: (wsId) => openNewSessionPopover(wsId),
+    closeMobileSessions,
+  });
+  bindWorkspaceEvents();
 
   el.btnNewSession.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -784,7 +893,9 @@ export function bindInspectorEvents() {
       el.newSessionPopover &&
       !el.newSessionPopover.classList.contains('hidden') &&
       !el.newSessionPopover.contains(e.target) &&
-      !el.btnNewSession.contains(e.target)
+      !el.wsDialog?.contains(e.target) &&
+      !el.btnNewSession.contains(e.target) &&
+      !e.target.closest?.('[data-ws-act="new"]')
     ) {
       closeNewSessionPopover(false);
     }

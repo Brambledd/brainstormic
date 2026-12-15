@@ -43,6 +43,18 @@ export const PERM_META = {
 };
 
 export const state = {
+  workspaceId: '',
+  workspaceName: '',
+  workspaceDisplayPath: '',
+  isStartupWorkspace: true,
+  workspaceAvailability: 'ready',
+  workspaceAvailabilityReason: '',
+  removedWorkspace: null,
+  epoch: 0,
+  workspacesEnabled: false,
+  registryRevision: 0,
+  workspaces: [],
+  sessionsByWorkspace: new Map(),
   sessionId: '',
   sessionTitle: '新讨论室',
   cwd: '',
@@ -125,6 +137,8 @@ export const state = {
   rightPanelMode: 'closed', // 'closed' | 'inspector' | 'git'
   lastInspectorOpen: false,
   git: {
+    remote: null,
+    pushRemote: null,
     supported: false,
     status: null,
     loading: false,
@@ -185,6 +199,14 @@ export const el = {
   newSessionPopover: document.getElementById('new-session-popover'),
   sessionSearch: document.getElementById('session-search'),
   sessionList: document.getElementById('session-list'),
+  btnAddWorkspace: document.getElementById('btn-add-workspace'),
+  wsRecoveryBanner: document.getElementById('ws-recovery-banner'),
+  wsDialog: document.getElementById('ws-dialog'),
+  wsDialogTitle: document.getElementById('ws-dialog-title'),
+  wsDialogContext: document.getElementById('ws-dialog-context'),
+  btnWsDialogClose: document.getElementById('btn-ws-dialog-close'),
+  wsDialogBody: document.getElementById('ws-dialog-body'),
+  wsDialogFoot: document.getElementById('ws-dialog-foot'),
 
   timelineSearchBar: document.getElementById('timeline-search-bar'),
   timelineSearchInput: document.getElementById('timeline-search-input'),
@@ -406,8 +428,17 @@ export function pushTelemetry(text, kind = '') {
 
 // A fresh id per document keeps duplicate tabs independent, including on HTTP.
 export const viewId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
-export function viewParams(sessionId = state.sessionId) {
-  return new URLSearchParams({ view: viewId, session: sessionId });
+
+export function scopeKey(workspaceId = state.workspaceId, sessionId = state.sessionId) {
+  if (!sessionId) return '';
+  return `${workspaceId || 'ws-startup'}::${sessionId}`;
+}
+
+export function viewParams(sessionId = state.sessionId, workspaceId = state.workspaceId) {
+  const params = new URLSearchParams({ view: viewId, session: sessionId });
+  if (workspaceId) params.set('workspace', workspaceId);
+  if (state.epoch) params.set('epoch', String(state.epoch));
+  return params;
 }
 
 export async function apiFetch(url, options = {}) {
@@ -415,14 +446,18 @@ export async function apiFetch(url, options = {}) {
   if (!state.backgroundSessions && state.isBusy && url.startsWith('/api/sessions/') && options.method === 'POST') {
     throw new Error('当前服务仍使用旧版会话机制，切换会中止任务。请等任务完成后重启 Web 服务。');
   }
+  const extraHeaders = options.headers || {};
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Brainstorm-View': viewId,
+    ...(state.workspaceId ? { 'X-Brainstorm-Workspace': state.workspaceId } : {}),
+    'X-Brainstorm-Session': state.sessionId,
+    ...(state.epoch ? { 'X-Brainstorm-Epoch': String(state.epoch) } : {}),
+    ...extraHeaders,
+  };
   const res = await fetch(url, {
     ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Brainstorm-View': viewId,
-      'X-Brainstorm-Session': state.sessionId,
-      ...options.headers,
-    },
+    headers,
   });
   if (!res.ok) {
     let errMsg = `HTTP ${res.status}`;
@@ -448,6 +483,15 @@ export function formatTokenCount(n) {
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
   if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
   return String(num);
+}
+
+export function getActiveWorkspaceLabel(fallback = '工作区') {
+  const ws = (state.workspaces || []).find((w) => w.id === state.workspaceId);
+  if (ws?.displayPath) return ws.displayPath;
+  if (ws?.name) return ws.name;
+  if (state.workspaceName) return state.workspaceName;
+  const tail = (state.cwd || '').split(/[\\/]/).filter(Boolean).pop();
+  return tail || state.cwd || fallback;
 }
 
 export function getRoomAgents() {

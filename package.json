@@ -15,7 +15,7 @@
     "dev": "tsx src/cli/index.ts",
     "web": "tsx src/cli/index.ts web",
     "web:e2e": "node scripts/e2e.mjs --serve",
-    "test:e2e": "node scripts/e2e.mjs && node scripts/e2e-git.mjs",
+    "test:e2e": "node scripts/e2e.mjs && node scripts/e2e-git.mjs && node scripts/e2e-workspaces.mjs",
     "check:web": "node scripts/check-web-syntax.mjs",
     "verify": "pnpm typecheck && pnpm check:web && pnpm test && pnpm test:e2e",
     "doctor": "tsx src/cli/index.ts doctor",

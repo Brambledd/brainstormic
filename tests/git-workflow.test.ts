@@ -383,9 +383,63 @@ describe('Git workflow: partial staging, consistency checks & idempotency', () =
     gitSync(repo, ['commit', '-m', 'local diverged commit']);
 
     const stDiv = await svc.getStatus(true);
-    const pushPlanDiv = await svc.preparePush({ revision: stDiv.revision, view: 'v1', sessionId: 's1' });
     await expect(
-      svc.push({ planId: pushPlanDiv.planId, requestId: 'req-push-nonff', view: 'v1', sessionId: 's1' }),
+      svc.preparePush({ revision: stDiv.revision, view: 'v1', sessionId: 's1' }),
     ).rejects.toMatchObject({ status: 409, code: 'PUSH_REJECTED' });
   }, 45_000);
 });
+
+it('reviews incoming changes without writing refs, then fast-forwards only the reviewed clean branch', async () => {
+  const peer = initTempRepo();
+  const cwd = newDir('bs local ');
+  gitSync(cwd, ['clone', peer, '.']);
+  let mode: PermissionMode = 'read-only';
+  const svc = makeService(cwd, {mode:()=>mode});
+  const status = await svc.getStatus();
+  gitSync(peer, ['checkout','-b','side']);
+  writeFileSync(join(peer, 'app.ts'), 'new remote content\n');
+  gitSync(peer, ['commit','-am','peer update']);
+  gitSync(peer, ['checkout','master']);
+  gitSync(peer, ['merge','--ff-only','side']);
+  const review = await svc.remoteStatus(false);
+  expect(review).toMatchObject({ahead:0,behind:1,blocked:null});
+  expect(gitSync(cwd,['rev-parse','origin/master'])).toBe(status.headOid);
+  expect((await svc.incomingDiff(review.tip)).patch).toContain('+new remote content');
+  await expect(svc.incomingDiff(status.headOid!)).rejects.toMatchObject({code:'STALE_REMOTE'});
+  const request = {...review,repoId:status.repoId};
+  await expect(svc.pull(request,()=>{})).rejects.toMatchObject({status:403});
+  mode = 'full';
+  writeFileSync(join(cwd,'app.ts'), 'dirty');
+  await expect(svc.pull(request,()=>{})).rejects.toMatchObject({code:'PULL_BLOCKED'});
+  gitSync(cwd,['restore','app.ts']);
+  await expect(svc.pull({...request,tip:status.headOid},()=>{})).rejects.toMatchObject({code:'STALE_REMOTE'});
+  await svc.pull(request,()=>{});
+  expect(gitSync(cwd,['rev-parse','HEAD'])).toBe(review.tip);
+  expect((await svc.remoteStatus(true)).behind).toBe(0);
+},60000);
+
+it('reviews a separate push remote and preserves existing upstream', async () => {
+  const peer = initTempRepo();
+  const cwd = newDir();
+  const fork = newDir();
+  gitSync(cwd,['clone','-o','upstream',peer,'.']);
+  gitSync(fork,['init','--bare']);
+  gitSync(cwd,['remote','add','origin',fork]);
+  const svc=makeService(cwd);
+  const status=await svc.getStatus();
+  const scope={view:'v',sessionId:'s'};
+  const params={...scope,revision:status.revision,remote:'origin'};
+  await expect(svc.preparePush({...params,remote:'fake'})).rejects.toMatchObject({code:'INVALID_TARGET'});
+  const old=await svc.preparePush(params);
+  const other=newDir();
+  gitSync(other,['init','--bare','-b','master']);
+  gitSync(cwd,['remote','set-url','--push','origin',other]);
+  await expect(svc.push({...scope,planId:old.planId,requestId:'changed-url'})).rejects.toMatchObject({code:'STALE_PLAN'});
+  expect(gitSync(other,['for-each-ref'])).toBe('');
+  gitSync(cwd,['remote','set-url','--push','origin',fork]);
+  const plan=await svc.preparePush(params);
+  expect(plan).toMatchObject({remote:'origin',setUpstream:false,ahead:1});
+  await svc.push({...scope,planId:plan.planId,requestId:'send-fork'});
+  expect(gitSync(fork,['rev-parse','master'])).toBe(status.headOid);
+  expect(gitSync(cwd,['rev-parse','--abbrev-ref','@{u}'])).toBe('upstream/master');
+},45000);

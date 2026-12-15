@@ -290,6 +290,12 @@ describe('Web Git APIs, authorization, scope isolation & bidirectional mutex', (
       permissions: { canWrite: boolean };
     };
     expect(rSt.permissions.canWrite).toBe(false);
+    for (const operation of ['fetch', 'incoming-diff', 'pull']) {
+      const response = await fetch('http://127.0.0.1:' + remoteHandle.port + '/api/git/' + operation, {
+        method: 'POST', headers: rHdr, body: '{}',
+      });
+      expect(response.status).toBe(403);
+    }
     const rPrep = await fetch(`http://127.0.0.1:${remoteHandle.port}/api/git/prepare-commit`, {
       method: 'POST',
       headers: rHdr,

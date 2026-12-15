@@ -9,16 +9,8 @@ import {
   type GitStatusSnapshot,
 } from './status.js';
 
-export class GitServiceError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    message: string,
-    readonly details?: Readonly<Record<string, unknown>>,
-  ) {
-    super(message);
-  }
-}
+import { GitServiceError, RemoteReader, endpoint, remoteTip, pullBlock, trackingTarget, network, fetchFlags, localChanges } from './remote.js';
+export { GitServiceError } from './remote.js';
 
 export interface GitPermissionsView {
   readonly canRead: boolean;
@@ -27,6 +19,7 @@ export interface GitPermissionsView {
 }
 
 export interface GitStatusResponse extends GitStatusSnapshot {
+  readonly remoteEnabled: boolean;
   readonly permissions: GitPermissionsView;
   readonly busy: boolean;
   readonly activeOperation?: string;
@@ -85,6 +78,7 @@ export interface GitPushCommitSummary {
 }
 
 export interface GitPushPlanResponse {
+  readonly destination: string;
   readonly planId: string;
   readonly repoId: string;
   readonly branch: string;
@@ -117,6 +111,7 @@ export type GitOperationStatus = 'running' | 'succeeded' | 'failed' | 'unknown';
 export interface GitOperationRecord {
   readonly requestId: string;
   readonly op: 'stage' | 'unstage' | 'commit' | 'push';
+  readonly workspaceId: string;
   readonly view: string;
   readonly sessionId: string;
   readonly paramsDigest: string;
@@ -130,6 +125,7 @@ export interface GitOperationRecord {
 
 export interface GitChangedEvent {
   readonly type: 'git_changed';
+  readonly workspaceId?: string;
   readonly repoId: string;
   readonly revision: string;
   readonly reason: string;
@@ -139,10 +135,12 @@ export interface GitChangedEvent {
 
 interface FileTokenRecord {
   readonly token: string;
+  readonly workspaceId: string;
   readonly repoId: string;
   readonly repoRoot: string;
   readonly view: string;
   readonly sessionId: string;
+  readonly epoch: number;
   readonly fileId: string;
   readonly path: string;
   readonly oldPath?: string;
@@ -156,10 +154,12 @@ interface FileTokenRecord {
 
 interface CommitPlanRecord {
   readonly planId: string;
+  readonly workspaceId: string;
   readonly repoId: string;
   readonly repoRoot: string;
   readonly view: string;
   readonly sessionId: string;
+  readonly epoch: number;
   readonly branch: string;
   readonly headOid: string;
   readonly treeOid: string;
@@ -171,11 +171,15 @@ interface CommitPlanRecord {
 }
 
 interface PushPlanRecord {
+  readonly targetFingerprint: string;
+  readonly targetOid: string | null;
   readonly planId: string;
+  readonly workspaceId: string;
   readonly repoId: string;
   readonly repoRoot: string;
   readonly view: string;
   readonly sessionId: string;
+  readonly epoch: number;
   readonly branch: string;
   readonly headOid: string;
   readonly remote: string;
@@ -206,6 +210,7 @@ function digestParams(value: unknown): string {
 }
 
 export interface GitServiceOptions {
+  readonly workspaceId?: string;
   readonly cwd: string;
   readonly driver?: GitDriver;
   readonly isAgentBusy: () => boolean;
@@ -216,6 +221,7 @@ export interface GitServiceOptions {
 }
 
 export class GitService {
+  private readonly workspaceId: string;
   private readonly cwd: string;
   private readonly driver: GitDriver;
   private readonly isAgentBusy: () => boolean;
@@ -229,6 +235,7 @@ export class GitService {
   private lastEmittedKey = '';
   private pollTimer: NodeJS.Timeout | undefined;
   private hasStatusConsumer = false;
+  private readonly reader: RemoteReader;
   private disposed = false;
 
   private activeWriteOp: { readonly op: string; readonly startedAt: number } | null = null;
@@ -238,8 +245,10 @@ export class GitService {
   private readonly operations = new Map<string, GitOperationRecord>();
 
   constructor(options: GitServiceOptions) {
+    this.workspaceId = options.workspaceId ?? 'default';
     this.cwd = options.cwd;
     this.driver = options.driver ?? new GitDriver();
+    this.reader = new RemoteReader(this.driver);
     this.isAgentBusy = options.isAgentBusy;
     this.getPermissionMode = options.getPermissionMode;
     this.isRemote = options.isRemote;
@@ -289,6 +298,7 @@ export class GitService {
       this.lastEmittedKey = nextKey;
       this.onChanged?.({
         type: 'git_changed',
+        workspaceId: this.workspaceId,
         repoId: status.repoId,
         revision: status.revision,
         reason,
@@ -368,6 +378,7 @@ export class GitService {
     const permissions = this.computePermissions(snapshot);
     return {
       ...snapshot,
+      remoteEnabled: !this.isRemote(),
       permissions,
       busy: this.activeWriteOp !== null,
       ...(this.activeWriteOp ? { activeOperation: this.activeWriteOp.op } : {}),
@@ -445,6 +456,7 @@ export class GitService {
       this.lastEmittedKey = nextKey;
       this.onChanged?.({
         type: 'git_changed',
+        workspaceId: this.workspaceId,
         repoId: this.cachedStatus.repoId,
         revision: this.cachedStatus.revision,
         reason,
@@ -522,7 +534,7 @@ export class GitService {
   getOperation(requestId: string, view: string, sessionId: string): GitOperationRecord | null {
     const rec = this.operations.get(this.opKey(view, sessionId, requestId));
     if (!rec) return null;
-    if (rec.view !== view || rec.sessionId !== sessionId) return null;
+    if (rec.workspaceId !== this.workspaceId || rec.view !== view || rec.sessionId !== sessionId) return null;
     return rec;
   }
 
@@ -533,14 +545,19 @@ export class GitService {
     readonly planId?: string;
     readonly view: string;
     readonly sessionId: string;
+    readonly epoch?: number;
   }): Promise<GitDiffResponse> {
+    const epoch = params.epoch ?? 0;
     if (params.planId) {
       const plan = this.plans.get(params.planId);
       if (!plan) {
         throw new GitServiceError(404, 'PLAN_NOT_FOUND', '提交预览计划不存在或已失效，请重新核对。');
       }
-      if (plan.view !== params.view || plan.sessionId !== params.sessionId) {
-        throw new GitServiceError(403, 'SCOPE_MISMATCH', '提交预览计划不属于当前标签页或会话。');
+      if (plan.workspaceId !== this.workspaceId || plan.view !== params.view || plan.sessionId !== params.sessionId) {
+        throw new GitServiceError(403, 'SCOPE_MISMATCH', '提交预览计划不属于当前工作区、标签页或会话。');
+      }
+      if (plan.epoch !== epoch) {
+        throw new GitServiceError(409, 'VIEW_CHANGED', '工作区或讨论室已切换，旧的提交预览计划已失效，请重新核对。');
       }
       if (Date.now() > plan.expiresAt || plan.consumed) {
         throw new GitServiceError(409, 'PLAN_EXPIRED', '提交预览计划已过期或已执行，请重新核对。');
@@ -588,10 +605,12 @@ export class GitService {
     const token = randomUUID();
     this.storeToken({
       token,
+      workspaceId: this.workspaceId,
       repoId: status.repoId,
       repoRoot: status.repoRoot,
       view: params.view,
       sessionId: params.sessionId,
+      epoch,
       fileId: entry.fileId,
       path: entry.path,
       ...(entry.oldPath ? { oldPath: entry.oldPath } : {}),
@@ -612,7 +631,9 @@ export class GitService {
     readonly requestId: string;
     readonly view: string;
     readonly sessionId: string;
+    readonly epoch?: number;
   }): Promise<GitStageResult> {
+    const epoch = params.epoch ?? 0;
     if (!params.view || !params.sessionId) {
       throw new GitServiceError(400, 'MISSING_SCOPE', '缺少视图或会话上下文标识。');
     }
@@ -641,8 +662,11 @@ export class GitService {
     if (!tokenRec) {
       throw new GitServiceError(409, 'TOKEN_INVALID', '文件操作凭据无效或已过期，请重新打开差异预览。');
     }
-    if (tokenRec.view !== params.view || tokenRec.sessionId !== params.sessionId) {
-      throw new GitServiceError(403, 'SCOPE_MISMATCH', '文件操作凭据与当前标签页或会话不匹配。');
+    if (tokenRec.workspaceId !== this.workspaceId || tokenRec.view !== params.view || tokenRec.sessionId !== params.sessionId) {
+      throw new GitServiceError(403, 'SCOPE_MISMATCH', '文件操作凭据与当前工作区、标签页或会话不匹配。');
+    }
+    if (tokenRec.epoch !== epoch) {
+      throw new GitServiceError(409, 'VIEW_CHANGED', '工作区或讨论室已切换，旧的文件操作凭据已失效，请重新打开差异。');
     }
     if (tokenRec.consumed || Date.now() - tokenRec.issuedAt > TOKEN_TTL_MS) {
       throw new GitServiceError(409, 'TOKEN_EXPIRED', '文件操作凭据已使用或过期，请重新打开差异预览。');
@@ -656,6 +680,7 @@ export class GitService {
     const opRecord: GitOperationRecord = {
       requestId: params.requestId,
       op: params.action,
+      workspaceId: this.workspaceId,
       view: params.view,
       sessionId: params.sessionId,
       paramsDigest: digest,
@@ -819,6 +844,7 @@ export class GitService {
     const opRecord: GitOperationRecord = {
       requestId: params.requestId,
       op: params.action,
+      workspaceId: this.workspaceId,
       view: params.view,
       sessionId: params.sessionId,
       paramsDigest: digest,
@@ -943,7 +969,9 @@ export class GitService {
     readonly revision: string;
     readonly view: string;
     readonly sessionId: string;
+    readonly epoch?: number;
   }): Promise<GitCommitPlanResponse> {
+    const epoch = params.epoch ?? 0;
     if (!params.view || !params.sessionId) {
       throw new GitServiceError(400, 'MISSING_SCOPE', '缺少视图或会话上下文标识。');
     }
@@ -1011,10 +1039,12 @@ export class GitService {
       const expiresAt = now + PLAN_TTL_MS;
       this.storePlan({
         planId,
+        workspaceId: this.workspaceId,
         repoId: fresh.repoId,
         repoRoot: fresh.repoRoot,
         view: params.view,
         sessionId: params.sessionId,
+        epoch,
         branch: fresh.branch,
         headOid: fresh.headOid,
         treeOid,
@@ -1047,7 +1077,9 @@ export class GitService {
     readonly requestId: string;
     readonly view: string;
     readonly sessionId: string;
+    readonly epoch?: number;
   }): Promise<GitCommitResult> {
+    const epoch = params.epoch ?? 0;
     if (!params.view || !params.sessionId) {
       throw new GitServiceError(400, 'MISSING_SCOPE', '缺少视图或会话上下文标识。');
     }
@@ -1080,8 +1112,11 @@ export class GitService {
     if (!plan) {
       throw new GitServiceError(409, 'PLAN_NOT_FOUND', '提交预览计划不存在，请重新核对暂存区。');
     }
-    if (plan.view !== params.view || plan.sessionId !== params.sessionId) {
-      throw new GitServiceError(403, 'SCOPE_MISMATCH', '提交预览计划不属于当前标签页或会话。');
+    if (plan.workspaceId !== this.workspaceId || plan.view !== params.view || plan.sessionId !== params.sessionId) {
+      throw new GitServiceError(403, 'SCOPE_MISMATCH', '提交预览计划不属于当前工作区、标签页或会话。');
+    }
+    if (plan.epoch !== epoch) {
+      throw new GitServiceError(409, 'VIEW_CHANGED', '工作区或讨论室已切换，旧的提交核对计划已失效，请重新核对。');
     }
     if (plan.consumed) {
       throw new GitServiceError(409, 'PLAN_USED', '该提交计划已执行过，请勿重复提交。');
@@ -1094,6 +1129,7 @@ export class GitService {
     const opRecord: GitOperationRecord = {
       requestId: params.requestId,
       op: 'commit',
+      workspaceId: this.workspaceId,
       view: params.view,
       sessionId: params.sessionId,
       paramsDigest: digest,
@@ -1243,42 +1279,68 @@ export class GitService {
     }
   }
 
-  private resolvePushTarget(status: GitStatusSnapshot): {
-    readonly remote: string;
-    readonly remoteBranch: string;
-    readonly setUpstream: boolean;
-  } {
-    if (!status.branch || !status.headOid) {
-      throw new GitServiceError(409, 'UNAVAILABLE_HEAD', '无法确认当前分支或 HEAD 提交。');
-    }
-    if (status.upstream) {
-      const sortedRemotes = [...status.remotes].sort((a, b) => b.length - a.length);
-      let remote = sortedRemotes.find((r) => status.upstream!.startsWith(`${r}/`));
-      let remoteBranch = remote ? status.upstream.slice(remote.length + 1) : '';
-      if (!remote) {
-        const slashIdx = status.upstream.indexOf('/');
-        if (slashIdx > 0) {
-          remote = status.upstream.slice(0, slashIdx);
-          remoteBranch = status.upstream.slice(slashIdx + 1);
+  async remoteStatus(force: boolean) {
+    if (this.isRemote()) throw new GitServiceError(403, 'LOCAL_ONLY', '远端检查仅限本机服务。');
+    return this.reader.refresh(await this.fetchRawStatus(false), force);
+  }
+
+  async incomingDiff(oid: string) {
+    if (this.isRemote()) throw new GitServiceError(403, 'LOCAL_ONLY', '远端审查仅限本机服务。');
+    return this.reader.diff(await this.fetchRawStatus(false), oid);
+  }
+
+  async pull(expected: Record<string, unknown>, checkRoom: () => void) {
+    this.assertCanMutateEnvironment();
+    const release = this.acquireWriteLockSync('pull');
+    try {
+      const verify = async () => {
+        const status = await this.fetchRawStatus(true);
+        checkRoom();
+        this.assertCanMutateEnvironment();
+        this.assertWritableStatus(status);
+        if (!status.headOid || !status.branch || !status.upstream || status.headOid !== expected.headOid ||
+            status.branch !== expected.branch || status.upstream !== expected.upstream || status.repoId !== expected.repoId) {
+          throw new GitServiceError(409, 'STALE_REMOTE', '当前仓库或分支已改变，请刷新并重新核对。');
         }
+        return status;
+      };
+      const fresh = await verify();
+      const review = await this.reader.refresh(fresh, true);
+      if (review.tip !== expected.tip || !review.behind) {
+        throw new GitServiceError(409, 'STALE_REMOTE', '远端版本已变化，请刷新并重新核对。');
       }
-      if (!remote || !remoteBranch || remote.startsWith('-') || remoteBranch.startsWith('-')) {
-        throw new GitServiceError(409, 'INVALID_UPSTREAM', `上游分支格式异常（${status.upstream}），请在终端核对远端配置。`);
+      const block = pullBlock(fresh, review);
+      if (block) throw new GitServiceError(409, 'PULL_BLOCKED', block);
+      const {remote, branch} = trackingTarget(fresh);
+      const ref = 'refs/remotes/' + fresh.upstream;
+      checkRoom();
+      this.assertCanMutateEnvironment();
+      const fetched = await this.driver.run({cwd: this.cwd, extraEnv: network, isWrite:true, timeoutMs:60000,
+        args:[...fetchFlags, remote, 'refs/heads/'+branch+':'+ref]});
+      if (fetched.exitCode !== 0) throw new GitServiceError(409, 'FETCH_FAILED', '获取远端版本失败，请刷新后重试。');
+      const tip = await this.driver.run({cwd:this.cwd, args:['rev-parse','--verify',ref]});
+      if (tip.exitCode !== 0 || tip.stdout.toString().trim() !== review.tip) {
+        throw new GitServiceError(409, 'STALE_REMOTE', '远端已更新，未合并，请重新核对。');
       }
-      return { remote, remoteBranch, setUpstream: false };
+      const reason = pullBlock(await verify(), review);
+      if (reason) throw new GitServiceError(409, 'PULL_BLOCKED', reason);
+      const merged = await this.driver.run({cwd:this.cwd, isWrite:true, timeoutMs:60000,
+        args:['-c','submodule.recurse=false','merge','--ff-only','--no-edit','--no-autostash','--no-overwrite-ignore',review.tip]});
+      if (merged.timedOut || merged.aborted) throw new GitServiceError(504, 'OPERATION_UNKNOWN', '拉取超时或中断，请检查分支状态。');
+      if (merged.exitCode !== 0) throw new GitServiceError(409, 'PULL_BLOCKED', '无法安全快进，请在终端检查仓库状态。');
+      const current = await this.fetchRawStatus(true);
+      if (current.headOid !== review.tip) throw new GitServiceError(409, 'STALE_REMOTE', '分支状态已改变，请核对结果。');
+      return {ok:true, headOid:current.headOid};
+    } finally {
+      release();
     }
-    if (status.remotes.length > 0) {
-      const remote = status.remotes.includes('origin') ? 'origin' : status.remotes[0]!;
-      if (remote.startsWith('-') || status.branch.startsWith('-')) {
-        throw new GitServiceError(409, 'INVALID_REMOTE', '远端或分支名称格式异常，禁止执行推送。');
-      }
-      return { remote, remoteBranch: status.branch, setUpstream: true };
-    }
-    throw new GitServiceError(
-      409,
-      'NO_REMOTE',
-      '当前仓库尚未配置远端仓库，请先在终端执行 git remote add origin <url> 后再推送。',
-    );
+  }
+
+  private resolvePushTarget(status: GitStatusSnapshot, selected?: string) {
+    const tracked = status.upstream ? trackingTarget(status) : null;
+    const remote = selected || tracked?.remote || (status.remotes.includes('origin') ? 'origin' : status.remotes[0]);
+    if (!remote) throw new GitServiceError(409, 'NO_REMOTE', '当前仓库未配置远端。');
+    return { remote, remoteBranch: tracked?.remote === remote ? tracked.branch : status.branch!, setUpstream: !tracked };
   }
 
   private parseLogCommits(raw: string): GitPushCommitSummary[] {
@@ -1299,10 +1361,13 @@ export class GitService {
   }
 
   async preparePush(params: {
+    readonly remote?: string;
     readonly revision: string;
     readonly view: string;
     readonly sessionId: string;
+    readonly epoch?: number;
   }): Promise<GitPushPlanResponse> {
+    const epoch = params.epoch ?? 0;
     if (!params.view || !params.sessionId) {
       throw new GitServiceError(400, 'MISSING_SCOPE', '缺少视图或会话上下文标识。');
     }
@@ -1319,24 +1384,14 @@ export class GitService {
       if (fresh.revision !== params.revision) {
         throw new GitServiceError(409, 'STALE_STATUS', '仓库状态已更新，请先刷新后再核对推送。');
       }
-      if (fresh.behind !== null && fresh.behind > 0) {
-        throw new GitServiceError(
-          409,
-          'BRANCH_BEHIND',
-          `本地分支落后远端 ${fresh.behind} 个提交，请先在终端拉取合并后再推送（不提供强制推送）。`,
-        );
+      const target = this.resolvePushTarget(fresh, params.remote);
+      const dest = await remoteTip(this.driver, fresh, target.remote, target.remoteBranch, true);
+      if (dest.oid === fresh.headOid) throw new GitServiceError(409, 'NOTHING_TO_PUSH', '目标分支已同步。');
+      if (dest.oid) {
+        const ancestor = await this.driver.run({cwd:fresh.repoRoot, args:['merge-base','--is-ancestor',dest.oid,fresh.headOid], extraEnv:network});
+        if (ancestor.exitCode !== 0) throw new GitServiceError(409, 'PUSH_REJECTED', '目标分支有本地未包含的提交，请先同步。');
       }
-
-      const target = this.resolvePushTarget(fresh);
-      if (!target.setUpstream && (fresh.ahead ?? 0) === 0) {
-        throw new GitServiceError(
-          409,
-          'NOTHING_TO_PUSH',
-          `当前分支已与 ${fresh.upstream} 同步，没有待推送的本地提交。`,
-        );
-      }
-
-      const range = fresh.upstream ? `${fresh.upstream}..HEAD` : 'HEAD';
+      const range = dest.oid ? dest.oid+'..'+fresh.headOid : fresh.headOid;
       const logRes = await this.driver.run({
         cwd: fresh.repoRoot,
         args: ['log', '--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar', '-n', '20', range],
@@ -1349,8 +1404,13 @@ export class GitService {
         throw new GitServiceError(409, 'NOTHING_TO_PUSH', '没有检测到可推送的新提交。');
       }
 
-      const ahead = fresh.upstream ? (fresh.ahead ?? commits.length) : commits.length;
+      const count = await this.driver.run({cwd:fresh.repoRoot, args:['rev-list','--count',range]});
+      const ahead = Number(count.stdout.toString().trim());
+      if (count.exitCode !== 0 || !ahead) throw new GitServiceError(409,'LOG_FAILED','无法确认待推送提交数。');
       const warnings: string[] = [];
+      if (fresh.upstream && fresh.upstream !== target.remote+'/'+target.remoteBranch) {
+        warnings.push('本次推送不会改变跟踪分支 '+fresh.upstream+'。');
+      }
       if (target.setUpstream) {
         warnings.push(`当前分支尚未建立上游追踪，确认后将推送至 ${target.remote}/${target.remoteBranch} 并绑定追踪关系。`);
       }
@@ -1362,19 +1422,23 @@ export class GitService {
       ) {
         warnings.push(`目标为默认分支「${target.remote}/${target.remoteBranch}」，请确认待推送提交无误。`);
       }
-      if (fresh.counts.uniqueFiles > 0) {
-        warnings.push(`工作区仍有 ${fresh.counts.uniqueFiles} 个未提交文件改动，不会随本次推送上传。`);
+      if (new Set(localChanges(fresh).map(f=>f.path)).size > 0) {
+        warnings.push(`工作区仍有 ${new Set(localChanges(fresh).map(f=>f.path)).size} 个未提交文件改动，不会随本次推送上传。`);
       }
 
       const now = Date.now();
       const planId = randomUUID();
       const expiresAt = now + PLAN_TTL_MS;
       this.storePushPlan({
+        targetFingerprint: dest.fingerprint,
+        targetOid: dest.oid,
         planId,
+        workspaceId: this.workspaceId,
         repoId: fresh.repoId,
         repoRoot: fresh.repoRoot,
         view: params.view,
         sessionId: params.sessionId,
+        epoch,
         branch: fresh.branch,
         headOid: fresh.headOid,
         remote: target.remote,
@@ -1390,6 +1454,7 @@ export class GitService {
       });
 
       return {
+        destination: dest.label,
         planId,
         repoId: fresh.repoId,
         branch: fresh.branch,
@@ -1409,11 +1474,14 @@ export class GitService {
   }
 
   async push(params: {
+    readonly checkRoom?: () => void;
     readonly planId: string;
     readonly requestId: string;
     readonly view: string;
     readonly sessionId: string;
+    readonly epoch?: number;
   }): Promise<GitPushResult> {
+    const epoch = params.epoch ?? 0;
     if (!params.view || !params.sessionId) {
       throw new GitServiceError(400, 'MISSING_SCOPE', '缺少视图或会话上下文标识。');
     }
@@ -1442,8 +1510,11 @@ export class GitService {
     if (!plan) {
       throw new GitServiceError(409, 'PLAN_NOT_FOUND', '推送预览计划不存在，请重新核对推送。');
     }
-    if (plan.view !== params.view || plan.sessionId !== params.sessionId) {
-      throw new GitServiceError(403, 'SCOPE_MISMATCH', '推送预览计划不属于当前标签页或会话。');
+    if (plan.workspaceId !== this.workspaceId || plan.view !== params.view || plan.sessionId !== params.sessionId) {
+      throw new GitServiceError(403, 'SCOPE_MISMATCH', '推送预览计划不属于当前工作区、标签页或会话。');
+    }
+    if (plan.epoch !== epoch) {
+      throw new GitServiceError(409, 'VIEW_CHANGED', '工作区或讨论室已切换，旧的推送核对计划已失效，请重新核对。');
     }
     if (plan.consumed) {
       throw new GitServiceError(409, 'PLAN_USED', '该推送计划已执行过，请勿重复推送。');
@@ -1456,6 +1527,7 @@ export class GitService {
     const opRecord: GitOperationRecord = {
       requestId: params.requestId,
       op: 'push',
+      workspaceId: this.workspaceId,
       view: params.view,
       sessionId: params.sessionId,
       paramsDigest: digest,
@@ -1480,25 +1552,29 @@ export class GitService {
           `分支或 HEAD 已由 ${plan.branch}@${plan.headOid.slice(0, 7)} 变为 ${fresh.branch ?? '?'}@${fresh.headOid?.slice(0, 7) ?? '?'}，推送已取消，请重新核对。`,
         );
       }
-      if (fresh.behind !== null && fresh.behind > 0) {
+      const dest = await remoteTip(this.driver, fresh, plan.remote, plan.remoteBranch, true);
+      const current = await endpoint(this.driver, fresh, plan.remote, plan.remoteBranch, true);
+      const head = await this.driver.run({ cwd: fresh.repoRoot, args: ['rev-parse', '--verify', 'HEAD'] });
+      const branch = await this.driver.run({ cwd: fresh.repoRoot, args: ['symbolic-ref', '--short', 'HEAD'] });
+      params.checkRoom?.();
+      if (head.stdout.toString().trim() !== plan.headOid || branch.stdout.toString().trim() !== plan.branch ||
+          current.fingerprint !== plan.targetFingerprint || fresh.upstream !== plan.upstream ||
+          dest.oid !== plan.targetOid || dest.fingerprint !== plan.targetFingerprint) {
         plan.consumed = true;
-        throw new GitServiceError(
-          409,
-          'BRANCH_BEHIND',
-          `本地分支已落后远端 ${fresh.behind} 个提交，请先拉取合并后再推送。`,
-        );
+        throw new GitServiceError(409, 'STALE_PLAN', '推送目标或远端版本已变化，请重新核对。');
       }
-
+      this.assertCanMutateEnvironment();
       const pushArgs = [
         'push',
-        '--porcelain',
+        '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
         ...(plan.setUpstream ? ['--set-upstream'] : []),
-        plan.remote,
-        `HEAD:refs/heads/${plan.remoteBranch}`,
+        '--', plan.remote,
+        `${plan.setUpstream ? "refs/heads/" + plan.branch : plan.headOid}:refs/heads/${plan.remoteBranch}`,
       ];
       const pushRes = await this.driver.run({
         cwd: fresh.repoRoot,
         args: pushArgs,
+        extraEnv: network,
         timeoutMs: PUSH_TIMEOUT_MS,
         isWrite: true,
       });
@@ -1528,7 +1604,7 @@ export class GitService {
           throw new GitServiceError(
             409,
             'PUSH_REJECTED',
-            `远端存在更新的提交，推送被拒绝（不执行强制推送）。请先在终端拉取合并后重试。\n${rawErr}`,
+            `远端存在更新的提交，推送被拒绝（不执行强制推送）。请先在终端拉取合并后重试。`,
           );
         }
         if (
@@ -1542,7 +1618,7 @@ export class GitService {
           throw new GitServiceError(
             422,
             'PUSH_AUTH_FAILED',
-            `远端认证或权限失败，请检查本机 Git 凭据、SSH 密钥或 gh 登录态。\n${rawErr}`,
+            `远端认证或权限失败，请检查本机 Git 凭据、SSH 密钥或 gh 登录态。`,
           );
         }
         if (
@@ -1552,11 +1628,12 @@ export class GitService {
           lower.includes('connection refused') ||
           lower.includes('failed to connect')
         ) {
-          throw new GitServiceError(502, 'PUSH_NETWORK_ERROR', `连接远端仓库失败，请检查网络或代理设置。\n${rawErr}`);
+          throw new GitServiceError(502, 'PUSH_NETWORK_ERROR', `连接远端仓库失败，请检查网络或代理设置。`);
         }
-        throw new GitServiceError(422, 'PUSH_FAILED', `Git 推送失败：${rawErr}`);
+        throw new GitServiceError(422, 'PUSH_FAILED', `Git 推送失败，请在本机终端查看详情。`);
       }
 
+      this.reader.invalidate();
       plan.consumed = true;
       const nextRaw = await this.fetchRawStatus(true);
       release({ refresh: false, silent: true });
@@ -1592,9 +1669,10 @@ export class GitService {
   }
 
   async dispose(): Promise<void> {
-    this.disposed = true;
     this.setPollingActive(false);
+    this.disposed = true;
     await this.driver.disposeAsync();
+    await this.reader.dispose();
     if (this.inFlightStatus) {
       await Promise.allSettled([this.inFlightStatus]);
     }

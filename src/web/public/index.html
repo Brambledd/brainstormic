@@ -67,7 +67,7 @@
                 title="点击查看本会话各模型 Token 消耗明细"
                 aria-expanded="false"
               >
-                <span id="token-label" class="token-text">0 TOK</span>
+                <span class="token-text"><span id="token-label">0</span><span class="token-unit"> tokens</span></span>
                 <span class="token-caret">▾</span>
               </button>
               <div id="token-popover" class="token-popover hidden" role="dialog" aria-label="各模型 Token 消耗明细"></div>
@@ -93,14 +93,15 @@
         <aside class="session-rail" id="session-rail">
           <div class="session-rail-top">
             <div class="new-session-anchor">
-              <button id="btn-new-session" class="btn-new-session" type="button" aria-haspopup="dialog" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>新讨论室</button>
-              <div class="new-session-popover hidden" id="new-session-popover" role="dialog" aria-label="选择带入新讨论室的智能体"></div>
+              <button id="btn-new-session" class="btn-new-session" type="button" aria-haspopup="dialog" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>新讨论室</span></button>
+              <div class="new-session-popover hidden" id="new-session-popover" role="dialog" aria-label="新讨论室"></div>
             </div>
             <label class="rail-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
               <input
                 id="session-search"
                 class="session-search"
                 type="text"
+                aria-label="搜索讨论"
                 placeholder="搜索讨论"
                 autocomplete="off"
               />
@@ -108,7 +109,10 @@
             <h2>最近讨论</h2>
           </div>
           <div class="session-list" id="session-list"></div>
-          <button class="rail-agents" type="button" id="btn-manage-agents" aria-haspopup="dialog">
+          <button class="rail-agents rail-add-ws hidden" type="button" id="btn-add-workspace" aria-haspopup="dialog">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加工作区
+          </button>
+          <button class="rail-agents" type="button" id="btn-manage-agents" aria-haspopup="dialog" title="所有工作区共享智能体定义与凭据">
             <svg class="icon" aria-hidden="true"><use href="#i-team"/></svg>智能体管理<span id="agent-count"></span>
           </button>
           <div class="rail-folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span id="cwd-display"></span></div>
@@ -146,6 +150,7 @@
           </div>
 
           <div class="stage-body" id="stage-body">
+            <div class="ws-recovery-banner hidden" id="ws-recovery-banner" role="alert"></div>
             <div class="timeline-scroll" id="timeline-scroll">
               <div class="timeline" id="timeline"></div>
               <!-- Contextual Next-Step Ribbon (appears right after turns finish, hides when typing) -->
@@ -413,11 +418,16 @@
               <span class="git-rail-branch-name" id="git-rail-branch-name">检测中…</span>
               <span class="git-rail-upstream" id="git-rail-upstream"></span>
             </div>
+            <div id="git-sync" hidden>
+              <span id="git-sync-label" aria-live="polite"></span>
+              <button type="button" class="mini-link" id="btn-git-fetch">刷新远端</button>
+            </div>
             <p class="git-rail-scope" id="git-rail-scope">所有讨论室共享</p>
           </div>
 
           <div class="git-tabs" id="git-tabs" role="tablist" aria-label="Git 视图切换">
-            <button type="button" role="tab" id="git-tab-repo" aria-selected="true" aria-controls="git-files-wrap">当前仓库</button>
+            <button type="button" role="tab" id="git-tab-repo" aria-selected="true" aria-controls="git-files-wrap">本地变更</button>
+            <button type="button" role="tab" id="git-tab-remote" aria-selected="false" aria-controls="git-files-wrap" hidden>远端更新</button>
             <button type="button" role="tab" id="git-tab-turn" aria-selected="false" aria-controls="git-files-wrap" hidden>本轮快照</button>
           </div>
 
@@ -427,6 +437,7 @@
           </div>
 
           <div class="git-rail-foot" id="git-rail-foot">
+            <label class="git-push-target" hidden>推送至<select id="git-push-remote"></select></label>
             <p class="git-foot-hint" id="git-foot-hint" aria-live="polite"></p>
             <div class="git-foot-actions" id="git-foot-actions">
               <button type="button" class="git-primary-btn" id="btn-git-primary">提交</button>
@@ -452,6 +463,21 @@
       <div class="git-dialog-foot" id="git-dialog-foot"></div>
     </dialog>
 
+    <!-- ── Workspace Management Dialog (Add / Remove Confirmation) ───────── -->
+    <dialog id="ws-dialog" class="git-dialog ws-dialog" aria-label="工作区管理">
+      <div class="git-dialog-head">
+        <div class="git-dialog-title-wrap">
+          <h2 id="ws-dialog-title">添加工作区</h2>
+          <p id="ws-dialog-context" class="git-dialog-context"></p>
+        </div>
+        <button type="button" id="btn-ws-dialog-close" class="icon-btn" aria-label="关闭窗口" title="关闭 (Esc)">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <div class="git-dialog-body" id="ws-dialog-body"></div>
+      <div class="git-dialog-foot" id="ws-dialog-foot"></div>
+    </dialog>
+
     <!-- ── Node Studio Modal (Manual CLI / API Onboarding & Management) ─── -->
     <div class="modal-backdrop hidden" id="studio-backdrop">
       <div class="studio-modal" role="dialog" aria-modal="true" aria-label="智能体管理">
@@ -459,6 +485,7 @@
           <div class="studio-head-left">
             <svg class="icon" aria-hidden="true"><use href="#i-team"/></svg>
             <span class="studio-title">智能体管理</span>
+            <span class="studio-scope-tag" id="studio-scope-tag" title="所有工作区共享同一智能体定义与凭据库，各讨论室独立选择参会成员">全局共享</span>
           </div>
           <button type="button" id="btn-close-studio" class="icon-btn" aria-label="关闭智能体管理" title="关闭 (Esc)"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
         </div>

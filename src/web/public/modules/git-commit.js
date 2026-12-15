@@ -1,4 +1,4 @@
-import { apiFetch, clipUtf16Safe, el, escapeAttr, state, toast } from './state.js';
+import { apiFetch, clipUtf16Safe, el, escapeAttr, getActiveWorkspaceLabel, scopeKey, state, toast } from './state.js';
 
 let hooks = {
   openPlanFileDiff: () => {},
@@ -135,8 +135,14 @@ function composeCommitMessageFromTurns(matchedTurns) {
   return `${latest.summary}\n\n${uniqueDetails.reverse().join('\n')}`;
 }
 
+function resolveDraftKey(sessionId = state.sessionId) {
+  if (!sessionId) return '';
+  return String(sessionId).includes('::') ? sessionId : scopeKey(state.workspaceId, sessionId);
+}
+
 export function buildSessionCommitSummary(planFiles = [], sessionId = state.sessionId) {
-  const sinceTs = sessionId ? state.git.lastCommitAtBySession.get(sessionId) || 0 : 0;
+  const key = resolveDraftKey(sessionId);
+  const sinceTs = key ? state.git.lastCommitAtBySession.get(key) || 0 : 0;
   const turns = collectEditingTurnSummaries(state.messages, sinceTs);
   const stagedPaths = new Set((planFiles || []).map((f) => normalizePath(f.path)).filter(Boolean));
 
@@ -169,38 +175,42 @@ export function buildSessionCommitSummary(planFiles = [], sessionId = state.sess
 }
 
 export function getCommitDraft(sessionId = state.sessionId) {
-  if (!sessionId) return '';
-  return state.git.commitDraftBySession.get(sessionId) || '';
+  const key = resolveDraftKey(sessionId);
+  if (!key) return '';
+  return state.git.commitDraftBySession.get(key) || '';
 }
 
 export function getCommitDraftSource(sessionId = state.sessionId) {
-  if (!sessionId) return null;
-  return state.git.commitDraftSourceBySession.get(sessionId) || null;
+  const key = resolveDraftKey(sessionId);
+  if (!key) return null;
+  return state.git.commitDraftSourceBySession.get(key) || null;
 }
 
 export function setCommitDraft(text, sessionId = state.sessionId, source = 'user') {
-  if (!sessionId) return;
+  const key = resolveDraftKey(sessionId);
+  if (!key) return;
   if (!text) {
-    state.git.commitDraftBySession.delete(sessionId);
-    state.git.commitDraftSourceBySession.delete(sessionId);
+    state.git.commitDraftBySession.delete(key);
+    state.git.commitDraftSourceBySession.delete(key);
   } else {
-    state.git.commitDraftBySession.set(sessionId, text);
-    state.git.commitDraftSourceBySession.set(sessionId, source);
+    state.git.commitDraftBySession.set(key, text);
+    state.git.commitDraftSourceBySession.set(key, source);
   }
 }
 
 export function primeCommitDraftFromTurn(msg, sessionId = state.sessionId) {
-  if (!sessionId || !msg || msg.role === 'user') return;
+  const key = resolveDraftKey(sessionId);
+  if (!key || !msg || msg.role === 'user') return;
   if (!(msg.meta?.workspaceChanges?.changedFiles > 0)) return;
-  if (getCommitDraftSource(sessionId) === 'user' && getCommitDraft(sessionId).trim()) return;
-  const sinceTs = state.git.lastCommitAtBySession.get(sessionId) || 0;
+  if (getCommitDraftSource(key) === 'user' && getCommitDraft(key).trim()) return;
+  const sinceTs = state.git.lastCommitAtBySession.get(key) || 0;
   const turns = collectEditingTurnSummaries(state.messages, sinceTs);
   let text = composeCommitMessageFromTurns(turns);
   if (!text) {
     text = extractCleanSentence(msg.content, 68);
   }
   if (text) {
-    setCommitDraft(text, sessionId, 'auto');
+    setCommitDraft(text, key, 'auto');
   }
 }
 
@@ -237,9 +247,9 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   if (!el.gitDialog || !plan) return;
   state.git.activePlan = isStale ? null : plan;
 
-  const repoShort = (state.cwd || '').split(/[\\/]/).filter(Boolean).pop() || state.cwd || '工作区';
+  const repoShort = getActiveWorkspaceLabel('工作区');
   el.gitDialogTitle.textContent = '核对本地提交';
-  el.gitDialogContext.textContent = `${repoShort} · ${plan.branch} @ ${plan.headOid.slice(0, 7)} · 树 ${plan.treeOid.slice(0, 7)}`;
+  el.gitDialogContext.textContent = `${repoShort}${state.cwd ? ` (${state.cwd})` : ''} · ${plan.branch} @ ${plan.headOid.slice(0, 7)} · 树 ${plan.treeOid.slice(0, 7)}`;
 
   const wrap = document.createElement('div');
   wrap.className = 'git-review-body';
@@ -386,7 +396,8 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
     const message = textarea.value.trim();
     if (!message || state.git.busyOp) return;
     const requestId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const capturedSession = state.sessionId;
+    const capturedScope = scopeKey();
+    const capturedEpoch = state.epoch;
     state.git.busyOp = true;
     confirmBtn.disabled = true;
     confirmBtn.textContent = '正在本地提交…';
@@ -400,9 +411,9 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
           requestId,
         }),
       });
-      if (state.sessionId === capturedSession) {
-        setCommitDraft('', capturedSession);
-        state.git.lastCommitAtBySession.set(capturedSession, Date.now());
+      if (scopeKey() === capturedScope && state.epoch === capturedEpoch) {
+        setCommitDraft('', capturedScope);
+        state.git.lastCommitAtBySession.set(capturedScope, Date.now());
         state.git.activePlan = null;
         state.git.staleNotice = null;
         state.git.lastPushSuccess = null;
@@ -412,11 +423,15 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
           warnings: result.warnings || [],
           treeMismatch: Boolean(result.treeMismatch),
         };
+        el.gitDialog.close();
+        await hooks.refreshStatus(true);
+        toast(`已完成本地提交 ${String(result.commitOid || '').slice(0, 7)}`);
       }
-      el.gitDialog.close();
-      await hooks.refreshStatus(true);
-      toast(`已完成本地提交 ${String(result.commitOid || '').slice(0, 7)}`);
     } catch (err) {
+      if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) {
+        state.git.busyOp = false;
+        return;
+      }
       if (err.data?.outcome === 'unknown' || err.status === 504) {
         let op = null;
         try {
@@ -424,10 +439,11 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
         } catch {
           // ignore
         }
+        if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
         await hooks.refreshStatus(true);
         if (op?.status === 'succeeded' && op.result) {
-          setCommitDraft('', capturedSession);
-          state.git.lastCommitAtBySession.set(capturedSession, Date.now());
+          setCommitDraft('', capturedScope);
+          state.git.lastCommitAtBySession.set(capturedScope, Date.now());
           state.git.activePlan = null;
           state.git.lastCommitSuccess = {
             oid: op.result.commitOid,
@@ -447,6 +463,7 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
       }
 
       await hooks.refreshStatus(true);
+      if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
       const msg = err.message || '提交失败';
       if (err.status === 409) {
         state.git.staleNotice = msg;
@@ -473,18 +490,20 @@ export async function openCommitReviewDialog(refreshFirst = false) {
     return;
   }
 
-  const capturedSession = state.sessionId;
+  const capturedScope = scopeKey();
+  const capturedEpoch = state.epoch;
   state.git.busyOp = true;
   try {
     const plan = await apiFetch('/api/git/prepare-commit', {
       method: 'POST',
       body: JSON.stringify({ revision: status.revision }),
     });
-    if (state.sessionId !== capturedSession) return;
+    if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
     state.git.busyOp = false;
     state.git.staleNotice = null;
     renderCommitReviewDialog(plan);
   } catch (err) {
+    if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
     if (err.status === 409) {
       state.git.staleNotice = err.message;
       await hooks.refreshStatus(true);
@@ -500,13 +519,19 @@ export function renderPushReviewDialog(plan, errorBanner = '', isStale = false) 
   if (!el.gitDialog || !plan) return;
   state.git.activePushPlan = isStale ? null : plan;
 
-  const repoShort = (state.cwd || '').split(/[\\/]/).filter(Boolean).pop() || state.cwd || '工作区';
+  const repoShort = getActiveWorkspaceLabel('工作区');
   el.gitDialogTitle.textContent = plan.setUpstream ? '核对首次推送分支' : '核对推送至远端';
-  el.gitDialogContext.textContent = `${repoShort} · ${plan.branch} → ${plan.remote}/${plan.remoteBranch} @ ${plan.headOid.slice(0, 7)}`;
+  el.gitDialogContext.textContent = `${repoShort}${state.cwd ? ` (${state.cwd})` : ''} · ${plan.branch} → ${plan.remote}/${plan.remoteBranch} @ ${plan.headOid.slice(0, 7)}`;
 
   const wrap = document.createElement('div');
   wrap.className = 'git-review-body';
 
+  if (plan.destination) {
+    const target = document.createElement('p');
+    target.className = 'git-note';
+    target.textContent = '目标仓库 · '+plan.destination;
+    wrap.append(target);
+  }
   if (errorBanner) {
     const errNote = document.createElement('p');
     errNote.className = 'git-note err';
@@ -575,7 +600,8 @@ export function renderPushReviewDialog(plan, errorBanner = '', isStale = false) 
   confirmBtn.addEventListener('click', async () => {
     if (state.git.busyOp) return;
     const requestId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const capturedSession = state.sessionId;
+    const capturedScope = scopeKey();
+    const capturedEpoch = state.epoch;
     state.git.busyOp = true;
     confirmBtn.disabled = true;
     confirmBtn.textContent = '正在推送至远端…';
@@ -588,10 +614,11 @@ export function renderPushReviewDialog(plan, errorBanner = '', isStale = false) 
           requestId,
         }),
       });
-      if (state.sessionId === capturedSession) {
+      if (scopeKey() === capturedScope && state.epoch === capturedEpoch) {
         state.git.activePushPlan = null;
         state.git.staleNotice = null;
         state.git.lastCommitSuccess = null;
+        state.git.remote = null;
         state.git.lastPushSuccess = {
           remote: result.remote,
           branch: result.branch,
@@ -600,11 +627,15 @@ export function renderPushReviewDialog(plan, errorBanner = '', isStale = false) 
           pushedCount: result.pushedCount,
           setUpstream: Boolean(result.setUpstream),
         };
+        el.gitDialog.close();
+        await hooks.refreshStatus(true);
+        toast(`已推送至 ${result.remote}/${result.remoteBranch}`);
       }
-      el.gitDialog.close();
-      await hooks.refreshStatus(true);
-      toast(`已推送至 ${result.remote}/${result.remoteBranch}`);
     } catch (err) {
+      if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) {
+        state.git.busyOp = false;
+        return;
+      }
       if (err.data?.outcome === 'unknown' || err.status === 504) {
         let op = null;
         try {
@@ -612,6 +643,7 @@ export function renderPushReviewDialog(plan, errorBanner = '', isStale = false) 
         } catch {
           // ignore
         }
+        if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
         await hooks.refreshStatus(true);
         if (op?.status === 'succeeded' && op.result) {
           state.git.activePushPlan = null;
@@ -636,6 +668,7 @@ export function renderPushReviewDialog(plan, errorBanner = '', isStale = false) 
       }
 
       await hooks.refreshStatus(true);
+      if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
       const msg = err.message || '推送失败';
       if (err.status === 409) {
         state.git.staleNotice = msg;
@@ -661,19 +694,21 @@ export async function openPushReviewDialog(refreshFirst = false) {
     return;
   }
 
-  const capturedSession = state.sessionId;
+  const capturedScope = scopeKey();
+  const capturedEpoch = state.epoch;
   state.git.busyOp = true;
   hooks.renderPanel();
   try {
     const plan = await apiFetch('/api/git/prepare-push', {
       method: 'POST',
-      body: JSON.stringify({ revision: status.revision }),
+      body: JSON.stringify({ revision: status.revision, remote: state.git.pushRemote }),
     });
-    if (state.sessionId !== capturedSession) return;
+    if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
     state.git.busyOp = false;
     state.git.staleNotice = null;
     renderPushReviewDialog(plan);
   } catch (err) {
+    if (scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
     if (err.status === 409) {
       state.git.staleNotice = err.message;
       await hooks.refreshStatus(true);

@@ -1,4 +1,4 @@
-import { apiFetch, clipUtf16Safe, el, escapeAttr, state, toast } from './state.js';
+import { apiFetch, clipUtf16Safe, el, escapeAttr, scopeKey, state, toast } from './state.js';
 
 let hooks = {
   setComposerQuote: () => {},
@@ -282,7 +282,8 @@ export async function openRepoFileDiff(entry, { planId = null } = {}) {
   abortGitDiffRequest();
   const seq = ++diffReqSeq;
   diffController = new AbortController();
-  const capturedSession = state.sessionId;
+  const capturedScope = scopeKey();
+  const capturedEpoch = state.epoch;
   const { name, dir } = splitDirAndName(entry.path);
   const layerLabel = entry.layer === 'staged' ? '已暂存 · HEAD → 暂存区' : '未暂存 · 暂存区 → 工作区';
 
@@ -303,7 +304,7 @@ export async function openRepoFileDiff(entry, { planId = null } = {}) {
         ...(planId ? { planId } : {}),
       }),
     });
-    if (seq !== diffReqSeq || state.sessionId !== capturedSession) return;
+    if (seq !== diffReqSeq || scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
 
     const renameNote = diff.oldPath ? `重命名：${diff.oldPath} → ${diff.path}` : '';
     const emptyReason = [renameNote, diff.reason].filter(Boolean).join(' · ');
@@ -355,7 +356,7 @@ export async function openRepoFileDiff(entry, { planId = null } = {}) {
       actions,
     });
   } catch (err) {
-    if (err.name === 'AbortError' || seq !== diffReqSeq || state.sessionId !== capturedSession) return;
+    if (err.name === 'AbortError' || seq !== diffReqSeq || scopeKey() !== capturedScope || state.epoch !== capturedEpoch) return;
     if (err.status === 409 && !planId) {
       state.git.staleNotice = err.message;
       void hooks.refreshStatus(true);
