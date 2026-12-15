@@ -34,7 +34,7 @@ export async function refreshRemote(force = false) {
   if (!enabled(s) || document.hidden || !state.sessionId || !redraw) return;
   const id = key(s);
   const old = state.git.remote;
-  if (old?.key === id && (old.loading || (!force && Date.now() - old.at < 60000))) return;
+  if (old?.key === id && (old.loading || (!force && Date.now() - old.at < (old.error ? 30000 : 60000)))) return;
   const request = { key: id, loading: true, at: Date.now(), review: old?.key === id ? old.review : null };
   state.git.remote = request;
   redraw();
@@ -60,7 +60,8 @@ export function bindRemote(render, refresh) {
   byId('git-tab-remote').onclick = () => {
     state.git.tab = 'remote';
     render();
-    void refreshRemote();
+    const old = state.git.remote;
+    void refreshRemote(Boolean(old?.key === key(state.git.status) && old.error));
   };
   byId('git-push-remote').onchange = (event) => {
     state.git.pushRemote = event.target.value;
@@ -110,7 +111,7 @@ export function renderRemoteHeader(s) {
   label.textContent = req?.loading
     ? '正在检查远端…'
     : req?.error
-      ? '刷新失败 · ' + (r ? clock + ' 缓存' : '本地记录')
+      ? '刷新失败 · ' + (r ? clock + ' 缓存' : '点击重试')
       : r
         ? progress + ' · ' + clock + ' 更新'
         : '远端待检查';

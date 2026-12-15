@@ -121,7 +121,7 @@ export function renderGitTopbarButton() {
   }
 }
 
-export async function fetchGitStatus(force = false) {
+export async function fetchGitStatus(force = false, { forceRemote = false } = {}) {
   renderGitTopbarButton();
   if (!state.git.supported) {
     state.git.status = null;
@@ -131,6 +131,12 @@ export async function fetchGitStatus(force = false) {
 
   // Coalesce concurrent requests: reuse a matching/stronger in-flight fetch; only force supersedes non-force.
   if (activeStatusPromise && (!force || activeStatusForce)) {
+    if (forceRemote) {
+      return activeStatusPromise.then((res) => {
+        if (res) void refreshRemote(true);
+        return res;
+      });
+    }
     return activeStatusPromise;
   }
 
@@ -156,7 +162,7 @@ export async function fetchGitStatus(force = false) {
         throw new Error('服务返回的 Git 状态格式无效');
       }
       state.git.status = res;
-      void refreshRemote();
+      void refreshRemote(forceRemote);
       state.git.error = null;
       if (force) state.git.staleNotice = null;
       return res;
@@ -880,7 +886,7 @@ export function bindGitEvents() {
     else openGitPanel('repo');
   });
   el.btnCloseGit?.addEventListener('click', () => closeGitPanel(true));
-  el.btnGitRefresh?.addEventListener('click', () => void fetchGitStatus(true));
+  el.btnGitRefresh?.addEventListener('click', () => void fetchGitStatus(true, { forceRemote: true }));
   el.gitTabRepo?.addEventListener('click', () => {
     state.git.tab = 'repo';
     renderGitPanel();

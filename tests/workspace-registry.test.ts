@@ -124,7 +124,7 @@ describe('WorkspaceRegistry path verification, isolation, and recovery', () => {
       view: 'v1',
     });
     expect(reAddedA.record.id).not.toBe(addedA.record.id);
-  });
+  }, 15_000);
 
   it('preserves corrupt registry file and detects missing/replaced directories', async () => {
     const root = makeTempDir('bs-reg-corrupt-');

@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { GitDriver, type GitRunOptions } from './driver.js';
+import { GitDriver, sanitizeGitStderr, type GitRunOptions, type GitRunResult } from './driver.js';
+import { BASE_REMOTE_ENV, resolveRemoteNetworkEnv } from './proxy.js';
 import { isProtectedPath, type GitStatusSnapshot } from './status.js';
 
 export class GitServiceError extends Error {
@@ -34,11 +35,119 @@ export function validTarget(s: GitStatusSnapshot, remote: string, branch: string
   }
 }
 
-export const network = {
-  GIT_ALLOW_PROTOCOL: 'https:http:ssh:file:git',
-  GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=10',
-  GIT_NO_LAZY_FETCH: '1',
-};
+export const network = BASE_REMOTE_ENV;
+
+function redactRemoteOutput(raw: string, alias?: string, label?: string): string {
+  let clean = sanitizeGitStderr(raw);
+  const replacement = label || '远端仓库';
+  if (alias) {
+    clean = clean.split(alias).join(replacement);
+  }
+  clean = clean.replace(/\breview-[0-9a-f-]{8,}\b/gi, replacement);
+  // Pick the most informative fatal/error line when multi-line progress appears
+  const lines = clean
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const picked =
+    lines.find((line) => /^(?:fatal|error):/i.test(line)) || lines[lines.length - 1] || '';
+  return picked.length > 180 ? `${picked.slice(0, 177)}...` : picked;
+}
+
+export function classifyRemoteError(
+  res: Pick<GitRunResult, 'stderr' | 'timedOut' | 'aborted' | 'truncated'>,
+  options?: { readonly alias?: string; readonly label?: string; readonly code?: string; readonly status?: number },
+): GitServiceError {
+  if (res.timedOut || res.aborted) {
+    return new GitServiceError(504, 'REMOTE_TIMEOUT', '远端检查超时，请重试。');
+  }
+  if (res.truncated) {
+    return new GitServiceError(413, 'REMOTE_LIMIT', '远端差异过大，请在本机 Git 客户端查看。');
+  }
+
+  const detail = redactRemoteOutput(res.stderr || '', options?.alias, options?.label);
+  const lower = detail.toLowerCase();
+  const baseStatus = options?.status ?? 502;
+  const baseCode = options?.code;
+
+  if (
+    (lower.includes('proxy') || lower.includes('127.0.0.1') || lower.includes('localhost')) &&
+    (lower.includes('connect') ||
+      lower.includes('refused') ||
+      lower.includes('timed out') ||
+      lower.includes('resolve') ||
+      lower.includes('reset'))
+  ) {
+    return new GitServiceError(
+      baseStatus,
+      baseCode ?? 'REMOTE_FAILED',
+      `无法连接代理服务，请确认代理客户端已运行或检查 proxy 设置（${detail}）。`,
+    );
+  }
+
+  if (
+    lower.includes('failed to connect') ||
+    lower.includes('could not connect') ||
+    lower.includes('timed out') ||
+    lower.includes('could not resolve host') ||
+    lower.includes('network is unreachable') ||
+    lower.includes('connection refused') ||
+    lower.includes('connection reset')
+  ) {
+    return new GitServiceError(
+      baseStatus,
+      baseCode ?? 'REMOTE_FAILED',
+      `无法连接远端仓库，请检查网络或代理设置（${detail}）。`,
+    );
+  }
+
+  if (
+    lower.includes('authentication failed') ||
+    lower.includes('could not read username') ||
+    lower.includes('terminal prompts disabled') ||
+    lower.includes('permission denied') ||
+    lower.includes('publickey') ||
+    lower.includes(' 401') ||
+    lower.includes(' 403')
+  ) {
+    return new GitServiceError(
+      baseStatus,
+      baseCode ?? 'REMOTE_AUTH_FAILED',
+      `远端认证失败（后台已禁用交互式登录），请先在终端完成凭据或 SSH 配置（${detail}）。`,
+    );
+  }
+
+  if (
+    lower.includes('ssl') ||
+    lower.includes('tls') ||
+    lower.includes('certificate') ||
+    lower.includes('schannel')
+  ) {
+    return new GitServiceError(
+      baseStatus,
+      baseCode ?? 'REMOTE_FAILED',
+      `TLS/证书校验失败，请检查代理或本机 Git 证书设置（${detail}）。`,
+    );
+  }
+
+  if (
+    lower.includes('repository not found') ||
+    lower.includes("couldn't find remote ref") ||
+    lower.includes('does not appear to be a git repository')
+  ) {
+    return new GitServiceError(
+      options?.status ?? 409,
+      baseCode ?? 'UPSTREAM_GONE',
+      `远端仓库或目标分支不存在（${detail}）。`,
+    );
+  }
+
+  return new GitServiceError(
+    baseStatus,
+    baseCode ?? 'REMOTE_FAILED',
+    detail ? `无法读取远端：${detail}` : '无法读取远端，请检查网络、远端配置及本机凭据。',
+  );
+}
 
 export const fetchFlags = [
   'fetch',
@@ -50,12 +159,15 @@ export const fetchFlags = [
   '--',
 ];
 
-async function output(driver: GitDriver, opts: GitRunOptions) {
+async function output(
+  driver: GitDriver,
+  opts: GitRunOptions,
+  redact?: { readonly alias?: string; readonly label?: string },
+) {
   const res = await driver.run({ timeoutMs: 30000, ...opts });
-  if (res.timedOut || res.aborted) throw new GitServiceError(504, 'REMOTE_TIMEOUT', '远端检查超时，请重试。');
-  if (res.truncated) throw new GitServiceError(413, 'REMOTE_LIMIT', '远端差异过大，请在本机 Git 客户端查看。');
-  if (res.exitCode !== 0)
-    throw new GitServiceError(502, 'REMOTE_FAILED', '无法读取远端，请检查网络、远端配置及本机凭据。');
+  if (res.timedOut || res.aborted || res.truncated || res.exitCode !== 0) {
+    throw classifyRemoteError(res, redact);
+  }
   return res.stdout.toString('utf8');
 }
 
@@ -81,14 +193,15 @@ export async function endpoint(
     .replace(/^[a-z]+:\/\/(?:[^/]*@)?/i, '')
     .replace(/^[^/]+@/, '')
     .split(/[?#]/)[0]!;
+  const netEnv = await resolveRemoteNetworkEnv(driver, cwd, url);
   const alias = 'review-' + randomUUID();
   const env = {
-    ...network,
+    ...netEnv,
     GIT_CONFIG_COUNT: '1',
     GIT_CONFIG_KEY_0: 'remote.' + alias + '.url',
     GIT_CONFIG_VALUE_0: url,
   };
-  return { fingerprint, label, env, alias };
+  return { fingerprint, label, netEnv, env, alias };
 }
 
 export async function remoteTip(
@@ -100,11 +213,15 @@ export async function remoteTip(
 ) {
   const target = await endpoint(driver, s, remote, branch, push);
   const ref = 'refs/heads/' + branch;
-  const raw = await output(driver, {
-    cwd: s.repoRoot!,
-    args: ['ls-remote', '--refs', '--', target.alias, ref],
-    extraEnv: target.env,
-  });
+  const raw = await output(
+    driver,
+    {
+      cwd: s.repoRoot!,
+      args: ['ls-remote', '--refs', '--', target.alias, ref],
+      extraEnv: target.env,
+    },
+    { alias: target.alias, label: target.label },
+  );
   const oid =
     raw
       .split('\n')
@@ -212,16 +329,20 @@ export class RemoteReader {
       if (
         (await this.driver.run({ cwd, args: ['cat-file', '-e', tip + '^{commit}'], extraEnv: env })).exitCode !== 0
       ) {
-        await output(this.driver, {
-          cwd,
-          args: [
-            ...fetchFlags,
-            target.alias,
-            'refs/heads/' + branch + ':refs/remotes/incoming/' + remote + '/' + branch,
-          ],
-          extraEnv: { ...env, ...target.env },
-          timeoutMs: 60000,
-        });
+        await output(
+          this.driver,
+          {
+            cwd,
+            args: [
+              ...fetchFlags,
+              target.alias,
+              'refs/heads/' + branch + ':refs/remotes/incoming/' + remote + '/' + branch,
+            ],
+            extraEnv: { ...env, ...target.env },
+            timeoutMs: 60000,
+          },
+          { alias: target.alias, label: target.label },
+        );
       }
     }
     const counts =

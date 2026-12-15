@@ -9,7 +9,18 @@ import {
   type GitStatusSnapshot,
 } from './status.js';
 
-import { GitServiceError, RemoteReader, endpoint, remoteTip, pullBlock, trackingTarget, network, fetchFlags, localChanges } from './remote.js';
+import {
+  GitServiceError,
+  RemoteReader,
+  classifyRemoteError,
+  endpoint,
+  fetchFlags,
+  localChanges,
+  network,
+  pullBlock,
+  remoteTip,
+  trackingTarget,
+} from './remote.js';
 export { GitServiceError } from './remote.js';
 
 export interface GitPermissionsView {
@@ -1312,12 +1323,24 @@ export class GitService {
       const block = pullBlock(fresh, review);
       if (block) throw new GitServiceError(409, 'PULL_BLOCKED', block);
       const {remote, branch} = trackingTarget(fresh);
+      const target = await endpoint(this.driver, fresh, remote, branch, false);
       const ref = 'refs/remotes/' + fresh.upstream;
       checkRoom();
       this.assertCanMutateEnvironment();
-      const fetched = await this.driver.run({cwd: this.cwd, extraEnv: network, isWrite:true, timeoutMs:60000,
-        args:[...fetchFlags, remote, 'refs/heads/'+branch+':'+ref]});
-      if (fetched.exitCode !== 0) throw new GitServiceError(409, 'FETCH_FAILED', '获取远端版本失败，请刷新后重试。');
+      const fetched = await this.driver.run({
+        cwd: this.cwd,
+        extraEnv: target.netEnv,
+        isWrite: true,
+        timeoutMs: 60000,
+        args: [...fetchFlags, remote, 'refs/heads/' + branch + ':' + ref],
+      });
+      if (fetched.exitCode !== 0 || fetched.timedOut || fetched.aborted) {
+        throw classifyRemoteError(fetched, {
+          label: target.label,
+          code: 'FETCH_FAILED',
+          status: 409,
+        });
+      }
       const tip = await this.driver.run({cwd:this.cwd, args:['rev-parse','--verify',ref]});
       if (tip.exitCode !== 0 || tip.stdout.toString().trim() !== review.tip) {
         throw new GitServiceError(409, 'STALE_REMOTE', '远端已更新，未合并，请重新核对。');
@@ -1574,7 +1597,7 @@ export class GitService {
       const pushRes = await this.driver.run({
         cwd: fresh.repoRoot,
         args: pushArgs,
-        extraEnv: network,
+        extraEnv: current.netEnv,
         timeoutMs: PUSH_TIMEOUT_MS,
         isWrite: true,
       });

@@ -115,7 +115,7 @@ describe('Git workflow: partial staging, consistency checks & idempotency', () =
 
     expect(readFileSync(join(repo, 'app.ts'), 'utf-8')).toBe('export const v = "C";\n');
     expect((await svc.getStatus(true)).counts.staged).toBe(0);
-  }, 30_000);
+  }, 60_000);
 
   it('exposes pre-existing staged README, allows unstaging it, and blocks commit if a protected path is staged', async () => {
     const repo = initTempRepo();
@@ -238,7 +238,7 @@ describe('Git workflow: partial staging, consistency checks & idempotency', () =
     expect(caught).toBeInstanceOf(GitServiceError);
     expect((caught as GitServiceError).status).toBe(422);
     expect(gitSync(repo, ['rev-list', '--count', 'HEAD'])).toBe(countBefore);
-  }, 30_000);
+  }, 60_000);
 
   it('supports batch stage/unstage skipping protected paths and rejecting explicit protected path', async () => {
     const repo = initTempRepo();

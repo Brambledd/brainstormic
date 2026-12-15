@@ -1,5 +1,19 @@
 export { GitDriver, buildIsolatedGitEnv, sanitizeGitStderr, type GitRunOptions, type GitRunResult } from './driver.js';
 export {
+  BASE_REMOTE_ENV,
+  clearWindowsProxyCacheForTest,
+  formatNoProxy,
+  hasExplicitEnvProxy,
+  isHttpRemoteUrl,
+  parseProxyServer,
+  parseRegQueryOutput,
+  resolveRemoteNetworkEnv,
+  type ParsedProxyTargets,
+  type ProxyResolveDeps,
+  type WindowsProxySettings,
+} from './proxy.js';
+export { classifyRemoteError } from './remote.js';
+export {
   MAX_DIFF_BYTES,
   MAX_DIFF_LINES,
   computeWorktreeFingerprint,
