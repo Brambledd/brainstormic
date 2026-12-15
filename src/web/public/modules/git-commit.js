@@ -1,0 +1,289 @@
+import { apiFetch, el, escapeAttr, state, toast } from './state.js';
+
+let hooks = {
+  openPlanFileDiff: () => {},
+  refreshStatus: async () => {},
+  renderPanel: () => {},
+};
+
+export function initGitCommit(callbacks) {
+  hooks = { ...hooks, ...callbacks };
+}
+
+function splitDirAndName(relPath) {
+  const idx = relPath.lastIndexOf('/');
+  if (idx === -1) return { dir: '', name: relPath };
+  return { dir: relPath.slice(0, idx), name: relPath.slice(idx + 1) };
+}
+
+function generateLocalCommitDraft(files) {
+  const list = files || [];
+  if (list.length === 0) return '';
+  const names = list.slice(0, 3).map((f) => splitDirAndName(f.path).name);
+  const suffix = list.length > 3 ? ` 等 ${list.length} 个文件` : '';
+  const hasAdded = list.some((f) => f.kind === 'added');
+  const hasDeleted = list.some((f) => f.kind === 'deleted');
+  const verb = hasAdded && !hasDeleted && list.every((f) => f.kind === 'added')
+    ? '新增'
+    : hasDeleted && list.every((f) => f.kind === 'deleted')
+      ? '清理'
+      : '更新';
+  return `${verb} ${names.join('、')}${suffix}`;
+}
+
+export function getCommitDraft(sessionId = state.sessionId) {
+  if (!sessionId) return '';
+  return state.git.commitDraftBySession.get(sessionId) || '';
+}
+
+export function setCommitDraft(text, sessionId = state.sessionId) {
+  if (!sessionId) return;
+  if (!text) state.git.commitDraftBySession.delete(sessionId);
+  else state.git.commitDraftBySession.set(sessionId, text);
+}
+
+export function invalidateCommitPlan() {
+  state.git.activePlan = null;
+}
+
+function buildPlanFileRow(f) {
+  const { dir, name } = splitDirAndName(f.path);
+  const opCls = f.kind === 'added' ? 'op-A' : f.kind === 'deleted' ? 'op-D' : f.kind === 'renamed' ? 'op-R' : '';
+  const addHtml = typeof f.additions === 'number' ? `<span class="git-add">+${f.additions}</span>` : '';
+  const delHtml = typeof f.deletions === 'number' ? `<span class="git-del">−${f.deletions}</span>` : '';
+  const fallbackStat = !addHtml && !delHtml ? '<span class="git-muted">—</span>' : '';
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'git-file-row';
+  btn.innerHTML = `
+    <span class="git-op ${opCls}">${escapeAttr(f.statusCode || 'M')}</span>
+    <span class="git-file-main">
+      <span class="git-file-name">${escapeAttr(name)}</span>
+      <span class="git-file-dir">${escapeAttr(f.oldPath ? `${f.oldPath} → ${f.path}` : dir || '项目根目录')}</span>
+    </span>
+    <span class="git-file-counts">${addHtml}${delHtml}${fallbackStat}</span>
+  `;
+  return btn;
+}
+
+export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false) {
+  if (!el.gitDialog || !plan) return;
+  state.git.activePlan = isStale ? null : plan;
+
+  const repoShort = (state.cwd || '').split(/[\\/]/).filter(Boolean).pop() || state.cwd || '工作区';
+  el.gitDialogTitle.textContent = '核对本地提交';
+  el.gitDialogContext.textContent = `${repoShort} · ${plan.branch} @ ${plan.headOid.slice(0, 7)} · 树 ${plan.treeOid.slice(0, 7)}`;
+
+  const wrap = document.createElement('div');
+  wrap.className = 'git-review-body';
+
+  if (errorBanner) {
+    const errNote = document.createElement('p');
+    errNote.className = 'git-note err';
+    errNote.textContent = errorBanner;
+    wrap.appendChild(errNote);
+  }
+
+  for (const w of plan.warnings || []) {
+    const note = document.createElement('p');
+    note.className = 'git-note warn';
+    note.textContent = w;
+    wrap.appendChild(note);
+  }
+
+  const secHead = document.createElement('div');
+  secHead.className = 'git-section-head';
+  secHead.innerHTML = `<h3>即将提交的文件（点击可复查已暂存差异）</h3><span>${plan.files.length} 个</span>`;
+  wrap.appendChild(secHead);
+
+  const list = document.createElement('div');
+  list.className = 'git-review-list';
+  for (const f of plan.files) {
+    const row = buildPlanFileRow(f);
+    row.addEventListener('click', () => hooks.openPlanFileDiff(f, plan.planId));
+    list.appendChild(row);
+  }
+  wrap.appendChild(list);
+
+  const label = document.createElement('label');
+  label.className = 'git-commit-label';
+  label.htmlFor = 'git-commit-message';
+  label.textContent = '提交说明（必填）';
+  wrap.appendChild(label);
+
+  const textarea = document.createElement('textarea');
+  textarea.id = 'git-commit-message';
+  textarea.className = 'git-commit-textarea';
+  textarea.placeholder = '概括本次本地提交的目的，不会自动推送到远端';
+  textarea.value = getCommitDraft();
+  wrap.appendChild(textarea);
+
+  const tools = document.createElement('div');
+  tools.className = 'git-commit-tools';
+  const draftBtn = document.createElement('button');
+  draftBtn.type = 'button';
+  draftBtn.className = 'git-btn-outline';
+  draftBtn.textContent = '生成说明草稿';
+  draftBtn.title = '基于当前已暂存文件名在本地生成建议说明（不会覆盖已有内容）';
+  tools.appendChild(draftBtn);
+  wrap.appendChild(tools);
+
+  el.gitDialogBody.innerHTML = '';
+  el.gitDialogBody.appendChild(wrap);
+
+  el.gitDialogFoot.innerHTML = '';
+  const metaSpan = document.createElement('span');
+  metaSpan.className = 'git-dialog-foot-meta';
+  metaSpan.textContent = '仅本地提交，不自动推送、不跳过钩子';
+  el.gitDialogFoot.appendChild(metaSpan);
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'git-btn-outline';
+  cancelBtn.textContent = '关闭';
+  cancelBtn.addEventListener('click', () => el.gitDialog.close());
+  el.gitDialogFoot.appendChild(cancelBtn);
+
+  const reprepareBtn = document.createElement('button');
+  reprepareBtn.type = 'button';
+  reprepareBtn.className = isStale ? 'git-btn-outline' : 'git-btn-outline hidden';
+  reprepareBtn.textContent = '重新核对';
+  reprepareBtn.addEventListener('click', () => void openCommitReviewDialog(true));
+  el.gitDialogFoot.appendChild(reprepareBtn);
+
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
+  confirmBtn.className = 'git-btn-primary';
+  confirmBtn.textContent = `确认本地提交 (${plan.files.length})`;
+  el.gitDialogFoot.appendChild(confirmBtn);
+
+  const syncControls = () => {
+    const hasText = Boolean(textarea.value.trim());
+    confirmBtn.disabled = isStale || !hasText || state.git.busyOp;
+    draftBtn.disabled = isStale || hasText || state.git.busyOp;
+  };
+
+  textarea.addEventListener('input', () => {
+    setCommitDraft(textarea.value);
+    syncControls();
+  });
+
+  draftBtn.addEventListener('click', () => {
+    if (textarea.value.trim()) return;
+    textarea.value = generateLocalCommitDraft(plan.files);
+    setCommitDraft(textarea.value);
+    syncControls();
+    textarea.focus();
+  });
+
+  confirmBtn.addEventListener('click', async () => {
+    const message = textarea.value.trim();
+    if (!message || state.git.busyOp) return;
+    const requestId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const capturedSession = state.sessionId;
+    state.git.busyOp = true;
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = '正在本地提交…';
+
+    try {
+      const result = await apiFetch('/api/git/commit', {
+        method: 'POST',
+        body: JSON.stringify({
+          planId: plan.planId,
+          message,
+          requestId,
+        }),
+      });
+      if (state.sessionId === capturedSession) {
+        setCommitDraft('', capturedSession);
+        state.git.activePlan = null;
+        state.git.staleNotice = null;
+        state.git.lastCommitSuccess = {
+          oid: result.commitOid,
+          branch: result.branch,
+          warnings: result.warnings || [],
+          treeMismatch: Boolean(result.treeMismatch),
+        };
+      }
+      el.gitDialog.close();
+      await hooks.refreshStatus(true);
+      toast(`已完成本地提交 ${String(result.commitOid || '').slice(0, 7)}`);
+    } catch (err) {
+      if (err.data?.outcome === 'unknown' || err.status === 504) {
+        let op = null;
+        try {
+          op = await apiFetch(`/api/git/operations/${encodeURIComponent(requestId)}`);
+        } catch {
+          // ignore
+        }
+        await hooks.refreshStatus(true);
+        if (op?.status === 'succeeded' && op.result) {
+          setCommitDraft('', capturedSession);
+          state.git.activePlan = null;
+          state.git.lastCommitSuccess = {
+            oid: op.result.commitOid,
+            branch: op.result.branch,
+            warnings: op.result.warnings || [],
+            treeMismatch: Boolean(op.result.treeMismatch),
+          };
+          el.gitDialog.close();
+          toast(`提交已完成 ${String(op.result.commitOid || '').slice(0, 7)}`);
+          return;
+        }
+        state.git.activePlan = null;
+        state.git.staleNotice = err.message || '提交结果未明，已刷新仓库状态，请核对当前 HEAD 与工作区。';
+        state.git.busyOp = false;
+        renderCommitReviewDialog(plan, state.git.staleNotice, true);
+        return;
+      }
+
+      await hooks.refreshStatus(true);
+      const msg = err.message || '提交失败';
+      if (err.status === 409) {
+        state.git.staleNotice = msg;
+      }
+      state.git.busyOp = false;
+      renderCommitReviewDialog(plan, msg, true);
+      toast(msg, 'error');
+    } finally {
+      state.git.busyOp = false;
+      hooks.renderPanel();
+    }
+  });
+
+  syncControls();
+  if (!el.gitDialog.open) el.gitDialog.showModal();
+  requestAnimationFrame(() => textarea.focus());
+}
+
+export async function openCommitReviewDialog(refreshFirst = false) {
+  const status = refreshFirst ? (await hooks.refreshStatus(true)) || state.git.status : state.git.status;
+  if (!status || status.availability !== 'ready') return;
+  if (!status.permissions?.canWrite) {
+    toast(status.permissions?.writeDisabledReason || '当前仅支持只读审查', 'error');
+    return;
+  }
+
+  const capturedSession = state.sessionId;
+  state.git.busyOp = true;
+  try {
+    const plan = await apiFetch('/api/git/prepare-commit', {
+      method: 'POST',
+      body: JSON.stringify({ revision: status.revision }),
+    });
+    if (state.sessionId !== capturedSession) return;
+    state.git.busyOp = false;
+    state.git.staleNotice = null;
+    renderCommitReviewDialog(plan);
+  } catch (err) {
+    if (err.status === 409) {
+      state.git.staleNotice = err.message;
+      await hooks.refreshStatus(true);
+    }
+    toast(err.message, 'error');
+  } finally {
+    state.git.busyOp = false;
+    hooks.renderPanel();
+  }
+}

@@ -4,9 +4,11 @@ import type {
   Message,
   PermissionMode,
   PingPongWarning,
+  SessionCompaction,
   StructuredPrompt,
   StructuredPromptMessage,
   TurnPromptSummary,
+  VerificationReport,
 } from './types.js';
 
 export type PromptScenario =
@@ -30,7 +32,9 @@ export interface AssemblePromptInput {
   readonly relaySeqs?: readonly number[];
   readonly hasNativeSession: boolean;
   readonly permissionMode: PermissionMode;
+  readonly projectMemory?: string;
   readonly pinnedBrief?: string;
+  readonly activeCompaction?: SessionCompaction;
   readonly scenario: PromptScenario;
   readonly taskInstruction?: string;
   readonly directMessageFrom?: string;
@@ -204,7 +208,7 @@ function selectWindowedMessages(messages: readonly Message[], budgetChars: numbe
 }
 
 function buildSystemSections(input: AssemblePromptInput): string[] {
-  const { agent, allAgents, permissionMode, pinnedBrief, scenario, remainingHops } = input;
+  const { agent, allAgents, permissionMode, projectMemory, pinnedBrief, scenario, remainingHops } = input;
 
   const permLine =
     permissionMode === 'full'
@@ -227,8 +231,19 @@ function buildSystemSections(input: AssemblePromptInput): string[] {
     ].join('\n'),
   ];
 
+  if (projectMemory?.trim()) {
+    sections.push(`[项目级长期记忆（跨会话生效）]\n${projectMemory.trim()}`);
+  }
+
   if (pinnedBrief?.trim()) {
     sections.push(`[钉住的讨论背景与硬约束（始终有效）]\n${pinnedBrief.trim()}`);
+  }
+
+  if (input.activeCompaction?.summary.trim()) {
+    const endTag = `#${String(input.activeCompaction.upToSeq).padStart(3, '0')}`;
+    sections.push(
+      `[前序阶段里程碑压缩摘要（已折叠 #001–${endTag}，共 ${input.activeCompaction.coveredMessageCount} 条）]\n${input.activeCompaction.summary.trim()}`,
+    );
   }
 
   return sections;
@@ -287,13 +302,24 @@ function formatLivePeerProgress(
   return blocks.join('\n\n');
 }
 
-function buildDirectiveSections(input: AssemblePromptInput): string[] {
+function buildDirectiveSections(input: AssemblePromptInput, windowed: readonly WindowedMessage[] = []): string[] {
   const { directMessageFrom, pingPongWarning, taskInstruction, livePeerTurns, writeLeaseHolderName, scenario } = input;
   const sections: string[] = [];
 
   if (writeLeaseHolderName) {
     sections.push(
       `[并发写锁说明] 队友 ${writeLeaseHolderName} 正在后台执行并持有工作区写权限，你本轮自动以只读参谋视角参与（可自由读文件、看 git diff 与分析进度，避免同时修改工作区文件）。`,
+    );
+  }
+
+  const hasFreshVerification = windowed.some((w) => {
+    if (w.message.phase !== 'verify:report') return false;
+    const report = w.message.meta?.verification as VerificationReport | undefined;
+    return Boolean(report && !report.stale);
+  });
+  if (hasFreshVerification) {
+    sections.push(
+      '[客观验证约束] 讨论室已附带真实命令验证证据（verify:report）。你的分析与结论不得与客观报错或测试结果相悖；若提出修改方案，必须明确说明如何消除上述真实失败。',
     );
   }
 
@@ -343,6 +369,8 @@ function getRelevantTimelineMessages(input: AssemblePromptInput): readonly Messa
   // Exclude failed/canceled diagnostic trace cards so broken turns do not pollute future LLM context.
   return messages.filter((m) =>
     !input.relaySeqs?.includes(m.seq) &&
+    (!input.activeCompaction || m.seq > input.activeCompaction.upToSeq) &&
+    m.phase !== 'session:compaction' &&
     (!hasNativeSession || (m.seq > lastSeenSeq && !input.deliveredSeqs?.includes(m.seq) &&
       (m.senderId !== agent.id || (m.meta?.sessionSlot && m.meta.sessionSlot !== (input.sessionSlot ?? 'primary'))))) &&
     m.meta?.status !== 'failed' && m.meta?.status !== 'canceled' &&
@@ -364,14 +392,20 @@ export function assemblePrompt(input: AssemblePromptInput): string {
 function renderPrompt(input: AssemblePromptInput, windowed: readonly WindowedMessage[]): string {
   const { hasNativeSession } = input;
   const sections = buildSystemSections(input);
-  const directives = buildDirectiveSections(input);
+  const directives = buildDirectiveSections(input, windowed);
   const timelineText = windowed
     .map((item) => item.block)
     .join('\n\n');
 
   // Preserve original section ordering: system -> live peer progress / provenance / warnings -> timeline -> taskInstruction
+  const hasFreshVerification = windowed.some((w) => {
+    if (w.message.phase !== 'verify:report') return false;
+    const report = w.message.meta?.verification as VerificationReport | undefined;
+    return Boolean(report && !report.stale);
+  });
   const provenanceCount =
     (input.writeLeaseHolderName ? 1 : 0) +
+    (hasFreshVerification ? 1 : 0) +
     (input.livePeerTurns && input.livePeerTurns.length > 0 ? 1 : 0) +
     (input.directMessageFrom ? 1 : 0) +
     (input.pingPongWarning ? 1 : 0);
@@ -426,7 +460,7 @@ function renderStructured(input: AssemblePromptInput, windowed: readonly Windowe
     turns.unshift({ role: 'user', content: '[讨论上下文继续]' });
   }
 
-  const directives = buildDirectiveSections(input).join('\n\n---\n\n');
+  const directives = buildDirectiveSections(input, windowed).join('\n\n---\n\n');
   if (directives) {
     const last = turns[turns.length - 1];
     if (last && last.role === 'user') {

@@ -1,10 +1,12 @@
 import { minimap } from './minimap.js';
-import { apiFetch, copyToClipboard, el, escapeAttr, formatCompactSessionTime, getNodeColor, state, toast } from './state.js';
+import { apiFetch, viewParams, copyToClipboard, el, escapeAttr, formatCompactSessionTime, getNodeColor, getRoomAgents, state, toast } from './state.js';
 import { resolveAgentVisual } from './visuals.js';
 
 let hooks = {
   openNodeStudio: () => {},
   openEffortPopover: () => {},
+  insertIntoComposer: () => {},
+  onRightModeChange: () => {},
 };
 
 export function initInspector(callbacks) {
@@ -15,32 +17,74 @@ export function syncDrawerBackdrop() {
   if (!el.drawerBackdrop) return;
   const isMobile = typeof window !== 'undefined' && window.innerWidth <= 960;
   const leftOpen = !el.workspace.classList.contains('left-collapsed');
-  const rightOpen = !el.workspace.classList.contains('right-collapsed');
+  const rightOpen = state.rightPanelMode !== 'closed';
+  el.btnToggleRight?.setAttribute('aria-expanded', String(state.rightPanelMode === 'inspector'));
+  el.btnToggleGit?.setAttribute('aria-expanded', String(state.rightPanelMode === 'git'));
   el.drawerBackdrop.classList.toggle('hidden', !(isMobile && (leftOpen || rightOpen)));
+}
+
+export function setRightPanelMode(mode, { persistDesktop = true } = {}) {
+  const prev = state.rightPanelMode;
+  const next = mode === 'inspector' || mode === 'git' ? mode : 'closed';
+  if (next === 'inspector') {
+    state.lastInspectorOpen = true;
+  } else if (next === 'closed' && prev === 'inspector') {
+    state.lastInspectorOpen = false;
+  }
+
+  state.rightPanelMode = next;
+  el.workspace.dataset.rightMode = next;
+  if (next !== 'closed' && typeof window !== 'undefined' && window.innerWidth <= 960) {
+    el.workspace.classList.add('left-collapsed');
+    el.btnToggleLeft?.classList.remove('active');
+  }
+  el.workspace.classList.toggle('right-collapsed', next === 'closed');
+  el.btnToggleRight?.classList.toggle('active', next === 'inspector');
+  el.btnToggleGit?.classList.toggle('active', next === 'git');
+  if (el.gitRail) el.gitRail.hidden = next !== 'git';
+
+  if (persistDesktop && typeof window !== 'undefined' && window.innerWidth > 960 && next !== 'git') {
+    localStorage.setItem('bs.rightOpen', next === 'inspector' ? '1' : '0');
+  }
+  syncDrawerBackdrop();
+  if (prev !== next) {
+    hooks.onRightModeChange(next, prev);
+  }
+}
+
+function closeMobileSessions() {
+  if (window.innerWidth > 960) return;
+  el.workspace.classList.add('left-collapsed');
+  el.btnToggleLeft.classList.remove('active');
+  syncDrawerBackdrop();
 }
 
 export function restoreLayout() {
   const isMobile = typeof window !== 'undefined' && window.innerWidth <= 960;
   const savedLeft = localStorage.getItem('bs.leftCollapsed');
-  const leftCollapsed = savedLeft === null ? isMobile : savedLeft === '1';
-  const rightOpen = isMobile ? false : localStorage.getItem('bs.rightOpen') === '1';
+  const leftCollapsed = isMobile || savedLeft === '1';
+  const savedRightOpen = localStorage.getItem('bs.rightOpen') === '1';
+  state.lastInspectorOpen = isMobile ? false : savedRightOpen;
   el.workspace.classList.toggle('left-collapsed', leftCollapsed);
-  el.workspace.classList.toggle('right-collapsed', !rightOpen);
   el.btnToggleLeft.classList.toggle('active', !leftCollapsed);
-  el.btnToggleRight.classList.toggle('active', rightOpen);
-  syncDrawerBackdrop();
+  const nextMode =
+    !isMobile && state.rightPanelMode === 'git'
+      ? 'git'
+      : isMobile
+        ? 'closed'
+        : savedRightOpen
+          ? 'inspector'
+          : 'closed';
+  setRightPanelMode(nextMode, { persistDesktop: false });
 }
 
 export function setInspectorOpen(open) {
-  if (open && typeof window !== 'undefined' && window.innerWidth <= 960) {
-    el.workspace.classList.add('left-collapsed');
-    el.btnToggleLeft?.classList.remove('active');
-  }
-  el.workspace.classList.toggle('right-collapsed', !open);
-  el.btnToggleRight.classList.toggle('active', open);
-  localStorage.setItem('bs.rightOpen', open ? '1' : '0');
-  syncDrawerBackdrop();
+  setRightPanelMode(open ? 'inspector' : 'closed');
 }
+
+const activityLabels = {
+  running: '运行中', waiting: '等待写入', completed: '已完成', failed: '失败', canceled: '已中止',
+};
 
 export function renderSessionList() {
   const filter = state.sessionFilter.trim().toLowerCase();
@@ -70,7 +114,7 @@ export function renderSessionList() {
     ? list.filter(
         (s) =>
           (s.displayTitle || '').toLowerCase().includes(filter) ||
-          (s.preview || '').toLowerCase().includes(filter) ||
+          (s.messageCount ? s.preview || '' : '').toLowerCase().includes(filter) ||
           s.id.toLowerCase().includes(filter),
       )
     : list;
@@ -87,7 +131,9 @@ export function renderSessionList() {
     const item = document.createElement('div');
     item.className = `session-item ${isActive ? 'active' : ''}`;
 
-    const dotsHtml = (s.participants || [])
+    const activity = activityLabels[s.activity];
+    const dotIds = s.participants?.length ? s.participants : (s.memberIds || []);
+    const dotsHtml = dotIds
       .map((pid) => `<span class="session-dot" style="background:${getNodeColor(pid)}"></span>`)
       .join('');
 
@@ -134,23 +180,30 @@ export function renderSessionList() {
     }
 
     item.innerHTML = `
-      <div class="session-item-top">
+      <div class="session-item-top"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>
         <div class="session-item-title"></div>
         <div class="session-item-actions">
-          <button type="button" class="sess-act-btn" data-act="copy-id" title="复制 Session ID">⧉</button>
-          <button type="button" class="sess-act-btn" data-act="rename" title="重命名">✎</button>
-          <button type="button" class="sess-act-btn danger" data-act="delete" title="删除">×</button>
+          <button type="button" class="sess-act-btn" data-act="copy-id" title="复制 Session ID"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
+          <button type="button" class="sess-act-btn" data-act="rename" title="重命名"><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg></button>
+          <button type="button" class="sess-act-btn danger" data-act="delete" title="删除"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></button>
         </div>
       </div>
       <div class="session-item-preview"></div>
       <div class="session-item-meta">
-        <span class="session-dots">${dotsHtml}</span>
-        <span>${s.messageCount || 0}条 · ${formatCompactSessionTime(s.updatedAt)}</span>
+        ${activity ? `<span class="session-activity ${s.activity}">${activity}</span>` : `<span class="session-dots">${dotsHtml}</span>`}
+        <span>${s.forkedFrom ? `⑂ #${String(s.forkedFrom.seq).padStart(3, '0')} · ` : ''}${s.messageCount || 0}条 · ${formatCompactSessionTime(s.updatedAt)}</span>
       </div>
     `;
+    item.tabIndex = 0;
+    item.addEventListener('keydown', (event) => {
+      if (event.target === item && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault();
+        item.click();
+      }
+    });
     item.title = `Session ID: ${s.id}`;
     item.querySelector('.session-item-title').textContent = s.displayTitle || '新讨论室';
-    item.querySelector('.session-item-preview').textContent = s.preview || '尚无对话内容';
+    item.querySelector('.session-item-preview').textContent = s.messageCount ? s.preview || '' : '';
 
     item.addEventListener('click', async (e) => {
       const actBtn = e.target.closest('[data-act]');
@@ -163,6 +216,8 @@ export function renderSessionList() {
           state.renamingSessionId = s.id;
           renderSessionList();
         } else if (act === 'delete') {
+          const busy = s.activity === 'running' || s.activity === 'waiting' || (isActive && state.isBusy);
+          if (busy && !window.confirm('删除此会话将中止其中的任务并删除记录。确定删除吗？')) return;
           try {
             await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
           } catch (err) {
@@ -171,9 +226,10 @@ export function renderSessionList() {
         }
         return;
       }
-      if (s.id === state.sessionId) return;
+      if (s.id === state.sessionId) return closeMobileSessions();
       try {
         await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/load`, { method: 'POST' });
+        closeMobileSessions();
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -183,10 +239,42 @@ export function renderSessionList() {
   }
 }
 
+function scrollMembers(event) {
+  // Keep native trackpad, Shift+wheel and zoom gestures intact.
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.deltaX || !event.deltaY) return;
+  const list = event.currentTarget;
+  const end = list.scrollWidth - list.clientWidth;
+  if (end <= 0 || (event.deltaY < 0 ? list.scrollLeft <= 0 : list.scrollLeft >= end)) return;
+  const unit = event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? list.clientWidth
+    : event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 24 : 1;
+  event.preventDefault();
+  list.scrollLeft += event.deltaY * unit;
+}
+
+function updateMemberEdges() {
+  const list = el.nodePills;
+  list.classList.toggle('more-left', list.scrollLeft > 0);
+  list.classList.toggle('more-right', list.scrollLeft + list.clientWidth < list.scrollWidth - 1);
+}
+
 export function renderNodesAndInspector() {
   if (!state.config) return;
-  const agents = state.config.agents || [];
-  el.nodePills.innerHTML = '';
+  const allAgents = state.config.agents || [];
+  const agents = getRoomAgents();
+  el.agentCount.textContent = String(allAgents.length);
+  el.doctorResults.replaceChildren();
+  if (!el.presetsPopulated && state.presets?.length) {
+    for (const preset of state.presets) el.cfgPreset.add(new Option(preset.name, preset.id));
+    el.presetsPopulated = true;
+  }
+  el.cfgFallback.value = state.config.fallbackTarget;
+  if (!el.cfgHops.matches(':active')) {
+    el.cfgHops.value = String(state.config.maxAutoHops);
+    el.cfgHopsVal.textContent = el.cfgHops.value;
+  }
+  const memberOffset = el.nodePills.scrollLeft;
+  const members = document.createDocumentFragment();
+  const synth = el.rtSynth.value;
   el.rtSynth.innerHTML = '';
   if (el.inspAgentRoles) el.inspAgentRoles.innerHTML = '';
 
@@ -196,16 +284,14 @@ export function renderNodesAndInspector() {
     const activeTurn = state.activeTurns.get(agent.id);
     const doctor = state.doctorById.get(agent.id);
 
-    const ledClass = !agent.enabled
-      ? 'led-off'
-      : activeTurn
-        ? 'led-amber led-pulse'
-        : doctor && !doctor.ok
-          ? 'led-red'
-          : 'led-green';
+    const ledClass = activeTurn
+      ? 'led-amber led-pulse'
+      : doctor && !doctor.ok
+        ? 'led-red'
+        : 'led-green';
 
     const pill = document.createElement('div');
-    pill.className = `node-pill ${agent.enabled ? '' : 'muted'} ${activeTurn ? 'running' : ''}`;
+    pill.className = `node-pill ${activeTurn ? 'running' : ''}`;
     pill.dataset.agentId = agent.id;
     pill.style.setProperty('--node-color', color);
     const docTag = doctor ? (doctor.ok ? `(${doctor.version || 'ready'})` : '(离线)') : '';
@@ -213,71 +299,89 @@ export function renderNodesAndInspector() {
     const effOptions = state.effortOptionsByAdapter?.[agent.adapter] || ['auto'];
     const showEffortBadge = effOptions.length > 1;
     const shiftHint = visual.colorAutoShifted ? `\n[色彩避让] 与「${visual.conflictWithName}」配置同色，已自动区分显示` : '';
-    pill.title = `${agent.name} ${docTag} ${agent.model ? `[${agent.model}] ` : ''}— 左键启停 · 右键编辑助手\n${agent.role}${shiftHint}${doctor?.detail ? `\n${doctor.detail}` : ''}`;
+    pill.title = `${agent.name} ${docTag} ${agent.model ? `[${agent.model}] ` : ''}— 单击 @ 提及 · 右键配置智能体\n${agent.role || ''}${shiftHint}${doctor?.detail ? `\n${doctor.detail}` : ''}`;
 
-    const avatarSpan = agent.avatar ? `<span class="pill-avatar">${escapeAttr(agent.avatar)}</span>` : '';
     const effortHtml = showEffortBadge
-      ? `<button type="button" class="pill-effort ${effort === 'auto' ? 'is-auto' : ''}" title="点击随时调整思考强度">${escapeAttr(effort)}</button>`
+      ? `<button type="button" class="pill-effort ${effort === 'auto' ? 'is-auto' : ''}" title="调整思考强度 · ${escapeAttr(effort)}">${effort === 'auto' ? '<svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>' : escapeAttr(effort)}</button>`
       : '';
-    pill.innerHTML = `<span class="led ${ledClass}"></span>${avatarSpan}<span>${escapeAttr(agent.name)}</span>${effortHtml}`;
+    pill.innerHTML = `<button type="button" class="node-toggle"><span class="led ${ledClass}"></span><span>${escapeAttr(agent.name)}</span></button>${effortHtml}`;
 
-    pill.addEventListener('click', async (e) => {
+    pill.addEventListener('click', (e) => {
       if (e.target.closest('.pill-effort')) {
         e.stopPropagation();
         hooks.openEffortPopover(agent);
         return;
       }
-      try {
-        await apiFetch(`/api/agents/${encodeURIComponent(agent.id)}/toggle`, { method: 'POST' });
-      } catch (err) {
-        toast(err.message, 'error');
-      }
+      hooks.insertIntoComposer(visual.handle, { focus: true });
     });
     pill.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       void hooks.openNodeStudio(agent.id);
     });
-    el.nodePills.appendChild(pill);
+    members.appendChild(pill);
 
-    if (agent.enabled) {
-      const opt = document.createElement('option');
-      opt.value = agent.id;
-      opt.textContent = `综合: ${agent.name}`;
-      el.rtSynth.appendChild(opt);
-    }
+    const opt = document.createElement('option');
+    opt.value = agent.id;
+    opt.textContent = `综合: ${agent.name}`;
+    el.rtSynth.appendChild(opt);
 
     if (el.inspAgentRoles) {
       const row = document.createElement('div');
       row.className = 'insp-role-row';
       row.dataset.agentId = agent.id;
       row.style.setProperty('--node-color', color);
-      row.title = '点击编辑此节点的 CLI / API 接入配置';
+      row.innerHTML = `<button type="button" class="role-edit">
+        <span class="role-name"><strong>${escapeAttr(agent.name)}</strong><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg></span>
+        <span class="role-description">${escapeAttr(agent.role || '未填写角色描述')}</span></button>`;
+      const edit = row.querySelector('.role-edit');
+      edit.title = agent.role || '编辑角色';
+      edit.setAttribute('aria-label', '编辑角色 · ' + agent.name);
+      edit.addEventListener('click', () => void hooks.openNodeStudio(agent.id, true));
+      el.inspAgentRoles.appendChild(row);
+
+      const check = document.createElement('div');
+      check.className = 'doctor-row';
+      const status = !doctor ? '未检查' : doctor.ok ? '可用' : '异常';
+      const detail = doctor && !doctor.ok ? doctor.error || doctor.detail : '';
       const codexCaps = doctor?.codexCapabilities;
       const showTrustGuide = codexCaps?.hookStatus === 'untrusted' && codexCaps?.projectTrustState !== 'untrusted';
       const trustHintHtml = showTrustGuide
-        ? `<div class="insp-trust-hint"><span>🔓 目录未信任：已自动回退收尾接力</span><button type="button" class="insp-trust-btn" title="复制一次性授权命令到剪贴板">复制授权命令</button></div>`
+        ? `<div class="insp-trust-hint"><span>已改为回合结束后接力</span><button type="button" class="insp-trust-btn" title="复制一次性授权命令到剪贴板">复制授权命令</button></div>`
         : '';
-      row.innerHTML = `<strong>${escapeAttr(agent.name)}</strong><span>${escapeAttr(agent.role)}</span>${trustHintHtml}`;
-      row.querySelector('.insp-trust-btn')?.addEventListener('click', (e) => {
+      check.innerHTML = `<div><span>${escapeAttr(agent.name)}</span><span class="health ${doctor && !doctor.ok ? 'error' : ''}">${status}</span></div>
+        ${detail ? `<p class="insp-help">${escapeAttr(detail)}</p>` : ''}${trustHintHtml}`;
+      el.doctorResults.appendChild(check);
+      check.querySelector('.insp-trust-btn')?.addEventListener('click', (e) => {
         e.stopPropagation();
         const cmd = `codex exec --trust --skip-git-repo-check "ok"`;
-        void copyToClipboard(cmd, '已复制授权命令，请在当前工作区终端运行一次后点「CLI 自检」刷新');
+        void copyToClipboard(cmd, '已复制授权命令，请在当前工作区终端运行一次后点「重新检查」刷新');
       });
-      row.addEventListener('click', () => void hooks.openNodeStudio(agent.id));
-      el.inspAgentRoles.appendChild(row);
     }
   }
+  if (synth && agents.some(a => a.id === synth)) el.rtSynth.value = synth;
+  if (!agents.length) {
+    el.doctorResults.textContent = allAgents.length
+      ? '当前讨论室未加入成员，点击输入框「编辑智能体」勾选后可查看。'
+      : '添加智能体后可检查连接。';
+    el.inspAgentRoles.textContent = allAgents.length
+      ? '当前讨论室未加入成员，可在输入框旁「编辑智能体」选择加入。'
+      : '从左下角「智能体管理」添加智能体开始。';
+  }
+  el.nodePills.replaceChildren(members);
+  el.nodePills.scrollLeft = memberOffset;
+  updateMemberEdges();
 }
 
 export function renderDecisionLedger() {
   if (!el.inspLedger) return;
   const ledger = state.decisionLedger;
+  el.btnPromoteLedger?.classList.toggle('hidden', !ledger);
   el.btnPinLedger?.classList.toggle('hidden', !ledger);
   el.btnClearLedger?.classList.toggle('hidden', !ledger);
 
   if (!ledger) {
     el.inspLedger.innerHTML =
-      '<div class="log-empty">执行 /roundtable 或 /summarize 后自动沉淀共识、分歧与推翻条件。</div>';
+      '<div class="log-empty">圆桌讨论或总结后，这里会列出共识、分歧和行动项。</div>';
     return;
   }
 
@@ -306,7 +410,83 @@ export function renderDecisionLedger() {
   `;
 }
 
+export function renderProjectMemory() {
+  if (!el.inspMemory) return;
+  const pm = state.projectMemory || { content: '', enabled: true, truncated: false };
+  if (el.chkProjectMemory) {
+    el.chkProjectMemory.checked = pm.enabled !== false;
+  }
+  el.btnEditMemory.classList.toggle('hidden', state.memoryEditing || pm.truncated);
+  el.btnPromoteLedger.disabled = state.memoryEditing;
+  el.btnPromoteLedger.title = state.memoryEditing ? '请先保存或取消记忆编辑' : '写入项目记忆，供其他会话使用';
+  if (state.memoryEditing) {
+    el.inspMemory.classList.add('hidden');
+    el.memoryEditor?.classList.remove('hidden');
+    return;
+  }
+  el.inspMemory.classList.remove('hidden');
+  el.memoryEditor?.classList.add('hidden');
+  const text = (pm.content || '').trim();
+  if (!text) {
+    el.inspMemory.innerHTML =
+      '<div class="log-empty">还没有项目记忆。可以写入长期约定，或从讨论结论中保存。</div>';
+    return;
+  }
+  el.inspMemory.innerHTML = `<pre class="memory-preview">${escapeAttr(text)}</pre>${
+    pm.truncated ? '<div class="memory-trunc-note">仅显示部分内容。请在 .brainstormic/memory.md 中编辑完整记忆。</div>' : ''
+  }`;
+}
+
+export function renderVerifiers() {
+  const verifiers = state.verifiers || [];
+  if (el.rtVerifier) {
+    const prev = el.rtVerifier.value;
+    const autoDefault = verifiers.find((v) => v.autoInRoundtable)?.id || 'none';
+    el.rtVerifier.innerHTML = `<option value="none">证据锚定: 关闭</option>`;
+    for (const v of verifiers) {
+      const opt = document.createElement('option');
+      opt.value = v.id;
+      opt.textContent = `证据: ${v.name}`;
+      el.rtVerifier.appendChild(opt);
+    }
+    const targetVal = prev && [...el.rtVerifier.options].some((o) => o.value === prev) ? prev : autoDefault;
+    el.rtVerifier.value = targetVal;
+  }
+
+  if (!el.inspVerifiers) return;
+  if (verifiers.length === 0) {
+    el.inspVerifiers.innerHTML = '<div class="log-empty">当前项目没有可运行的验证命令。</div>';
+    return;
+  }
+  const busy = state.isBusy || state.activeTurns.size > 0;
+  el.inspVerifiers.innerHTML = '';
+  for (const v of verifiers) {
+    const row = document.createElement('div');
+    row.className = 'verifier-row';
+    row.innerHTML = `
+      <div class="verifier-meta">
+        <div class="verifier-name">${escapeAttr(v.name)} <span class="verifier-tag">${v.source === 'config' ? '配置' : '自动'}</span></div>
+        <div class="verifier-cmd">${escapeAttr(v.command)}</div>
+      </div>
+      <button type="button" class="btn-util-act verifier-run-btn" ${busy ? 'disabled' : ''} title="运行命令并在会话中显示结果">运行</button>
+    `;
+    row.querySelector('.verifier-run-btn')?.addEventListener('click', async () => {
+      try {
+        await apiFetch('/api/verify', {
+          method: 'POST',
+          body: JSON.stringify({ verifierId: v.id }),
+        });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+    el.inspVerifiers.appendChild(row);
+  }
+}
+
 export async function runDoctorCheck(silent = false) {
+  el.btnDoctor.disabled = true;
+  el.btnDoctor.textContent = '检查中…';
   try {
     const data = await apiFetch('/api/doctor');
     for (const r of data.reports || []) {
@@ -315,33 +495,80 @@ export async function runDoctorCheck(silent = false) {
     renderNodesAndInspector();
     if (!silent) {
       const okCount = (data.reports || []).filter((r) => r.health.ok).length;
-      toast(`CLI 自检完成：${okCount}/${data.reports.length} 个本地节点可用`);
+      toast(`检查完成，${okCount}/${data.reports.length} 个智能体可用`);
     }
   } catch (err) {
     if (!silent) toast(`自检失败：${err.message}`, 'error');
+  } finally {
+    el.btnDoctor.disabled = false;
+    el.btnDoctor.textContent = '重新检查';
   }
 }
 
+export function openRolePresets() {
+  setInspectorOpen(true);
+  document.getElementById('tab-rules').click();
+  el.cfgPreset.focus();
+}
+
+function bindInspectorTabs() {
+  const tabs = [...document.querySelectorAll('.inspector-tabs [role="tab"]')];
+  function select(tab) {
+    for (const item of tabs) {
+      const active = item === tab;
+      item.tabIndex = active ? 0 : -1;
+      item.setAttribute('aria-selected', String(active));
+      document.getElementById(item.getAttribute('aria-controls')).hidden = !active;
+    }
+    tab.focus();
+  }
+  tabs.forEach((tab, i) => {
+    tab.addEventListener('click', () => select(tab));
+    tab.addEventListener('keydown', event => {
+      const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      select(tabs[(next + tabs.length) % tabs.length]);
+    });
+  });
+
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.isComposing || el.gitDialog?.open || state.studioOpen || state.activePopover ||
+        state.tokenPopoverOpen || state.searchOpen || state.rightPanelMode !== 'inspector') return;
+    if (document.getElementById('inspector-rail').contains(event.target) || window.innerWidth <= 960) {
+      el.btnCloseInspector.click();
+    }
+  });
+}
+
+export function clearTelemetry() {
+  el.telemetryLog.innerHTML = '<div class="log-empty">本次查看期间的接力和执行记录会显示在这里。</div>';
+}
+
 export function bindInspectorEvents() {
+  bindInspectorTabs();
+  el.nodePills.addEventListener('wheel', scrollMembers, { passive: false });
+  el.nodePills.addEventListener('scroll', updateMemberEdges);
+  new ResizeObserver(updateMemberEdges).observe(el.nodePills);
+
   el.btnToggleLeft?.addEventListener('click', () => {
     const willOpen = el.workspace.classList.contains('left-collapsed');
     if (willOpen && typeof window !== 'undefined' && window.innerWidth <= 960) {
-      el.workspace.classList.add('right-collapsed');
-      el.btnToggleRight?.classList.remove('active');
+      setRightPanelMode('closed', { persistDesktop: false });
     }
     const collapsed = el.workspace.classList.toggle('left-collapsed');
     el.btnToggleLeft.classList.toggle('active', !collapsed);
-    localStorage.setItem('bs.leftCollapsed', collapsed ? '1' : '0');
+    if (window.innerWidth > 960) localStorage.setItem('bs.leftCollapsed', collapsed ? '1' : '0');
     syncDrawerBackdrop();
   });
 
   el.drawerBackdrop?.addEventListener('click', () => {
-    el.workspace.classList.add('left-collapsed', 'right-collapsed');
+    el.workspace.classList.add('left-collapsed');
     el.btnToggleLeft?.classList.remove('active');
-    el.btnToggleRight?.classList.remove('active');
-    syncDrawerBackdrop();
+    setRightPanelMode('closed', { persistDesktop: false });
   });
 
+  window.matchMedia('(max-width: 960px)').addEventListener('change', restoreLayout);
   window.addEventListener('resize', () => {
     syncDrawerBackdrop();
     minimap.scheduleRefresh();
@@ -356,17 +583,161 @@ export function bindInspectorEvents() {
   });
 
   el.btnToggleRight?.addEventListener('click', () => {
-    const currentlyClosed = el.workspace.classList.contains('right-collapsed');
-    setInspectorOpen(currentlyClosed);
+    const currentlyInspector = state.rightPanelMode === 'inspector';
+    setRightPanelMode(currentlyInspector ? 'closed' : 'inspector');
+    if (!currentlyInspector) document.querySelector('.inspector-tabs [aria-selected="true"]').focus({ preventScroll: true });
   });
-  el.btnCloseInspector?.addEventListener('click', () => setInspectorOpen(false));
+  el.btnCloseInspector.addEventListener('click', () => {
+    setInspectorOpen(false);
+    el.btnToggleRight.focus();
+  });
 
-  el.btnNewSession.addEventListener('click', async () => {
+  const closeNewSessionPopover = (restoreFocus = false) => {
+    if (!el.newSessionPopover) return;
+    el.newSessionPopover.classList.add('hidden');
+    el.btnNewSession?.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) el.btnNewSession?.focus();
+  };
+
+  const createSessionWithMembers = async (memberIds) => {
     try {
-      await apiFetch('/api/sessions/new', { method: 'POST' });
+      state.lastNewSessionMemberIds = [...memberIds];
+      try {
+        localStorage.setItem('bs.lastRoomMembers', JSON.stringify(memberIds));
+      } catch {
+        // ignore
+      }
+      await apiFetch('/api/sessions/new', {
+        method: 'POST',
+        body: JSON.stringify({ memberIds }),
+      });
+      closeNewSessionPopover(false);
+      closeMobileSessions();
       toast('已开启新讨论室');
+      requestAnimationFrame(() => el.msgInput?.focus({ preventScroll: true }));
     } catch (err) {
       toast(err.message, 'error');
+    }
+  };
+
+  const openNewSessionPopover = () => {
+    const allAgents = state.config?.agents || [];
+    if (allAgents.length === 0) {
+      void createSessionWithMembers([]);
+      return;
+    }
+    if (!el.newSessionPopover) {
+      void createSessionWithMembers(allAgents.filter((a) => a.enabled).map((a) => a.id));
+      return;
+    }
+
+    const validIds = new Set(allAgents.map((a) => a.id));
+    const saved = Array.isArray(state.lastNewSessionMemberIds)
+      ? state.lastNewSessionMemberIds.filter((id) => validIds.has(id))
+      : null;
+    const defaultIds =
+      saved !== null
+        ? saved
+        : allAgents.filter((a) => a.enabled).map((a) => a.id);
+    const selected = new Set(defaultIds);
+
+    el.newSessionPopover.innerHTML = `
+      <div class="picker-head">
+        <span class="picker-title">选择带入新讨论室的成员</span>
+        <button type="button" class="mini-link" id="btn-new-room-toggle-all"></button>
+      </div>
+      <div class="picker-list" id="new-room-picker-list"></div>
+      <div class="picker-foot">
+        <button type="button" class="mini-link" id="btn-cancel-new-session">取消</button>
+        <button type="button" class="picker-btn-primary" id="btn-confirm-new-session"></button>
+      </div>
+    `;
+
+    const listEl = el.newSessionPopover.querySelector('#new-room-picker-list');
+    const toggleAllBtn = el.newSessionPopover.querySelector('#btn-new-room-toggle-all');
+    const confirmBtn = el.newSessionPopover.querySelector('#btn-confirm-new-session');
+    const cancelBtn = el.newSessionPopover.querySelector('#btn-cancel-new-session');
+
+    const syncControls = () => {
+      const allChecked = allAgents.length > 0 && selected.size === allAgents.length;
+      toggleAllBtn.textContent = allChecked ? '清空' : '全选';
+      confirmBtn.textContent = selected.size > 0 ? `创建 (${selected.size})` : '创建空白室';
+    };
+
+    for (const agent of allAgents) {
+      const visual = resolveAgentVisual(agent.id);
+      const row = document.createElement('label');
+      row.className = 'picker-row';
+      row.innerHTML = `
+        <input type="checkbox" value="${escapeAttr(agent.id)}" ${selected.has(agent.id) ? 'checked' : ''} />
+        <span class="led led-green" style="background:${visual.color};flex:none"></span>
+        <span class="picker-row-main">
+          <span class="picker-row-name">${escapeAttr(visual.name)}</span>
+          <span class="picker-row-meta">${escapeAttr(agent.model || agent.adapter)}</span>
+        </span>
+      `;
+      const cb = row.querySelector('input');
+      cb.addEventListener('change', () => {
+        if (cb.checked) selected.add(agent.id);
+        else selected.delete(agent.id);
+        syncControls();
+      });
+      listEl.appendChild(row);
+    }
+
+    toggleAllBtn.addEventListener('click', () => {
+      const selectAll = selected.size < allAgents.length;
+      selected.clear();
+      if (selectAll) {
+        for (const a of allAgents) selected.add(a.id);
+      }
+      listEl.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        cb.checked = selected.has(cb.value);
+      });
+      syncControls();
+    });
+    cancelBtn.addEventListener('click', () => closeNewSessionPopover(true));
+    confirmBtn.addEventListener('click', () => {
+      const ordered = allAgents.map((a) => a.id).filter((id) => selected.has(id));
+      void createSessionWithMembers(ordered);
+    });
+
+    el.newSessionPopover.onkeydown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeNewSessionPopover(true);
+      } else if (e.key === 'Enter' && e.target?.tagName !== 'BUTTON') {
+        e.preventDefault();
+        const ordered = allAgents.map((a) => a.id).filter((id) => selected.has(id));
+        void createSessionWithMembers(ordered);
+      }
+    };
+
+    syncControls();
+    el.newSessionPopover.classList.remove('hidden');
+    el.btnNewSession?.setAttribute('aria-expanded', 'true');
+    requestAnimationFrame(() => confirmBtn.focus());
+  };
+
+  el.btnNewSession.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (el.newSessionPopover && !el.newSessionPopover.classList.contains('hidden')) {
+      closeNewSessionPopover(false);
+    } else {
+      openNewSessionPopover();
+    }
+  });
+
+  document.addEventListener('click', (e) => {
+    if (
+      el.newSessionPopover &&
+      !el.newSessionPopover.classList.contains('hidden') &&
+      !el.newSessionPopover.contains(e.target) &&
+      !el.btnNewSession.contains(e.target)
+    ) {
+      closeNewSessionPopover(false);
     }
   });
 
@@ -385,20 +756,36 @@ export function bindInspectorEvents() {
     if (el.workspace.classList.contains('left-collapsed')) {
       el.workspace.classList.remove('left-collapsed');
       el.btnToggleLeft.classList.add('active');
-      localStorage.setItem('bs.leftCollapsed', '0');
+      if (window.innerWidth > 960) localStorage.setItem('bs.leftCollapsed', '0');
+      else setInspectorOpen(false);
     }
     state.renamingSessionId = state.sessionId;
     renderSessionList();
   });
 
-  el.cfgPreset?.addEventListener('change', async () => {
+  function resetPreset() {
+    el.cfgPreset.value = '';
+    if (el.presetPreview.contains(document.activeElement)) el.cfgPreset.focus();
+    el.presetPreview.classList.add('hidden');
+  }
+  el.cfgPreset.addEventListener('change', () => {
+    const preset = state.presets.find(p => p.id === el.cfgPreset.value);
+    el.presetPreview.classList.toggle('hidden', !preset);
+    el.presetDescription.textContent = preset?.description || '';
+  });
+  el.btnCancelPreset.addEventListener('click', resetPreset);
+  el.btnApplyPreset.addEventListener('click', async () => {
+    const presetId = el.cfgPreset.value;
+    if (!presetId) return;
+    el.btnApplyPreset.disabled = true;
+    el.cfgPreset.disabled = el.btnCancelPreset.disabled = true;
     try {
-      await apiFetch('/api/config', {
-        method: 'PATCH',
-        body: JSON.stringify({ presetId: el.cfgPreset.value }),
-      });
+      await apiFetch('/api/config', { method: 'PATCH', body: JSON.stringify({ presetId }) });
+      resetPreset();
     } catch (err) {
       toast(err.message, 'error');
+    } finally {
+      el.cfgPreset.disabled = el.btnCancelPreset.disabled = el.btnApplyPreset.disabled = false;
     }
   });
 
@@ -408,7 +795,9 @@ export function bindInspectorEvents() {
         method: 'PATCH',
         body: JSON.stringify({ fallbackTarget: el.cfgFallback.value }),
       });
+      toast('已保存默认回复成员');
     } catch (err) {
+      el.cfgFallback.value = state.config.fallbackTarget;
       toast(err.message, 'error');
     }
   });
@@ -422,23 +811,79 @@ export function bindInspectorEvents() {
         method: 'PATCH',
         body: JSON.stringify({ maxAutoHops: Number(el.cfgHops.value) }),
       });
+      toast('已保存接力次数');
     } catch (err) {
+      el.cfgHops.value = String(state.config.maxAutoHops);
+      el.cfgHopsVal.textContent = el.cfgHops.value;
       toast(err.message, 'error');
     }
   });
 
   el.btnDoctor.addEventListener('click', () => void runDoctorCheck(false));
   el.btnExport.addEventListener('click', () => {
-    window.location.href = '/api/export';
+    window.location.href = '/api/export?' + viewParams();
   });
-  el.btnClearLog.addEventListener('click', () => {
-    el.telemetryLog.innerHTML = '<div class="log-empty">等待传球与阶段事件...</div>';
+  el.btnClearLog.addEventListener('click', clearTelemetry);
+
+  el.btnPromoteLedger?.addEventListener('click', async () => {
+    try {
+      const res = await apiFetch('/api/memory/promote', { method: 'POST', body: '{}' });
+      toast(
+        res.addedCount > 0
+          ? `已沉淀 ${res.addedCount} 条决策到 .brainstormic/memory.md`
+          : '账本条目已在项目记忆中，无需重复写入',
+      );
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  el.chkProjectMemory?.addEventListener('change', async () => {
+    const nextEnabled = Boolean(el.chkProjectMemory.checked);
+    try {
+      await apiFetch('/api/memory/toggle', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+    } catch (err) {
+      el.chkProjectMemory.checked = !nextEnabled;
+      toast(err.message, 'error');
+    }
+  });
+
+  el.btnEditMemory?.addEventListener('click', () => {
+    state.memoryEditing = true;
+    if (el.memoryTextarea) {
+      el.memoryTextarea.value = state.projectMemory?.content || '';
+    }
+    renderProjectMemory();
+    el.memoryTextarea?.focus();
+  });
+
+  el.btnCancelMemory?.addEventListener('click', () => {
+    state.memoryEditing = false;
+    renderProjectMemory();
+  });
+
+  el.btnSaveMemory?.addEventListener('click', async () => {
+    const content = el.memoryTextarea?.value ?? '';
+    try {
+      await apiFetch('/api/memory', {
+        method: 'PUT',
+        body: JSON.stringify({ content }),
+      });
+      state.memoryEditing = false;
+      renderProjectMemory();
+      toast('已保存项目级长期记忆 (.brainstormic/memory.md)');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   });
 
   el.btnPinLedger?.addEventListener('click', async () => {
     try {
       await apiFetch('/api/ledger/pin', { method: 'POST', body: JSON.stringify({}) });
-      toast('已将结构化决策账本钉入讨论背景');
+      toast('已将讨论结论钉入讨论背景');
     } catch (err) {
       toast(err.message, 'error');
     }
@@ -447,7 +892,7 @@ export function bindInspectorEvents() {
   el.btnClearLedger?.addEventListener('click', async () => {
     try {
       await apiFetch('/api/ledger', { method: 'DELETE' });
-      toast('已清空当前决策账本');
+      toast('已清空当前讨论结论');
     } catch (err) {
       toast(err.message, 'error');
     }

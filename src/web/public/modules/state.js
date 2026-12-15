@@ -2,26 +2,18 @@ import { resolveAgentVisual, SWATCH_COLORS } from './visuals.js';
 
 export { SWATCH_COLORS };
 
-export const NODE_COLORS = {
-  claude: '#22d3ee',
-  codex: '#34d399',
-  gemini: '#a78bfa',
-  agy: '#fbbf24',
-  user: '#f97316',
-  system: '#94a3b8',
-};
-
 export const COMMAND_ITEMS = [
   { id: 'rt', cmd: '/rt', title: '圆桌脑暴 (RT-3)', desc: '全员盲发防锚定 → 交叉质询 → 扇入综合', tag: 'PROTOCOL' },
   { id: 'vote', cmd: '/vote', title: '独立投票 (VOTE)', desc: '各模型独立论证并自动计票表决', tag: 'PROTOCOL' },
   { id: 'sum', cmd: '/sum', title: '一键提炼总结', desc: '梳理当前讨论的共识、分歧与下一步', tag: 'ACTION' },
-  { id: 'nodes', cmd: '/nodes', title: '接入 / 管理 CLI 与 API', desc: '手动新增、编辑、测试本地 CLI 或 HTTP API 模型', tag: 'CONNECT' },
+  { id: 'compact', cmd: '/compact', title: '非破坏性里程碑压缩', desc: '折叠早期上下文为结构化摘要，保留全部原始记录与分叉', tag: 'CONTEXT' },
+  { id: 'verify', cmd: '/verify', title: '运行客观验证器', desc: '执行 typecheck/test 等白名单验证并锚定讨论证据', tag: 'VERIFY' },
+  { id: 'git', cmd: '/git', title: 'Git 审查与本地提交', desc: '查看仓库变更、本轮快照、引用差异并提交暂存区', tag: 'GIT' },
+  { id: 'nodes', cmd: '/nodes', title: '智能体管理', desc: '添加智能体、编辑角色或测试连接', tag: 'CONNECT' },
   { id: 'brief', cmd: '/brief', title: '钉住背景 / 硬约束', desc: '置顶注入每轮上下文，长对话永不截断', tag: 'CONTEXT' },
-  { id: 'preset', cmd: '/preset', title: '切换小队角色预设', desc: '架构评审 / 红蓝对抗 / 产品发散 / 均衡', tag: 'TEAM' },
+  { id: 'preset', cmd: '/preset', title: '选择角色预设', desc: '架构评审 / 红蓝对抗 / 产品发散 / 均衡', tag: 'TEAM' },
   { id: 'perm', cmd: '/perm', title: '切换执行权限档位', desc: '只读 / 编辑文件 / 全自动放行命令', tag: 'SAFETY' },
 ];
-
-export const AVATAR_PRESETS = ['🐱', '🦊', '🦉', '🐺', '🦁', '🐋', '🤖', '⚡', '🧠', '🔬', '🛡️', '🎯'];
 
 export const EFFORT_LABELS = {
   auto: '自动 (默认)',
@@ -45,9 +37,9 @@ export const API_QUICK_PRESETS = [
 ];
 
 export const PERM_META = {
-  'read-only': { label: '🔒 只读', title: 'READ-ONLY', desc: '读文件 + 只读 Git 查询（安全默认）', cls: '' },
-  edit: { label: '✎ 改文件', title: 'EDIT FILES', desc: '读写文件 + 只读 Git 查询（拦截任意 Shell）', cls: 'perm-edit' },
-  full: { label: '⚡ 全自动', title: 'FULL AUTO', desc: '全放行：文件编辑 + Shell/Git 命令 + Skill', cls: 'perm-full' },
+  'read-only': { label: '只读', title: 'READ-ONLY', desc: '读文件 + 只读 Git 查询（安全默认）', cls: '' },
+  edit: { label: '改文件', title: 'EDIT FILES', desc: '读写文件 + 只读 Git 查询（拦截任意 Shell）', cls: 'perm-edit' },
+  full: { label: '全自动', title: 'FULL AUTO', desc: '全放行：文件编辑 + Shell/Git 命令 + Skill', cls: 'perm-full' },
 };
 
 export const state = {
@@ -55,14 +47,32 @@ export const state = {
   sessionTitle: '新讨论室',
   cwd: '',
   isBusy: false,
+  backgroundSessions: false,
+  waitingForWorkspace: false,
   activeProtocol: null,
   pinnedBrief: '',
+  verifiers: [],
+  compaction: null,
+  projectMemory: { content: '', enabled: true, truncated: false, path: '' },
+  memoryEditing: false,
   decisionLedger: null,
   totalTokens: 0,
   tokenBreakdown: [],
   tokenPopoverOpen: false,
   presets: [],
   config: null,
+  roomMemberIds: null,
+  hasExplicitMembers: false,
+  lastNewSessionMemberIds: (() => {
+    try {
+      const raw = localStorage.getItem('bs.lastRoomMembers');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : null;
+    } catch {
+      return null;
+    }
+  })(),
   effortOptionsByAdapter: {},
   messages: [],
   sessions: [],
@@ -94,7 +104,7 @@ export const state = {
   // Composer-First states
   composerMode: 'free', // 'free' | 'roundtable' | 'vote'
   voteOptions: ['方案 A', '方案 B'],
-  activePopover: null, // 'mention' | 'command' | 'perm' | 'preset' | 'brief' | 'effort' | null
+  activePopover: null, // 'mention' | 'command' | 'members' | 'perm' | 'brief' | 'effort' | null
   popoverIndex: 0,
   mentionRange: null, // { start, end, query }
   lastWaveAgents: new Set(),
@@ -107,9 +117,26 @@ export const state = {
   studioView: 'gallery', // 'gallery' | 'form'
   studioTab: 'cli', // 'cli' | 'api'
   studioEditingId: null,
-  studioColor: '#22d3ee',
+  studioColor: '',
   studioEffort: 'auto',
   providersCatalog: [],
+
+  // Right rail & Git state
+  rightPanelMode: 'closed', // 'closed' | 'inspector' | 'git'
+  lastInspectorOpen: false,
+  git: {
+    supported: false,
+    status: null,
+    loading: false,
+    error: null,
+    staleNotice: null,
+    lastCommitSuccess: null,
+    tab: 'repo', // 'repo' | 'turn'
+    turnSnapshot: null,
+    activePlan: null,
+    commitDraftBySession: new Map(),
+    busyOp: false,
+  },
 };
 
 export const el = {
@@ -118,6 +145,27 @@ export const el = {
   btnToggleLeft: document.getElementById('btn-toggle-left'),
   btnToggleRight: document.getElementById('btn-toggle-right'),
   btnCloseInspector: document.getElementById('btn-close-inspector'),
+  btnToggleGit: document.getElementById('btn-toggle-git'),
+  gitBranchName: document.getElementById('git-branch-name'),
+  gitBranchCount: document.getElementById('git-branch-count'),
+  gitRail: document.getElementById('git-rail'),
+  btnGitRefresh: document.getElementById('btn-git-refresh'),
+  btnCloseGit: document.getElementById('btn-close-git'),
+  gitRailBranchName: document.getElementById('git-rail-branch-name'),
+  gitRailUpstream: document.getElementById('git-rail-upstream'),
+  gitRailScope: document.getElementById('git-rail-scope'),
+  gitTabRepo: document.getElementById('git-tab-repo'),
+  gitTabTurn: document.getElementById('git-tab-turn'),
+  gitBannerArea: document.getElementById('git-banner-area'),
+  gitFilesList: document.getElementById('git-files-list'),
+  gitFootHint: document.getElementById('git-foot-hint'),
+  btnGitPrimary: document.getElementById('btn-git-primary'),
+  gitDialog: document.getElementById('git-dialog'),
+  gitDialogTitle: document.getElementById('git-dialog-title'),
+  gitDialogContext: document.getElementById('git-dialog-context'),
+  btnGitDialogClose: document.getElementById('btn-git-dialog-close'),
+  gitDialogBody: document.getElementById('git-dialog-body'),
+  gitDialogFoot: document.getElementById('git-dialog-foot'),
   btnTimelineSearch: document.getElementById('btn-timeline-search'),
   btnSessionTitle: document.getElementById('btn-session-title'),
   btnCopySessionId: document.getElementById('btn-copy-session-id'),
@@ -129,6 +177,7 @@ export const el = {
   tokenPopover: document.getElementById('token-popover'),
   btnExport: document.getElementById('btn-export'),
   btnNewSession: document.getElementById('btn-new-session'),
+  newSessionPopover: document.getElementById('new-session-popover'),
   sessionSearch: document.getElementById('session-search'),
   sessionList: document.getElementById('session-list'),
 
@@ -169,8 +218,9 @@ export const el = {
   composerShell: document.getElementById('composer-shell'),
   mentionPopover: document.getElementById('mention-popover'),
   commandPopover: document.getElementById('command-popover'),
+  membersPopover: document.getElementById('members-popover'),
   permPopover: document.getElementById('perm-popover'),
-  presetPopover: document.getElementById('preset-popover'),
+  verifyPopover: document.getElementById('verify-popover'),
   effortPopover: document.getElementById('effort-popover'),
   briefPopover: document.getElementById('brief-popover'),
   briefInput: document.getElementById('brief-input'),
@@ -182,6 +232,7 @@ export const el = {
   morphRt: document.getElementById('morph-rt'),
   rtRounds: document.getElementById('rt-rounds'),
   rtSynth: document.getElementById('rt-synth'),
+  rtVerifier: document.getElementById('rt-verifier'),
   rtStrict: document.getElementById('rt-strict'),
   morphVote: document.getElementById('morph-vote'),
   voteChips: document.getElementById('vote-chips'),
@@ -190,10 +241,12 @@ export const el = {
   msgInput: document.getElementById('msg-input'),
   nodePills: document.getElementById('node-pills'),
   btnOpenStudio: document.getElementById('btn-open-studio'),
-  btnInspStudio: document.getElementById('btn-insp-studio'),
+  btnManageAgents: document.getElementById('btn-manage-agents'),
+  agentCount: document.getElementById('agent-count'),
   btnCmdTrigger: document.getElementById('btn-cmd-trigger'),
 
   // Node Studio DOM
+  studioMain: document.getElementById('studio-main'),
   studioBackdrop: document.getElementById('studio-backdrop'),
   btnCloseStudio: document.getElementById('btn-close-studio'),
   btnStudioNew: document.getElementById('btn-studio-new'),
@@ -203,8 +256,6 @@ export const el = {
   studioForm: document.getElementById('studio-form'),
   formBannerTitle: document.getElementById('form-banner-title'),
   btnBackGallery: document.getElementById('btn-back-gallery'),
-  fAvatar: document.getElementById('f-avatar'),
-  fAvatarGrid: document.getElementById('f-avatar-grid'),
   fName: document.getElementById('f-name'),
   fAliases: document.getElementById('f-aliases'),
   lockedIdentity: document.getElementById('locked-identity'),
@@ -239,12 +290,26 @@ export const el = {
   btnPrimaryAction: document.getElementById('btn-primary-action'),
 
   // Inspector
+  doctorResults: document.getElementById('doctor-results'),
+  presetPreview: document.getElementById('preset-preview'),
+  presetDescription: document.getElementById('preset-description'),
+  btnApplyPreset: document.getElementById('btn-apply-preset'),
+  btnCancelPreset: document.getElementById('btn-cancel-preset'),
   btnDoctor: document.getElementById('btn-doctor'),
   cfgPreset: document.getElementById('cfg-preset'),
   inspAgentRoles: document.getElementById('insp-agent-roles'),
   inspLedger: document.getElementById('insp-ledger'),
+  btnPromoteLedger: document.getElementById('btn-promote-ledger'),
   btnPinLedger: document.getElementById('btn-pin-ledger'),
   btnClearLedger: document.getElementById('btn-clear-ledger'),
+  chkProjectMemory: document.getElementById('chk-project-memory'),
+  btnEditMemory: document.getElementById('btn-edit-memory'),
+  inspMemory: document.getElementById('insp-memory'),
+  memoryEditor: document.getElementById('memory-editor'),
+  memoryTextarea: document.getElementById('memory-textarea'),
+  btnCancelMemory: document.getElementById('btn-cancel-memory'),
+  btnSaveMemory: document.getElementById('btn-save-memory'),
+  inspVerifiers: document.getElementById('insp-verifiers'),
   cfgFallback: document.getElementById('cfg-fallback'),
   cfgHops: document.getElementById('cfg-hops'),
   cfgHopsVal: document.getElementById('cfg-hops-val'),
@@ -256,11 +321,6 @@ export const el = {
 
 export function getNodeColor(id, fallbackMeta = null) {
   return resolveAgentVisual(id, fallbackMeta).color;
-}
-
-export function getNodeAvatar(id, fallbackMetaAvatar) {
-  if (fallbackMetaAvatar) return fallbackMetaAvatar;
-  return resolveAgentVisual(id).avatar || '';
 }
 
 export function formatTime(ts) {
@@ -334,20 +394,40 @@ export function pushTelemetry(text, kind = '') {
   }
 }
 
+// A fresh id per document keeps duplicate tabs independent, including on HTTP.
+export const viewId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+export function viewParams(sessionId = state.sessionId) {
+  return new URLSearchParams({ view: viewId, session: sessionId });
+}
+
 export async function apiFetch(url, options = {}) {
+  // Static modules can update before an already-running server restarts.
+  if (!state.backgroundSessions && state.isBusy && url.startsWith('/api/sessions/') && options.method === 'POST') {
+    throw new Error('当前服务仍使用旧版会话机制，切换会中止任务。请等任务完成后重启 Web 服务。');
+  }
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Brainstorm-View': viewId,
+      'X-Brainstorm-Session': state.sessionId,
+      ...options.headers,
+    },
   });
   if (!res.ok) {
     let errMsg = `HTTP ${res.status}`;
+    let payload = null;
     try {
       const data = await res.json();
+      payload = data;
       if (data.error) errMsg = data.error;
     } catch {
       // ignore
     }
-    throw new Error(errMsg);
+    const err = new Error(errMsg);
+    err.status = res.status;
+    err.data = payload;
+    throw err;
   }
   const ct = res.headers.get('content-type') || '';
   return ct.includes('application/json') ? res.json() : res.text();
@@ -360,7 +440,34 @@ export function formatTokenCount(n) {
   return String(num);
 }
 
-export function computePendingAgents() {
+export function getRoomAgents() {
   const agents = state.config?.agents || [];
-  return state.pendingTargets.map(id => agents.find(a => a.enabled && a.id === id)).filter(Boolean);
+  if (!Array.isArray(state.roomMemberIds)) {
+    return agents.filter((a) => a.enabled);
+  }
+  const memberSet = new Set(state.roomMemberIds);
+  return agents.filter((a) => memberSet.has(a.id));
+}
+
+export function clipUtf16Safe(str, maxUnits) {
+  const s = String(str || '');
+  if (s.length <= maxUnits) return s;
+  let end = maxUnits;
+  if (end > 0) {
+    const code = s.charCodeAt(end - 1);
+    // Avoid splitting a UTF-16 surrogate pair
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return s.slice(0, Math.max(0, end));
+}
+
+export function isAgentInRoom(agentId) {
+  return getRoomAgents().some((a) => a.id === agentId);
+}
+
+export function computePendingAgents() {
+  const agents = getRoomAgents();
+  return state.pendingTargets.map(id => agents.find(a => a.id === id)).filter(Boolean);
 }

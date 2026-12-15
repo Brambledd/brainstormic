@@ -1,6 +1,6 @@
 ﻿import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,6 +13,7 @@ const agents = ['甲方', '乙方'].map((name, i) => ({
   name,
   aliases: ['@' + name],
   color: '#fbbf24',
+  avatar: '🦊',
   enabled: true,
   adapter: 'custom-cli',
   command: process.execPath,
@@ -32,7 +33,9 @@ const agents = ['甲方', '乙方'].map((name, i) => ({
       console.log('收到普通纸条接力完成');
       process.exit(0);
     }
-    if (prompt.includes('旁路长任务')) {
+    if (prompt.includes('跨页观察')) {
+      setTimeout(() => console.log('后台任务独立完成'), 3500);
+    } else if (prompt.includes('旁路长任务')) {
       setTimeout(() => console.log('旁路任务正常完成'), 900);
     } else if (prompt.includes('慢任务')) {
       setTimeout(() => console.log('慢任务超时前未中止'), 1500);
@@ -65,7 +68,8 @@ async function verify(url) {
     executablePath ? { executablePath } : process.platform === 'win32' ? { channel: 'msedge' } : {},
   );
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
     page.setDefaultTimeout(10000);
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
@@ -78,6 +82,68 @@ async function verify(url) {
     const initial = await state();
     assert.equal(initial.cwd, cwd);
     assert.equal(initial.messages.length, 0);
+    await page.locator('.starter-card').first().waitFor();
+    assert.equal(await page.locator('.starter-card').count(), 3);
+    assert.doesNotMatch(await page.locator('#node-pills').innerText(), /🦊|undefined/);
+    await page.getByRole('button', { name: '编辑智能体', exact: true }).click();
+    await page.locator('#members-popover').waitFor({ state: 'visible' });
+    await page.locator('#btn-members-manage').click();
+    await page.locator('[data-gal-tab="api"]').click();
+    await page.locator('.tpl-card').first().click();
+    await page.locator('#f-api-key').waitFor();
+    await page.locator('#btn-back-gallery').click();
+    await page.locator('[data-gal-tab="cli"]').click();
+    await page.keyboard.press('Escape');
+    await page.locator('#btn-open-studio:focus').waitFor();
+
+    const createNewSession = async (targetPage = page, { uncheckIds = [], checkIds = [] } = {}) => {
+      await targetPage.locator('#btn-new-session').click();
+      await targetPage.locator('#new-session-popover').waitFor({ state: 'visible' });
+      for (const id of uncheckIds) {
+        const cb = targetPage.locator(`#new-room-picker-list input[value="${id}"]`);
+        if (await cb.isChecked()) await cb.uncheck();
+      }
+      for (const id of checkIds) {
+        const cb = targetPage.locator(`#new-room-picker-list input[value="${id}"]`);
+        if (!(await cb.isChecked())) await cb.check();
+      }
+      await targetPage.locator('#btn-confirm-new-session').click();
+      await targetPage.locator('#new-session-popover').waitFor({ state: 'hidden' });
+    };
+
+    await page.locator('#btn-manage-agents').click();
+    await page.locator('.studio-node-row').first().click();
+    assert.doesNotMatch(await page.locator('.studio-modal').innerText(), /🦊|undefined/);
+    assert.equal(await page.locator('#f-avatar').count(), 0);
+    await page.locator('#btn-close-studio').click();
+
+    await page.locator('#btn-toggle-right').click();
+    await page.locator('#panel-rules').waitFor();
+    assert.equal(await page.locator('#inspector-rail [role=tabpanel]:visible').count(), 1);
+    await page.locator('#cfg-preset').selectOption('arch-review');
+    await page.locator('#preset-preview').waitFor();
+    await page.locator('#btn-cancel-preset').click();
+    assert.deepEqual((await state()).config.agents, initial.config.agents);
+    await page.locator('.role-edit').first().click();
+    await page.locator('#f-role:focus').waitFor();
+    await page.locator('#f-role').fill('测试角色');
+    const [edit] = await Promise.all([
+      page.waitForRequest(r => r.url().endsWith('/api/agents/alpha') && r.method() === 'PATCH'),
+      page.locator('#btn-save-node').click(),
+    ]);
+    assert.deepEqual(edit.postDataJSON(), { role: '测试角色' });
+    await page.locator('.role-description').filter({ hasText: '测试角色' }).waitFor();
+    await page.locator('#tab-rules').press('ArrowRight');
+    await page.locator('#btn-edit-memory').click();
+    await page.locator('#memory-textarea').fill('未保存的约定');
+    await page.locator('#tab-checks').click();
+    await page.locator('#doctor-results .doctor-row').first().waitFor();
+    await page.locator('#tab-memory').click();
+    assert.equal(await page.locator('#memory-textarea').inputValue(), '未保存的约定');
+    await page.locator('#btn-cancel-memory').click();
+    await page.locator('#tab-memory').press('Escape');
+    await page.locator('#btn-toggle-right[aria-expanded="false"]').waitFor();
+    console.log('PASS 智能体入口、编辑角色仅提交改动、预设取消、设置页签与草稿保留');
 
     async function idle() {
       const deadline = Date.now() + 10000;
@@ -99,6 +165,7 @@ async function verify(url) {
       ['alpha', 'beta'],
     );
     const firstCard = page.locator('.msg-card.role-agent').first();
+    assert.doesNotMatch(await firstCard.locator('.msg-head').innerText(), /🦊/);
     await firstCard.hover();
     await firstCard.locator('[data-hover="trace"]').click();
     const traceText = await firstCard.locator('.trace-panel').innerText();
@@ -127,7 +194,7 @@ async function verify(url) {
     console.log('PASS 双成员投票和结果展示');
 
     // 3. 新建会话、切回历史及刷新恢复
-    await page.locator('#btn-new-session').click();
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
     const previous = page.locator('.session-item:not(.active)').first();
     await previous.waitFor();
     assert.notEqual((await state()).sessionId, initial.sessionId);
@@ -140,8 +207,22 @@ async function verify(url) {
     assert.deepEqual(restored.messages, voted.messages);
     console.log('PASS 新建、重载、刷新及历史消息一致性');
 
+    // 3b. 新建讨论室勾选部分成员 & 室内编辑智能体增删成员
+    await createNewSession(page, { uncheckIds: ['beta'] });
+    assert.match(await page.locator('#node-pills').innerText(), /甲方/);
+    assert.doesNotMatch(await page.locator('#node-pills').innerText(), /乙方/);
+    await page.locator('#btn-open-studio').click();
+    await page.locator('#members-popover').waitFor({ state: 'visible' });
+    await page.locator('#members-popover-list input[value="beta"]').check();
+    await page.locator('#node-pills').getByText('乙方').waitFor();
+    await page.locator('#members-popover-list input[value="beta"]').uncheck();
+    await page.locator('#btn-members-close').click();
+    await page.locator('#members-popover').waitFor({ state: 'hidden' });
+    assert.doesNotMatch(await page.locator('#node-pills').innerText(), /乙方/);
+    console.log('PASS 新建讨论室勾选成员与室内编辑智能体增删');
+
     // 4. 圆桌缺席披露 + 结构化决策账本 + 幂等钉入 + 清空持久化
-    await page.locator('#btn-new-session').click();
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
     await delay(100);
     await page.locator('#msg-input').fill('/rt');
     await page.locator('#msg-input').press('Enter');
@@ -161,6 +242,7 @@ async function verify(url) {
     if (await page.locator('#workspace.right-collapsed').count()) {
       await page.locator('#btn-toggle-right').click();
     }
+    await page.locator('#tab-memory').click();
     await page.locator('#insp-ledger').getByText('坚持零外部数据库').waitFor();
     await page.locator('#btn-pin-ledger').click();
     await page.locator('#brief-strip').waitFor({ state: 'visible' });
@@ -171,9 +253,9 @@ async function verify(url) {
     assert.equal(briefAfterSecondPin, briefAfterFirstPin);
 
     await page.locator('#btn-clear-ledger').click();
-    await page.locator('#insp-ledger').getByText('执行 /roundtable 或 /summarize').waitFor();
+    await page.locator('#insp-ledger').getByText('圆桌讨论或总结后', { exact: false }).waitFor();
     const rtSessionId = (await state()).sessionId;
-    await page.locator('#btn-new-session').click();
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
     await delay(100);
     const prevRtItem = page.locator(`.session-item:not(.active)`).first();
     await prevRtItem.click();
@@ -184,7 +266,7 @@ async function verify(url) {
     console.log('PASS 圆桌缺席披露、决策账本、幂等钉入与清空持久化');
 
     // 5. 运行中普通纸条（auto）：不中止原回合，自动接力处理纸条
-    await page.locator('#btn-new-session').click();
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
     await delay(100);
     let stopRequests = 0;
     page.on('request', r => { if (r.url() === url + '/api/stop') stopRequests++; });
@@ -193,6 +275,15 @@ async function verify(url) {
     await page.locator('#btn-primary-action').dblclick();
     await page.locator('#live-bay').waitFor({ state: 'visible' });
     await page.locator('.live-clock').filter({ hasText: '已运行' }).first().waitFor();
+    const busySession = await state();
+    const busyItem = page.locator(`.session-item[title="Session ID: ${busySession.sessionId}"]`);
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
+    await page.locator('.starter-card').first().waitFor();
+    await busyItem.locator('.session-activity.running').waitFor();
+    assert.equal(await page.locator('#live-grid .live-card').count(), 0);
+    await busyItem.click();
+    await page.locator('#live-bay').waitFor({ state: 'visible' });
+    assert.equal((await state()).activeTurns[0].turnId, busySession.activeTurns[0].turnId);
     await page.locator('#msg-input').press('Enter');
     await page.locator('#msg-input').fill('@甲方 补充纸条');
     const [noteRes] = await Promise.all([
@@ -211,7 +302,7 @@ async function verify(url) {
     console.log('PASS 运行中普通纸条（不中止原回合，自动接力）');
 
     // 6. 运行中强制纠偏（#btn-force-steer）：硬断言旧回合 canceled 且按新方向重跑
-    await page.locator('#btn-new-session').click();
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
     await delay(100);
     await page.locator('#msg-input').fill('@甲方 执行慢任务');
     await page.locator('#btn-primary-action').click();
@@ -234,7 +325,7 @@ async function verify(url) {
     console.log('PASS 运行中强制纠偏（旧回合 canceled）');
 
     // 7. 并发双节点 + 定向纠偏不伤旁路 + 零页面异常
-    await page.locator('#btn-new-session').click();
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
     await delay(100);
     await page.locator('#msg-input').fill('@甲方 执行旁路长任务');
     await page.locator('#btn-primary-action').click();
@@ -263,7 +354,7 @@ async function verify(url) {
     console.log('PASS 并发双节点定向纠偏（不伤旁路）及零页面异常');
 
     // 8. 全景导航条、同色避让、滚动保护、草稿引用保护、搜索、紧凑直播与 390px 抽屉布局
-    await page.locator('#btn-new-session').click();
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
     await delay(100);
     await page.locator('#msg-input').fill('@甲方 长消息测试 第一轮');
     await page.locator('#btn-primary-action').click();
@@ -283,6 +374,7 @@ async function verify(url) {
       const b = document.querySelector('.msg-card[data-sender-id="beta"]')?.style.getPropertyValue('--node-color');
       return { a, b };
     });
+    assert.notEqual(distinctColors.a, '#fbbf24');
     assert.ok(distinctColors.a && distinctColors.b && distinctColors.a !== distinctColors.b, `Expected distinct colors, got ${JSON.stringify(distinctColors)}`);
 
     // 验证全景导航条视口框存在；模型生成期间上翻历史，新消息到达不抢滚且出现未读浮标
@@ -341,8 +433,135 @@ async function verify(url) {
     const stageWidth = await page.evaluate(() => document.getElementById('timeline-scroll').clientWidth);
     assert.ok(stageWidth > 300, `Expected mobile timeline width > 300px, got ${stageWidth}`);
 
-    assert.deepEqual(errors, []);
+    await page.locator('#btn-toggle-left').click();
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
+    await page.locator('.starter-card').first().waitFor();
+    await page.locator('#drawer-backdrop').waitFor({ state: 'hidden' });
+    await page.locator('#btn-toggle-right').click();
+    for (const tab of ['rules', 'memory', 'checks']) {
+      await page.locator('#tab-' + tab).click();
+      assert.ok(await page.locator('#panel-' + tab).evaluate(el => el.scrollWidth <= el.clientWidth));
+    }
+    await page.locator('#btn-close-inspector').click();
+    await page.locator('#btn-open-studio').click();
+    await page.locator('#btn-members-manage').click();
+    await page.locator('.tpl-card').first().waitFor();
+    assert.ok(await page.locator('#studio-main').evaluate(el => el.scrollWidth <= el.clientWidth));
+    await page.locator('#btn-close-studio').click();
+    const fits = await page.locator('.composer-shell').evaluate(el => el.scrollWidth <= el.clientWidth);
+    assert.ok(fits, 'Mobile composer should fit its container');
     console.log('PASS 全景导航条、同色避让、滚动保护、草稿引用保护、搜索、紧凑直播与 390px 抽屉布局');
+
+    // Exercise overflow in the browser only, without registering additional CLI agents.
+    const composer = page.locator('.composer-shell');
+    const members = page.locator('#node-pills');
+    const height = () => composer.evaluate(el => el.offsetHeight);
+    const compact = await height();
+    assert.ok(compact <= 80, `Empty composer is too tall: ${compact}px`);
+    await page.evaluate(async () => {
+      const { state } = await import('/modules/state.js');
+      const { renderNodesAndInspector } = await import('/modules/inspector.js');
+      state.roomMemberIds = null;
+      state.config.agents = Array.from({ length: 18 }, (_, i) => ({
+        id: 'member' + i, name: '讨论成员' + i, enabled: true, adapter: 'custom-cli',
+      }));
+      renderNodesAndInspector();
+    });
+    for (const width of [390, 1440]) {
+      await page.setViewportSize({ width, height: 844 });
+      await members.hover();
+      assert.equal(await height(), compact);
+      assert.ok(await members.evaluate(el => el.scrollWidth > el.clientWidth && el.scrollHeight === el.clientHeight));
+      const send = page.locator('#btn-primary-action');
+      const before = await send.boundingBox();
+      await page.mouse.wheel(0, 240);
+      await page.waitForFunction(() => document.querySelector('#node-pills').scrollLeft > 0);
+      const offset = await members.evaluate(el => el.scrollLeft);
+      await page.evaluate(async () => (await import('/modules/inspector.js')).renderNodesAndInspector());
+      assert.equal(await members.evaluate(el => el.scrollLeft), offset);
+      assert.deepEqual(await send.boundingBox(), before);
+      await page.mouse.wheel(0, -480);
+      await page.waitForFunction(() => document.querySelector('#node-pills').scrollLeft === 0);
+    }
+    await page.locator('#msg-input').fill('第一行\n第二行');
+    assert.ok(await height() > compact);
+    await page.locator('#msg-input').fill('');
+    assert.equal(await height(), compact);
+    assert.deepEqual(errors, []);
+    console.log('PASS 输入框按需增高、18 位成员单行滚动与刷新后位置保持');
+
+    // Only the parent has a workspace change after the fork point.
+    const parent = page.locator(`.session-item[title="Session ID: ${initial.sessionId}"]`);
+    await parent.click();
+    await firstCard.hover();
+    await firstCard.locator('[data-hover="fork"]').click();
+    await page.locator('.session-item.active .session-item-meta').getByText(/⑂/).waitFor();
+    const source = voted.messages.find(m => m.role === 'agent');
+    const message = {
+      ...source, id: 'fixture-delta', seq: voted.messages.at(-1).seq + 1,
+      meta: { turnId: 'fixture-turn', workspaceChanges: { changedFiles: 1 } },
+    };
+    await appendFile(join(cwd, '.brainstormic', 'sessions', initial.sessionId + '.jsonl'),
+      JSON.stringify({ type: 'message', message }) + '\n');
+    await parent.click();
+    await parent.and(page.locator('.active')).waitFor();
+    assert.equal((await state()).sessionId, initial.sessionId);
+    const changed = page.locator('.msg-card:has([data-hover="diff"])');
+    await changed.hover();
+    await changed.locator('[data-hover="diff"]').waitFor();
+    await changed.locator('[data-hover="rollback"]').waitFor();
+    assert.deepEqual(errors, []);
+    console.log('PASS 分叉后切回含工作区改动的原会话');
+
+    // Two browser documents share the server and workspace, not their selection.
+    const other = await page.context().newPage();
+    other.setDefaultTimeout(10000);
+    other.on('pageerror', e => errors.push(e.message));
+    await other.goto(url);
+    await other.locator('.session-item.active').waitFor();
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
+    await page.locator('.starter-card').first().waitFor();
+    await page.locator('#msg-input').fill('@甲方 跨页观察');
+    await page.locator('#msg-input').press('Enter');
+    await page.locator('#live-bay').waitFor();
+    const watched = (await state()).sessionId;
+    const watching = `.session-item[title="Session ID: ${watched}"]`;
+    await other.locator(watching + ' .session-activity.running').waitFor();
+    assert.equal(await other.locator('#live-grid .live-card').count(), 0);
+    await createNewSession(other, { checkIds: ['alpha', 'beta'] });
+    await other.locator('.starter-card').first().waitFor();
+    await other.locator('#msg-input').fill('@乙方 慢任务');
+    await other.locator('#msg-input').press('Enter');
+    await other.locator('#live-bay').waitFor();
+    await other.locator('#stop-all').click();
+    await other.locator('#live-bay').waitFor({ state: 'hidden' });
+    await page.reload();
+    await page.locator(watching + '.active').waitFor();
+    await page.locator('#timeline').getByText('后台任务独立完成').first().waitFor();
+    await other.locator(watching + ' .session-activity.completed').waitFor();
+    assert.doesNotMatch(await other.locator('#timeline').innerText(), /跨页观察|后台任务独立完成/);
+    assert.doesNotMatch(await page.locator('#timeline').innerText(), /乙方 慢任务/);
+    // 从编辑智能体浮层进入管理新建智能体，验证加入当前讨论室与成员同步
+    await page.locator('#btn-open-studio').click();
+    await page.locator('#btn-members-manage').click();
+    await page.locator('[data-gal-tab="cli"]').click();
+    await page.locator('.tpl-card').filter({ hasText: '自定义本地 CLI' }).click();
+    await page.locator('#f-name').fill('预览助手');
+    await page.locator('#f-aliases').fill('@preview');
+    await page.locator('#btn-save-node').click();
+    await page.locator('#node-pills').getByText('预览助手').waitFor();
+    assert.equal(await page.locator('#agent-count').innerText(), '3');
+    await page.locator('#msg-input').fill('/preset');
+    await page.locator('#msg-input').press('Enter');
+    await page.locator('#cfg-preset:focus').waitFor();
+    await page.locator('#cfg-preset').selectOption('arch-review');
+    await page.locator('#btn-apply-preset').click();
+    await page.locator('#preset-preview').waitFor({ state: 'hidden' });
+    assert.notEqual((await state()).config.agents[0].role, '测试角色');
+    console.log('PASS 新增智能体后成员同步、主动应用角色预设');
+    await other.close();
+    assert.deepEqual(errors, []);
+    console.log('PASS 双标签页独立导航、进度恢复、停止隔离和后台完成通知');
   } finally {
     await browser.close();
   }

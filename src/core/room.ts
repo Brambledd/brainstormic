@@ -2,11 +2,19 @@ import { TurnTiming } from './turn-timing.js';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { CodexAdapter } from '../adapters/codex.js';
+import { CheckpointManager, type RollbackResult, type TurnDiffReport } from './checkpoint.js';
 import { assembleTurnPrompts, type PromptScenario } from './context.js';
 import { resolveSecretValue } from './config.js';
 import { PassLoopTracker } from './guards.js';
 import { TurnInboxManager } from './inbox.js';
 import { extractDecisionLedger, mergeLedgerIntoPinnedBrief } from './ledger.js';
+import { loadProjectMemory, mergeLedgerIntoProjectMemory } from './memory.js';
+import {
+  formatVerificationMessageMarkdown,
+  resolveAvailableVerifiers,
+  runVerifierCommand,
+  type ResolvedVerifier,
+} from './verifier.js';
 import { parseA2AMentions, parseUserMentions } from './mention.js';
 import { assignPresetRoles, TEAM_PRESETS } from './presets.js';
 import {
@@ -41,6 +49,7 @@ import {
   type ProcessStep,
   type ReasoningEffort,
   type RoomEvent,
+  type SessionCompaction,
   type SessionMeta,
   type SessionRecord,
   type ThinkingChannel,
@@ -50,16 +59,25 @@ import {
   type TurnPromptSummary,
   type TurnRecord,
   type TurnStatus,
+  type VerificationReport,
   type VoteResult,
 } from './types.js';
 import { buildVotePrompt, formatVoteResultMarkdown, tallyVotes } from './vote.js';
 
+/** Shared by rooms operating on the same working tree in one server. */
+export interface WorkspaceLease {
+  holder: { room: BrainstormRoom; turnId: string; agentId: string; agentName: string } | null;
+  isExternalWriteBusy?: () => boolean;
+}
+
 export interface BrainstormRoomOptions {
+  readonly workspaceLease?: WorkspaceLease;
   readonly config: BrainstormConfig;
   readonly adapters: ReadonlyMap<AdapterKind, AgentAdapter>;
   readonly cwd: string;
   readonly store?: SessionStore;
   readonly existingSession?: SessionRecord;
+  readonly initialMemberIds?: readonly string[];
 }
 
 interface WaveBudget {
@@ -304,10 +322,17 @@ export class BrainstormRoom {
     string,
     Set<{ readonly controller: AbortController; readonly settled: Promise<void> }>
   >();
-  /** Workspace write-permission lease holder when room permissionMode is edit/full. */
-  private writeLeaseHolder: { readonly turnId: string; readonly agentId: string; readonly agentName: string } | null = null;
+  private readonly workspaceLease: WorkspaceLease;
+  private waitingWriters = 0;
+
+  get waitingForWorkspace(): boolean {
+    return this.waitingWriters > 0 && this.activeTurns.size === 0;
+  }
+
   private readonly inboxManager: TurnInboxManager;
+  private readonly checkpoints: CheckpointManager;
   private decisionLedger?: DecisionLedger;
+  private activeCompaction?: SessionCompaction;
   private persisted = false;
   private nextSeq = 1;
   /** Tail of the chain of serialized steer requests (see `steerUserMessage`). */
@@ -322,14 +347,21 @@ export class BrainstormRoom {
 
   constructor(options: BrainstormRoomOptions) {
     this.config = options.config;
+    this.workspaceLease = options.workspaceLease ?? { holder: null };
     this.adapters = options.adapters;
     this.cwd = options.cwd;
     this.store = options.store;
+    this.checkpoints = new CheckpointManager(this.cwd);
     this.loopTracker = new PassLoopTracker(options.config.pingPongThreshold);
 
     if (options.existingSession) {
       this.persisted = true;
-      this.meta = options.existingSession.meta;
+      this.meta = {
+        ...options.existingSession.meta,
+        ...(options.existingSession.meta.memberIds !== undefined
+          ? { memberIds: [...options.existingSession.meta.memberIds] }
+          : {}),
+      };
       this.messages.push(...options.existingSession.messages);
       const maxSeq = this.messages.reduce((acc, m) => Math.max(acc, m.seq), 0);
       this.nextSeq = maxSeq + 1;
@@ -341,10 +373,22 @@ export class BrainstormRoom {
       // state after a reload follow exactly the rules a live room does.
       this.turns.push(...rebuildTurns(options.existingSession.messages, options.existingSession.turns));
       this.decisionLedger = options.existingSession.decisionLedger;
+      this.activeCompaction = options.existingSession.compaction;
     } else {
       const now = Date.now();
       const id = `bs-${new Date(now).toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
-      this.meta = { id, createdAt: now, updatedAt: now, cwd: options.cwd };
+      const knownIds = new Set(this.config.agents.map((a) => a.id));
+      const initialMembers =
+        options.initialMemberIds !== undefined
+          ? [...new Set(options.initialMemberIds.filter((memberId) => knownIds.has(memberId)))]
+          : undefined;
+      this.meta = {
+        id,
+        createdAt: now,
+        updatedAt: now,
+        cwd: options.cwd,
+        ...(initialMembers !== undefined ? { memberIds: initialMembers } : {}),
+      };
     }
 
     this.inboxManager = new TurnInboxManager(this.cwd, this.meta.id, ({ turnId, agentId, agentName, items }) => {
@@ -502,12 +546,116 @@ export class BrainstormRoom {
     return this.getPendingWork().map((p) => p.agent);
   }
 
+  hasExplicitMembers(): boolean {
+    return this.meta.memberIds !== undefined;
+  }
+
   getAgents(): readonly AgentConfig[] {
-    return this.config.agents;
+    if (this.meta.memberIds === undefined) {
+      return this.config.agents;
+    }
+    const memberSet = new Set(this.meta.memberIds);
+    return this.config.agents.filter((a) => memberSet.has(a.id));
   }
 
   getEnabledAgents(): AgentConfig[] {
-    return this.config.agents.filter((a) => a.enabled);
+    if (this.meta.memberIds === undefined) {
+      return this.config.agents.filter((a) => a.enabled);
+    }
+    return [...this.getAgents()];
+  }
+
+  getRoomMemberIds(): string[] {
+    return this.getEnabledAgents().map((a) => a.id);
+  }
+
+  /**
+   * Update the active member roster for this discussion room.
+   * Rejects removing a member who is currently executing/queued, or any roster change
+   * while an exclusive/roundtable protocol is active.
+   */
+  setRoomMembers(memberIds: readonly string[]): {
+    readonly memberIds: string[];
+    readonly added: string[];
+    readonly removed: string[];
+  } {
+    const knownById = new Map(this.config.agents.map((a) => [a.id, a]));
+    const nextIds: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of memberIds) {
+      const id = String(rawId).trim();
+      if (!id || seen.has(id) || !knownById.has(id)) continue;
+      seen.add(id);
+      nextIds.push(id);
+    }
+
+    const prevIds = this.getRoomMemberIds();
+    const prevSet = new Set(prevIds);
+    const nextSet = new Set(nextIds);
+    const added = nextIds.filter((id) => !prevSet.has(id));
+    const removed = prevIds.filter((id) => !nextSet.has(id));
+
+    if (
+      (added.length > 0 || removed.length > 0) &&
+      (this.activeProtocol !== null ||
+        [...this.activeWaves.values()].some((w) => w.kind === 'exclusive' || w.kind === 'roundtable'))
+    ) {
+      throw new TaskNotAcceptedError('圆桌或投票协议进行中，请等待完成或中止后再调整讨论室成员。');
+    }
+
+    for (const id of removed) {
+      if (this.busyTurnByAgent.has(id) || (this.pendingAgentWaiters.get(id)?.size ?? 0) > 0) {
+        const name = knownById.get(id)?.name ?? id;
+        throw new TaskNotAcceptedError(`智能体「${name}」正在执行或排队中，请先停止该节点后再将其移出讨论室。`);
+      }
+    }
+
+    this.meta.memberIds = nextIds;
+    this.ensurePersisted();
+    this.store?.appendMeta({ ...this.meta, updatedAt: Date.now() });
+
+    for (const id of removed) {
+      this.asideSessions.delete(id);
+      // Clear native session binding so re-adding this member later rebuilds clean full-window context
+      // with the updated roster, compaction milestone, and permission mode.
+      if (this.agentStates.has(id)) {
+        this.saveAgentState(id, { sessionId: undefined, lastSeenSeq: 0 });
+      }
+    }
+
+    if (this.messages.length > 0 && (added.length > 0 || removed.length > 0)) {
+      const nameOf = (id: string) => knownById.get(id)?.name ?? id;
+      const parts: string[] = [];
+      if (added.length > 0) parts.push(`加入 ${added.map(nameOf).join('、')}`);
+      if (removed.length > 0) parts.push(`移出 ${removed.map(nameOf).join('、')}`);
+      this.emit({
+        type: 'notice',
+        level: 'info',
+        text: `讨论室成员已更新：${parts.join('；')}。`,
+      });
+    }
+
+    return { memberIds: this.getRoomMemberIds(), added, removed };
+  }
+
+  /** Add one agent to this room's explicit roster (used when creating an agent inside a room). */
+  addRoomMember(agentId: string): boolean {
+    if (!this.config.agents.some((a) => a.id === agentId)) return false;
+    if (this.meta.memberIds === undefined) return true;
+    if (this.meta.memberIds.includes(agentId)) return true;
+    this.setRoomMembers([...this.meta.memberIds, agentId]);
+    return true;
+  }
+
+  /** Clean up references in memory when an agent is permanently deleted from global config. */
+  removeDeletedAgentId(agentId: string): void {
+    if (this.meta.memberIds !== undefined && this.meta.memberIds.includes(agentId)) {
+      this.meta.memberIds = this.meta.memberIds.filter((id) => id !== agentId);
+      if (this.persisted) {
+        this.store?.appendMeta({ ...this.meta, updatedAt: Date.now() });
+      }
+    }
+    this.asideSessions.delete(agentId);
   }
 
   getMessages(): readonly Message[] {
@@ -550,6 +698,174 @@ export class BrainstormRoom {
       this.store?.appendLedger(this.meta.id, null);
     }
     this.emit({ type: 'ledger_update', ledger: null });
+  }
+
+  getMeta(): SessionMeta {
+    return { ...this.meta };
+  }
+
+  isProjectMemoryEnabled(): boolean {
+    return !this.meta.disableProjectMemory;
+  }
+
+  setProjectMemoryEnabled(enabled: boolean): void {
+    const nextDisable = enabled ? undefined : true;
+    if (this.meta.disableProjectMemory === nextDisable) return;
+    if (enabled) {
+      delete this.meta.disableProjectMemory;
+    } else {
+      this.meta.disableProjectMemory = true;
+    }
+    this.ensurePersisted();
+    this.store?.appendMeta({ ...this.meta, updatedAt: Date.now() });
+    this.emit({
+      type: 'notice',
+      level: 'info',
+      text: enabled ? '已为当前会话开启项目级长期记忆注入。' : '已为当前会话暂停注入项目级长期记忆（防历史锚定）。',
+    });
+  }
+
+  promoteLedgerToProjectMemory() {
+    if (!this.decisionLedger) return null;
+    const res = mergeLedgerIntoProjectMemory(this.cwd, this.decisionLedger, this.meta.id);
+    this.emit({
+      type: 'notice',
+      level: 'info',
+      text:
+        res.addedCount > 0
+          ? `已将 ${res.addedCount} 条共识/推翻条件沉淀至 .brainstormic/memory.md`
+          : '当前账本条目已全部在项目记忆中，无需重复写入。',
+    });
+    return res;
+  }
+
+  getAvailableVerifiers(): ResolvedVerifier[] {
+    return resolveAvailableVerifiers(this.cwd, this.config.verifiers);
+  }
+
+  markVerificationsStale(reason?: string): number {
+    const staleIds: string[] = [];
+    for (let i = 0; i < this.messages.length; i += 1) {
+      const msg = this.messages[i];
+      if (!msg || msg.phase !== 'verify:report') continue;
+      const report = msg.meta?.verification as VerificationReport | undefined;
+      if (!report || report.stale) continue;
+      staleIds.push(msg.id);
+      this.messages[i] = {
+        ...msg,
+        meta: {
+          ...(msg.meta ?? {}),
+          verification: {
+            ...report,
+            stale: true,
+            ...(reason ? { staleReason: reason } : {}),
+          },
+        },
+      };
+    }
+    if (staleIds.length > 0) {
+      this.ensurePersisted();
+      this.store?.appendVerifyStale(this.meta.id, staleIds, reason);
+      this.emit({ type: 'verify_stale', messageIds: staleIds, ...(reason ? { reason } : {}) });
+    }
+    return staleIds.length;
+  }
+
+  private async executeVerifierInternal(
+    verifier: ResolvedVerifier,
+    signal: AbortSignal,
+  ): Promise<VerificationReport> {
+    this.emit({
+      type: 'notice',
+      level: 'info',
+      text: `🧪 正在执行客观验证：${verifier.name}（${verifier.command}）`,
+    });
+    const report = await runVerifierCommand(this.cwd, verifier, signal);
+    const content = formatVerificationMessageMarkdown(report);
+    this.addMessage({
+      role: 'system',
+      senderId: 'system',
+      senderName: 'Verifier',
+      content,
+      phase: 'verify:report',
+      meta: { verification: report },
+    });
+    this.emit({ type: 'verify_result', report });
+    return report;
+  }
+
+  async runVerification(verifierId: string): Promise<VerificationReport> {
+    const verifier = this.getAvailableVerifiers().find((v) => v.id === verifierId);
+    if (!verifier) {
+      throw new TaskNotAcceptedError(`未找到可用的验证器：${verifierId}`);
+    }
+    return this.runWithWaveController(
+      async (wave) => this.executeVerifierInternal(verifier, wave.signal),
+      undefined,
+      { kind: 'exclusive', requireIdleRoom: true },
+    );
+  }
+
+  getCompaction(): SessionCompaction | undefined {
+    return this.activeCompaction;
+  }
+
+  getCheckpointDiff(turnId: string): TurnDiffReport | null {
+    return this.checkpoints.generateTurnDiff(this.meta.id, turnId);
+  }
+
+  rollbackCheckpoint(turnId: string, force = false): RollbackResult {
+    if (this.workspaceLease.isExternalWriteBusy?.()) {
+      throw new TaskNotAcceptedError('Git 写入操作进行中，暂时无法回滚工作区。');
+    }
+    if (this.isBusy) {
+      throw new TaskNotAcceptedError('当前有讨论回合进行中，请先等待或中止后再执行回滚。');
+    }
+    const result = this.checkpoints.rollbackTurn(this.meta.id, turnId, { force });
+    if (!result.ok) {
+      return result;
+    }
+
+    this.markVerificationsStale(`工作区已回滚至回合 ${turnId.slice(0, 8)} 之前`);
+    this.addMessage({
+      role: 'system',
+      senderId: 'system',
+      senderName: 'Checkpoint',
+      phase: 'checkpoint:rollback',
+      content: [
+        `↩ **工作区已回滚**（目标回合 \`${turnId.slice(0, 8)}\`，保护快照 \`${result.protectionCheckpointId}\`）`,
+        '',
+        ...result.restoredFiles,
+      ].join('\n'),
+      meta: {
+        rollback: {
+          turnId,
+          restoredFiles: result.restoredFiles,
+          protectionCheckpointId: result.protectionCheckpointId,
+        },
+      },
+    });
+    this.emit({
+      type: 'notice',
+      level: 'info',
+      text: `↩ 已回滚 ${result.restoredFiles.length} 个文件的修改（保护快照：${result.protectionCheckpointId}）`,
+    });
+    return result;
+  }
+
+  exportSnapshotRecord(): SessionRecord {
+    const agentStates: Record<string, AgentRuntimeState> = {};
+    for (const [id, st] of this.agentStates.entries()) {
+      agentStates[id] = st;
+    }
+    return {
+      meta: { ...this.meta, updatedAt: Math.max(this.messages.at(-1)?.timestamp ?? 0, this.meta.updatedAt) },
+      messages: [...this.messages],
+      agentStates,
+      turns: [...this.turns],
+      ...(this.decisionLedger ? { decisionLedger: this.decisionLedger } : {}),
+      ...(this.activeCompaction ? { compaction: this.activeCompaction } : {}),
+    };
   }
 
   getTitle(): string {
@@ -618,7 +934,7 @@ export class BrainstormRoom {
     this.emit({
       type: 'notice',
       level: 'info',
-      text: `${agent.avatar ? `${agent.avatar} ` : ''}${agent.name} 的思考强度已调整为 ${effort.toUpperCase()}（下轮生效）。`,
+      text: `${agent.name} 的思考强度已调整为 ${effort.toUpperCase()}（下轮生效）。`,
     });
     return agent;
   }
@@ -707,14 +1023,11 @@ export class BrainstormRoom {
     this.config.permissionMode = mode;
     this.config.allowEdit = mode !== 'read-only';
 
-    for (const agent of this.config.agents) {
-      const prev = this.agentStates.get(agent.id);
-      if (prev) {
-        this.saveAgentState(agent.id, {
-          sessionId: undefined,
-          lastSeenSeq: 0,
-        });
-      }
+    for (const agentId of this.agentStates.keys()) {
+      this.saveAgentState(agentId, {
+        sessionId: undefined,
+        lastSeenSeq: 0,
+      });
     }
 
     const label =
@@ -857,6 +1170,9 @@ export class BrainstormRoom {
     if (this.lifecycle !== 'active') {
       throw new TaskNotAcceptedError('房间正在关闭，不能再启动新的回合。');
     }
+    if (this.workspaceLease.isExternalWriteBusy?.()) {
+      throw new TaskNotAcceptedError('Git 写入操作进行中，请稍候再操作。');
+    }
   }
 
   private tripWaveBudget(
@@ -989,7 +1305,7 @@ export class BrainstormRoom {
     // Steers queued before this moment belong to the room that is being left. They are
     // cancelled for good — also when the switch is later abandoned (see steerUserMessage).
     this.steerEpoch += 1;
-    const closeReason = '会话切换或服务关闭，已中止进行中的回合';
+    const closeReason = '会话或服务关闭，已中止进行中的回合';
     for (const wave of this.activeWaves.values()) {
       wave.waveContext.abortReason ??= closeReason;
       wave.controller.abort();
@@ -1227,9 +1543,9 @@ export class BrainstormRoom {
     if (this.busyTurnByAgent.has(agent.id)) {
       throw new Error(`Invariant violation: agent "${agent.id}" already has an active turn.`);
     }
-    if (lease.hasWriteLease && this.writeLeaseHolder !== null) {
+    if (lease.hasWriteLease && this.workspaceLease.holder !== null) {
       throw new Error(
-        `Invariant violation: write lease already held by "${this.writeLeaseHolder.agentId}" when starting "${agent.id}".`,
+        `Invariant violation: write lease already held by "${this.workspaceLease.holder.agentId}" when starting "${agent.id}".`,
       );
     }
     const turn: TurnRecord = {
@@ -1268,7 +1584,7 @@ export class BrainstormRoom {
     this.activeTurns.set(turn.id, live);
     this.busyTurnByAgent.set(agent.id, turn.id);
     if (lease.hasWriteLease) {
-      this.writeLeaseHolder = { turnId: turn.id, agentId: agent.id, agentName: agent.name };
+      this.workspaceLease.holder = { room: this, turnId: turn.id, agentId: agent.id, agentName: agent.name };
     }
     return { turn, live };
   }
@@ -1283,8 +1599,8 @@ export class BrainstormRoom {
     if (this.busyTurnByAgent.get(turn.agentId) === turn.id) {
       this.busyTurnByAgent.delete(turn.agentId);
     }
-    if (this.writeLeaseHolder?.turnId === turn.id) {
-      this.writeLeaseHolder = null;
+    if (this.workspaceLease.holder?.turnId === turn.id) {
+      this.workspaceLease.holder = null;
     }
     if (this.persisted) this.store?.appendTurn(this.meta.id, turn);
   }
@@ -1375,22 +1691,28 @@ export class BrainstormRoom {
             continue;
           }
         }
-        const needsWriteLease = !forceReadOnly && this.config.permissionMode !== 'read-only' && !capabilities.supportsReadOnly;
-        if (needsWriteLease && this.writeLeaseHolder !== null) {
-          const holder = this.writeLeaseHolder;
-          const holderPromise = this.activeTurnPromises.get(holder.turnId);
+        const holder = this.workspaceLease.holder;
+        // A different session requested its own writable turn. Wait for the
+        // workspace instead of silently changing that request to read-only.
+        if (holder && !forceReadOnly && this.config.permissionMode !== 'read-only' &&
+            (holder.room !== this || !capabilities.supportsReadOnly)) {
+          const settled = holder.room.activeTurnPromises.get(holder.turnId);
+          if (!settled) throw new Error('Workspace lease has no active turn');
           if (!notifiedWriteWait) {
             notifiedWriteWait = true;
             this.emit({
               type: 'notice',
               level: 'info',
-              text: `⏳ ${holder.agentName} 正在持有工作区写锁，${agent.name}（${agent.adapter}）无法保证只读隔离，已排队等待写锁释放。`,
+              text: `工作区写锁由 ${holder.agentName} 持有，${agent.name} 已排队等待写锁释放。`,
             });
           }
-          if (holderPromise) {
-            await waitForPromiseOrAbort(holderPromise, [signal, waitController.signal]);
-            continue;
+          this.waitingWriters++;
+          try {
+            await waitForPromiseOrAbort(settled, [signal, waitController.signal]);
+          } finally {
+            this.waitingWriters--;
           }
+          continue;
         }
         break;
       }
@@ -1420,11 +1742,11 @@ export class BrainstormRoom {
     if (configuredPermissionMode !== 'read-only') {
       if (forceReadOnly) {
         effectivePermissionMode = 'read-only';
-      } else if (this.writeLeaseHolder === null) {
+      } else if (this.workspaceLease.holder === null) {
         hasWriteLease = true;
       } else {
         effectivePermissionMode = 'read-only';
-        writeLeaseHolderName = this.writeLeaseHolder.agentName;
+        writeLeaseHolderName = this.workspaceLease.holder.agentName;
       }
     }
     const downgradedToReadOnly = effectivePermissionMode !== configuredPermissionMode;
@@ -1608,6 +1930,12 @@ export class BrainstormRoom {
       const toolsUsed = turn.toolsUsed;
       const processSteps: ProcessStep[] = [];
 
+      // Capture pre-turn filesystem baseline only for turns that actually hold write lease.
+      const preCheckpoint =
+        hasWriteLease && effectivePermissionMode !== 'read-only'
+          ? this.checkpoints.capturePreTurn()
+          : undefined;
+
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const attemptStartedAt = Date.now();
         accumulated = '';
@@ -1629,10 +1957,11 @@ export class BrainstormRoom {
           ? this.getActiveTurns().filter((t) => t.turnId !== turn.id && t.agentId !== agent.id)
           : undefined;
         const isStatelessHttp = agent.adapter === 'openai-api' || agent.adapter === 'anthropic-api';
+        const projectMemory = !this.meta.disableProjectMemory ? loadProjectMemory(this.cwd).content : '';
         latestVisibleSeq = messagesForContext.at(-1)?.seq ?? 0;
         const assembled = assembleTurnPrompts({
           agent,
-          allAgents: this.config.agents,
+          allAgents: this.getEnabledAgents(),
           messages: messagesForContext,
           sessionSlot: slotKind,
           deliveredSeqs: runtimeState.deliveredSeqs,
@@ -1640,7 +1969,9 @@ export class BrainstormRoom {
           lastSeenSeq: runtimeState.lastSeenSeq,
           hasNativeSession: Boolean(runtimeState.sessionId),
           permissionMode: effectivePermissionMode,
+          ...(projectMemory ? { projectMemory } : {}),
           pinnedBrief: this.meta.pinnedBrief,
+          ...(this.activeCompaction ? { activeCompaction: this.activeCompaction } : {}),
           scenario,
           taskInstruction,
           directMessageFrom,
@@ -1797,9 +2128,17 @@ export class BrainstormRoom {
       const partialContent = (accumulated || finalOverride || '').trim();
 
       const persistedPhase = opts.messagePhase ?? phase;
+      const wsChanges = preCheckpoint
+        ? this.checkpoints.capturePostTurn(this.meta.id, turn.id, preCheckpoint)
+        : undefined;
+      if (wsChanges && (wsChanges.changedFiles > 0 || (wsChanges.skippedReason && toolsUsed.length > 0))) {
+        this.markVerificationsStale(`${agent.name} 回合产生了工作区文件改动`);
+      }
       const extraMeta = {
         ...(opts.messageMeta ?? {}),
         sessionSlot: slotKind,
+        turnId: turn.id,
+        ...(wsChanges ? { workspaceChanges: wsChanges } : {}),
       };
 
       const saveReply = (content: string, status?: TurnStatus, error?: string) => this.addMessage({
@@ -2023,13 +2362,19 @@ export class BrainstormRoom {
       const nextBatch = new Map<string, PendingPass>();
       const queuedTargetIds = new Set<string>();
       const relays = new Map<string, PendingPass>();
+      const currentEnabled = this.getEnabledAgents();
 
       for (const outcome of outcomes) {
         if (outcome.status !== 'completed' || !outcome.message) continue;
 
         // 1. Auto-relay any undelivered inbox messages that arrived during this turn
         //    (e.g., pure thinking with no tool step, or adapters without Hook support).
-        if (outcome.undeliveredInbox && outcome.undeliveredInbox.length > 0 && hop < maxHops) {
+        if (
+          outcome.undeliveredInbox &&
+          outcome.undeliveredInbox.length > 0 &&
+          hop < maxHops &&
+          currentEnabled.some((a) => a.id === outcome.agent.id)
+        ) {
           const notes = outcome.undeliveredInbox
             .map((it) => `- 来自 ${it.fromName}${it.priority === 'urgent' ? '（紧急）' : ''}：${it.content}`)
             .join('\n');
@@ -2050,13 +2395,29 @@ export class BrainstormRoom {
             text: outcome.agent.name + ' 已达接力上限，仍有 ' + outcome.undeliveredInbox.length + ' 条未读纸条，请手动补发。'});
         }
 
-        // 2. Process explicit line-start A2A @mentions
+        // 2. Process explicit line-start A2A @mentions (strictly scoped to current room members)
         const nextIds = parseA2AMentions(
+          outcome.message.content,
+          currentEnabled,
+          outcome.agent.id,
+          this.config.maxMentionsPerMessage,
+        );
+        const globalMentionIds = parseA2AMentions(
           outcome.message.content,
           this.config.agents,
           outcome.agent.id,
           this.config.maxMentionsPerMessage,
         );
+        for (const candidateId of globalMentionIds) {
+          if (!currentEnabled.some((a) => a.id === candidateId)) {
+            const absentName = this.config.agents.find((a) => a.id === candidateId)?.name ?? candidateId;
+            this.emit({
+              type: 'notice',
+              level: 'info',
+              text: `${absentName} 不在当前讨论室中，未继续传球。`,
+            });
+          }
+        }
         if (nextIds.length === 0) continue;
 
         if (hop >= maxHops) {
@@ -2073,7 +2434,7 @@ export class BrainstormRoom {
 
         for (const targetId of nextIds) {
           if (queuedTargetIds.has(targetId)) continue;
-          const targetAgent = enabled.find((a) => a.id === targetId);
+          const targetAgent = currentEnabled.find((a) => a.id === targetId);
           if (!targetAgent) continue;
           if ((asideOptions || this.config.permissionMode === 'read-only') && !this.supportsReadOnly(targetAgent)) {
             this.emit({ type: 'notice', level: 'warn', text: targetAgent.name + ' 不支持只读隔离，已阻止传球。' });
@@ -2146,6 +2507,36 @@ export class BrainstormRoom {
     }
   }
 
+  private resolveUserTargets(
+    trimmed: string,
+    enabled: readonly AgentConfig[],
+  ): {
+    readonly hasExplicitTargets: boolean;
+    readonly targets: AgentConfig[];
+    readonly missingNames: string[];
+  } {
+    const roomAll = parseUserMentions(trimmed, enabled);
+    if (roomAll.isAll) {
+      return { hasExplicitTargets: true, targets: [...enabled], missingNames: [] };
+    }
+
+    const globalActive = this.config.agents.map((a) => ({ ...a, enabled: true }));
+    const parsed = parseUserMentions(trimmed, globalActive);
+    if (parsed.targets.length === 0) {
+      return { hasExplicitTargets: false, targets: this.resolveFallbackTargets(), missingNames: [] };
+    }
+
+    const enabledById = new Map(enabled.map((a) => [a.id, a]));
+    const targets: AgentConfig[] = [];
+    const missingNames: string[] = [];
+    for (const id of parsed.targets) {
+      const hit = enabledById.get(id);
+      if (hit) targets.push(hit);
+      else missingNames.push(this.config.agents.find((a) => a.id === id)?.name ?? id);
+    }
+    return { hasExplicitTargets: true, targets, missingNames };
+  }
+
   /**
    * Mode 1: Free-pass discussion with deterministic @mention routing and
    * line-start A2A pass-the-ball relays.
@@ -2156,17 +2547,20 @@ export class BrainstormRoom {
 
     const enabled = this.getEnabledAgents();
     if (enabled.length === 0) {
-      this.emit({ type: 'notice', level: 'error', text: '当前没有启用的 Agent，请先使用 /agents 检查配置。' });
+      this.emit({ type: 'notice', level: 'error', text: '当前讨论室没有可用智能体，请先通过「编辑智能体」加入成员。' });
       return;
     }
 
-    const parsed = parseUserMentions(trimmed, this.config.agents);
-    const initialTargets =
-      parsed.targets.length > 0
-        ? parsed.targets
-            .map((id) => enabled.find((a) => a.id === id))
-            .filter((a): a is AgentConfig => Boolean(a))
-        : this.resolveFallbackTargets();
+    const resolved = this.resolveUserTargets(trimmed, enabled);
+    if (resolved.missingNames.length > 0) {
+      this.emit({
+        type: 'notice',
+        level: 'error',
+        text: `${resolved.missingNames.join('、')} 不在当前讨论室中，请先通过「编辑智能体」将其加入后再试。`,
+      });
+      return;
+    }
+    const initialTargets = resolved.targets;
 
     let requestSeq: number | undefined;
     await this.runWithWaveController(
@@ -2235,21 +2629,22 @@ export class BrainstormRoom {
     this.assertFreePassAllowed('auto');
     const trimmed = text.trim();
     const enabled = this.getEnabledAgents();
-    const parsed = parseUserMentions(trimmed, this.config.agents);
-    const resolvedTargets = parsed.targets.length
-      ? parsed.targets.map(id => enabled.find(a => a.id === id)).filter((a): a is AgentConfig => !!a)
-      : this.resolveFallbackTargets();
-    if (!trimmed || !resolvedTargets.length || resolvedTargets.length < parsed.targets.length) {
-      throw new TaskNotAcceptedError('消息为空或目标不可用。');
+    const resolved = this.resolveUserTargets(trimmed, enabled);
+    if (resolved.missingNames.length > 0) {
+      throw new TaskNotAcceptedError(`${resolved.missingNames.join('、')} 不在当前讨论室中，请先通过「编辑智能体」将其加入后再试。`);
+    }
+    const resolvedTargets = resolved.targets;
+    if (!trimmed || !resolvedTargets.length) {
+      throw new TaskNotAcceptedError('消息为空或当前讨论室暂无可用成员。');
     }
     if (mode === 'steer' && this.hasRoundtableRunning()) {
-      if (parsed.targets.length === 0 || !this.areAllTargetsRunningAside(resolvedTargets)) {
+      if (!resolved.hasExplicitTargets || !this.areAllTargetsRunningAside(resolvedTargets)) {
         throw new TaskNotAcceptedError('圆桌进行中不支持急刹重跑圆桌节点，请直接 @ 该成员递纸条，或点击“中止”结束圆桌。');
       }
     }
     const busyTargets = resolvedTargets.filter(a => mode === 'auto' && this.busyTurnByAgent.has(a.id));
     const idleTargets = resolvedTargets.filter(a => !busyTargets.includes(a));
-    if (this.blindPhase === 'strict' && (idleTargets.length || options.quote || !parsed.targets.length)) {
+    if (this.blindPhase === 'strict' && (idleTargets.length || options.quote || !resolved.hasExplicitTargets)) {
       throw new TaskNotAcceptedError('严格盲发期间仅支持直接 @ 正在思考的成员递纸条，旁路与引用请等到交叉质询。');
     }
     if (this.hasRoundtableRunning() || this.config.permissionMode === 'read-only') {
@@ -2263,7 +2658,7 @@ export class BrainstormRoom {
       }
     }
     const completion = this.executeAcceptedMessage(trimmed, enabled, resolvedTargets, busyTargets, idleTargets,
-      parsed.targets.length > 0, mode, options.priority ?? 'normal', options.quote);
+      resolved.hasExplicitTargets, mode, options.priority ?? 'normal', options.quote);
     return { inboxTargets: busyTargets.map(a => a.id), startedTargets: idleTargets.map(a => a.id), completion };
   }
 
@@ -2524,7 +2919,12 @@ export class BrainstormRoom {
    */
   async runRoundtable(
     topic: string,
-    options?: { readonly synthesizerId?: string; readonly crossRounds?: number; readonly strict?: boolean },
+    options?: {
+      readonly synthesizerId?: string;
+      readonly crossRounds?: number;
+      readonly strict?: boolean;
+      readonly verifierId?: string;
+    },
   ): Promise<void> {
     const trimmed = topic.trim();
     if (!trimmed) return;
@@ -2532,6 +2932,18 @@ export class BrainstormRoom {
     const crossRounds = options?.crossRounds === undefined ? 1 : options.crossRounds;
     if (crossRounds !== 1 && crossRounds !== 2) throw new TaskNotAcceptedError('交叉质询轮数必须为 1 或 2。');
     const strict = options?.strict === true;
+
+    let roundtableVerifier: ResolvedVerifier | undefined;
+    if (options?.verifierId && options.verifierId !== 'none') {
+      const found = this.getAvailableVerifiers().find((v) => v.id === options.verifierId);
+      if (!found) {
+        throw new TaskNotAcceptedError(`未找到可用的验证器：${options.verifierId}`);
+      }
+      roundtableVerifier = found;
+    } else if (options?.verifierId === undefined) {
+      roundtableVerifier = this.getAvailableVerifiers().find((v) => v.autoInRoundtable === true);
+    }
+
     const { participants, exclusion } = this.protocolRoster('roundtable');
     const isProtocolMsg = (m: Message) => m.phase !== 'roundtable:aside' && m.meta?.aside !== true;
     const carriedInboxByAgent = new Map<string, { turnId: string; agentName: string; items: InboxItem[] }>();
@@ -2589,6 +3001,16 @@ export class BrainstormRoom {
         try {
           this.emit({ type: 'protocol_state', protocol: 'roundtable' });
           if (exclusion) this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', content: exclusion, phase: 'roundtable:excluded' });
+          if (roundtableVerifier) {
+            this.emit({
+              type: 'phase_change',
+              mode: 'roundtable',
+              phase: 'phase-0-verify',
+              detail: `前置证据锚定：正在运行验证器「${roundtableVerifier.name}」(${roundtableVerifier.command})`,
+            });
+            await this.executeVerifierInternal(roundtableVerifier, signal);
+            if (signal.aborted || budget.trippedReason) return;
+          }
           const parallelHint = this.config.permissionMode !== 'read-only' ? '，只读并发' : '';
           // Phase 1: Blind Parallel Ideation
           this.emit({
@@ -2754,10 +3176,13 @@ export class BrainstormRoom {
           }
 
           // Phase 3: Fan-in Synthesis
+          const activeRoomIds = new Set(this.getEnabledAgents().map((a) => a.id));
           const synthesizer =
-            (options?.synthesizerId
+            (options?.synthesizerId && activeRoomIds.has(options.synthesizerId)
               ? participants.find((a) => a.id === options.synthesizerId)
-              : participants.find((a) => healthyPhase2Ids.has(a.id))) ?? participants[0];
+              : participants.find((a) => healthyPhase2Ids.has(a.id) && activeRoomIds.has(a.id))) ??
+            participants.find((a) => activeRoomIds.has(a.id)) ??
+            participants[0];
           if (!synthesizer) return;
 
           this.emit({
@@ -3053,6 +3478,99 @@ export class BrainstormRoom {
         );
       }
     });
+  }
+
+  /**
+   * Non-destructive milestone compaction (`/compact`):
+   * keeps every original message in `.jsonl`, asks an agent to distill prior turns
+   * into a compact structured milestone anchor, and resets native CLI session bindings.
+   */
+  async compactSession(agentIdOrHandle?: string): Promise<SessionCompaction | null> {
+    const enabled = this.getEnabledAgents();
+    if (enabled.length === 0) {
+      throw new TaskNotAcceptedError('当前没有启用的模型节点可执行压缩。');
+    }
+
+    const priorBoundary = this.activeCompaction?.upToSeq ?? 0;
+    const uncovered = this.messages.filter((m) => m.seq > priorBoundary && m.phase !== 'session:compaction');
+    if (uncovered.length === 0) {
+      throw new TaskNotAcceptedError('当前没有需要压缩的新增讨论记录。');
+    }
+
+    const normalized = agentIdOrHandle?.trim().toLowerCase().replace(/^@/, '');
+    const target =
+      (normalized
+        ? enabled.find(
+            (a) =>
+              a.id.toLowerCase() === normalized ||
+              a.aliases.some((al) => al.toLowerCase().replace(/^@/, '') === normalized),
+          )
+        : undefined) ?? enabled[0];
+    if (!target) return null;
+
+    return this.runWithWaveController(
+      async (wave) => {
+        const coveredMessageCount = this.messages.filter((m) => m.phase !== 'session:compaction').length;
+        const outcome = await this.executeAgentTurn({
+          agent: target,
+          scenario: 'summarize',
+          hop: 0,
+          waveId: wave.waveId,
+          phase: '里程碑压缩',
+          forceReadOnly: true,
+          taskInstruction: [
+            '请对截至目前的全部讨论进行非破坏性“里程碑压缩”，输出一份高密度交接摘要供后续轮次轻装延续。',
+            '严格使用以下四个小节组织输出（每节用简短项目符号，总长度控制在 1200 字以内）：',
+            '## 已定结论与共识',
+            '## 关键文件与变更',
+            '## 已排除方案与避坑约束',
+            '## 未决事项与下一步',
+          ].join('\n'),
+          signal: wave.signal,
+          waveContext: wave,
+        });
+
+        if (outcome.status !== 'completed' || !outcome.message) {
+          return null;
+        }
+
+        const compaction: SessionCompaction = {
+          id: randomUUID(),
+          upToSeq: outcome.message.seq,
+          createdAt: Date.now(),
+          summary: outcome.message.content.trim(),
+          coveredMessageCount,
+          sourceAgentId: target.id,
+        };
+        this.activeCompaction = compaction;
+        this.ensurePersisted();
+        this.store?.appendCompaction(this.meta.id, compaction);
+
+        // Reset all native CLI bindings so next turns inject only the compact milestone + new messages.
+        for (const agentId of this.agentStates.keys()) {
+          this.saveAgentState(agentId, { sessionId: undefined, lastSeenSeq: 0 });
+        }
+
+        const endTag = String(compaction.upToSeq).padStart(3, '0');
+        this.addMessage({
+          role: 'system',
+          senderId: 'system',
+          senderName: 'Compactor',
+          phase: 'session:compaction',
+          content: `🗜️ **非破坏性里程碑压缩已完成**（已折叠 #001–#${endTag}，共 ${compaction.coveredMessageCount} 条记录；原始记录全部保留，仍可追溯分叉）`,
+          meta: { compaction },
+        });
+        this.emit({ type: 'session_compacted', compaction });
+        this.emit({
+          type: 'notice',
+          level: 'info',
+          text: `🗜️ 已完成里程碑压缩（覆盖至 #${endTag}），已重置各节点原生上下文锚点。`,
+        });
+        return compaction;
+      },
+      undefined,
+      { kind: 'exclusive', requireIdleRoom: true },
+    );
   }
 
   exportMarkdown(): string {

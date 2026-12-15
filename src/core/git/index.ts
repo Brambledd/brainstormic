@@ -1,0 +1,43 @@
+export { GitDriver, buildIsolatedGitEnv, sanitizeGitStderr, type GitRunOptions, type GitRunResult } from './driver.js';
+export {
+  MAX_DIFF_BYTES,
+  MAX_DIFF_LINES,
+  computeWorktreeFingerprint,
+  readEntryDiff,
+  type GitDiffResult,
+} from './diff.js';
+export {
+  MAX_GIT_STATUS_FILES,
+  detectGitOperation,
+  isProtectedPath,
+  isSafeRepoRelativePath,
+  makeFileId,
+  normalizePosixPath,
+  parseNumstatZ,
+  parsePorcelainV2Z,
+  probeRepository,
+  readRepositoryStatus,
+  resolveSafeWorktreePath,
+  type GitAvailability,
+  type GitFileEntry,
+  type GitFileKind,
+  type GitLayer,
+  type GitOperationKind,
+  type GitRepoProbe,
+  type GitStatusCounts,
+  type GitStatusSnapshot,
+} from './status.js';
+export {
+  GitService,
+  GitServiceError,
+  type GitChangedEvent,
+  type GitCommitPlanResponse,
+  type GitCommitResult,
+  type GitDiffResponse,
+  type GitOperationRecord,
+  type GitOperationStatus,
+  type GitPermissionsView,
+  type GitServiceOptions,
+  type GitStageResult,
+  type GitStatusResponse,
+} from './workflow.js';

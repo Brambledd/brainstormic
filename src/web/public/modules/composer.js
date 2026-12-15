@@ -6,6 +6,8 @@ import {
   el,
   escapeAttr,
   getNodeColor,
+  getRoomAgents,
+  isAgentInRoom,
   PERM_META,
   state,
   toast,
@@ -15,6 +17,8 @@ import { resolveAgentVisual } from './visuals.js';
 
 let hooks = {
   openNodeStudio: () => {},
+  openRolePresets: () => {},
+  openGitPanel: () => {},
   renderContextRibbon: () => {},
   setTokenPopoverOpen: () => {},
   closeNodeStudio: () => {},
@@ -32,7 +36,7 @@ export function initComposer(callbacks) {
 export function resizeComposerInput() {
   if (!el.msgInput) return;
   el.msgInput.style.height = 'auto';
-  el.msgInput.style.height = `${Math.min(el.msgInput.scrollHeight, 190)}px`;
+  if (el.msgInput.value) el.msgInput.style.height = `${el.msgInput.scrollHeight}px`;
 }
 
 export function renderComposerQuote() {
@@ -44,9 +48,9 @@ export function renderComposerQuote() {
   }
   const seqStr = q.seq != null ? ` #${String(q.seq).padStart(3, '0')}` : '';
   el.composerQuoteTitle.textContent = `↩ 引用 ${q.senderName || ''}${seqStr}`.trim();
-  el.composerQuoteTitle.style.color = q.color || 'var(--accent-amber)';
+  el.composerQuoteTitle.style.color = q.color || 'var(--accent-ink)';
   el.composerQuoteBody.textContent = `「${q.excerpt}」`;
-  el.composerQuote.style.setProperty('--quote-color', q.color || 'var(--accent-amber)');
+  el.composerQuote.style.setProperty('--quote-color', q.color || 'var(--accent-ink)');
   el.composerQuote.classList.remove('hidden');
 }
 
@@ -106,37 +110,154 @@ export function insertIntoComposer(handle, { focus = true } = {}) {
   hooks.renderContextRibbon();
 }
 
-export function closeAllPopovers() {
+export function closeAllPopovers(restoreFocus = false) {
+  const prev = state.activePopover;
   state.activePopover = null;
   state.mentionRange = null;
   el.mentionPopover.classList.add('hidden');
   el.commandPopover.classList.add('hidden');
+  el.membersPopover?.classList.add('hidden');
+  el.btnOpenStudio?.setAttribute('aria-expanded', 'false');
   el.permPopover.classList.add('hidden');
-  el.presetPopover.classList.add('hidden');
+  el.verifyPopover?.classList.add('hidden');
   el.effortPopover?.classList.add('hidden');
   el.briefPopover.classList.add('hidden');
+  if (restoreFocus && prev === 'members') {
+    el.btnOpenStudio?.focus();
+  }
+}
+
+export async function updateRoomMembers(memberIds) {
+  if (!state.sessionId) return null;
+  const res = await apiFetch(`/api/sessions/${encodeURIComponent(state.sessionId)}/members`, {
+    method: 'PUT',
+    body: JSON.stringify({ memberIds }),
+  });
+  if (Array.isArray(res?.memberIds)) {
+    state.roomMemberIds = [...res.memberIds];
+    state.hasExplicitMembers = true;
+  }
+  return res;
+}
+
+export function renderMembersPopover() {
+  if (!el.membersPopover) return;
+  const allAgents = state.config?.agents || [];
+  const roomAgents = getRoomAgents();
+  const roomIds = new Set(roomAgents.map((a) => a.id));
+  const protocolLocked = Boolean(state.activeProtocol);
+
+  el.membersPopover.innerHTML = `
+    <div class="picker-head">
+      <span class="picker-title">编辑本讨论室智能体</span>
+      <span>${roomAgents.length}/${allAgents.length}</span>
+    </div>
+    <div class="picker-list" id="members-popover-list"></div>
+    ${
+      protocolLocked
+        ? '<div class="picker-note">圆桌或投票协议进行中，暂不可增减成员</div>'
+        : ''
+    }
+    <div class="picker-foot">
+      <button type="button" class="mini-link" id="btn-members-manage">管理 / 新建智能体…</button>
+      <div class="picker-foot-actions">
+        <button type="button" class="mini-link" id="btn-members-close">完成</button>
+      </div>
+    </div>
+  `;
+
+  const listEl = el.membersPopover.querySelector('#members-popover-list');
+  if (allAgents.length === 0) {
+    listEl.innerHTML = '<div class="picker-empty">暂无可用智能体，请先在下方新建或连接</div>';
+  } else {
+    for (const agent of allAgents) {
+      const visual = resolveAgentVisual(agent.id);
+      const checked = roomIds.has(agent.id);
+      const agentBusy = state.activeTurns.has(agent.id);
+      const locked = protocolLocked || (checked && agentBusy);
+
+      const row = document.createElement('div');
+      row.className = `picker-row ${locked ? 'disabled' : ''}`;
+      row.innerHTML = `
+        <label class="picker-row-main" style="cursor:${locked ? 'not-allowed' : 'pointer'}">
+          <input type="checkbox" value="${escapeAttr(agent.id)}" ${checked ? 'checked' : ''} ${locked ? 'disabled' : ''} />
+          <span class="led ${agentBusy ? 'led-amber led-pulse' : 'led-green'}" style="background:${agentBusy ? '' : visual.color};flex:none"></span>
+          <span class="picker-row-name">${escapeAttr(visual.name)}</span>
+          <span class="picker-row-meta">${escapeAttr(agent.model || agent.adapter)}</span>
+        </label>
+        ${agentBusy ? '<span class="picker-row-tag">思考中</span>' : ''}
+        <button type="button" class="picker-row-config" title="配置 ${escapeAttr(visual.name)}" aria-label="配置 ${escapeAttr(visual.name)}">
+          <svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg>
+        </button>
+      `;
+
+      const cb = row.querySelector('input[type="checkbox"]');
+      cb.addEventListener('change', async () => {
+        const nextChecked = cb.checked;
+        const currentIds = new Set(getRoomAgents().map((a) => a.id));
+        if (nextChecked) currentIds.add(agent.id);
+        else currentIds.delete(agent.id);
+        const ordered = allAgents.map((a) => a.id).filter((id) => currentIds.has(id));
+        cb.disabled = true;
+        try {
+          await updateRoomMembers(ordered);
+          if (state.activePopover === 'members') renderMembersPopover();
+        } catch (err) {
+          cb.checked = !nextChecked;
+          cb.disabled = locked;
+          toast(err.message, 'error');
+        }
+      });
+
+      row.querySelector('.picker-row-config').addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeAllPopovers(false);
+        void hooks.openNodeStudio(agent.id);
+      });
+      listEl.appendChild(row);
+    }
+  }
+
+  el.membersPopover.querySelector('#btn-members-manage')?.addEventListener('click', () => {
+    closeAllPopovers(false);
+    void hooks.openNodeStudio(null);
+  });
+  el.membersPopover.querySelector('#btn-members-close')?.addEventListener('click', () => {
+    closeAllPopovers(true);
+  });
+}
+
+export function openMembersPopover() {
+  closeAllPopovers(false);
+  state.activePopover = 'members';
+  renderMembersPopover();
+  el.membersPopover?.classList.remove('hidden');
+  el.btnOpenStudio?.setAttribute('aria-expanded', 'true');
 }
 
 function getMentionCandidates(query) {
   const q = (query || '').toLowerCase();
-  const agents = state.config?.agents || [];
+  const agents = getRoomAgents();
   const items = [
-    {
-      id: '__all__',
-      handle: '@all',
-      name: 'All Enabled',
-      desc: '同时唤醒当前所有启用节点并行脑暴',
-      color: '#f59e0b',
-      enabled: true,
-    },
+    ...(agents.length > 0
+      ? [
+          {
+            id: '__all__',
+            handle: '@all',
+            name: '全体成员',
+            desc: '同时唤醒当前讨论室所有成员并行脑暴',
+            color: '#755e44',
+            enabled: true,
+          },
+        ]
+      : []),
     ...agents.map((a) => ({
       id: a.id,
       handle: a.aliases?.[0] || `@${a.id}`,
       name: a.name,
-      avatar: a.avatar || '',
-      desc: a.role,
+      desc: a.role || a.model || a.adapter || '',
       color: getNodeColor(a.id),
-      enabled: a.enabled,
+      enabled: true,
       aliases: a.aliases || [],
     })),
   ];
@@ -152,14 +273,15 @@ function getMentionCandidates(query) {
 
 function renderMentionPopover(query) {
   const items = getMentionCandidates(query);
+  const hasGlobal = (state.config?.agents || []).length > 0;
   const fullItems = [
     ...items,
     {
-      id: '__connect__',
-      handle: '+ 接入新节点',
-      name: query ? `接入「${query}」` : 'CLI / HTTP API',
-      desc: '打开节点接入工作台，添加本地 CLI 或 OpenAI / DeepSeek / Anthropic API',
-      color: '#f59e0b',
+      id: '__edit_members__',
+      handle: hasGlobal ? '✎ 编辑智能体' : '+ 添加智能体',
+      name: hasGlobal ? '调整本室成员' : 'CLI / HTTP API',
+      desc: hasGlobal ? '从全局智能体库添加或移出本讨论室' : '选择本地工具或模型服务',
+      color: '#755e44',
       enabled: true,
     },
   ];
@@ -167,7 +289,7 @@ function renderMentionPopover(query) {
   state.activePopover = 'mention';
   state.popoverIndex = Math.max(0, Math.min(state.popoverIndex, fullItems.length - 1));
 
-  el.mentionPopover.innerHTML = `<div class="pop-head">选择节点 · ↑↓ 导航 · ENTER 插入（静音节点将自动启用）</div>`;
+  el.mentionPopover.innerHTML = `<div class="pop-head">选择本室成员 · ↑↓ 切换，回车插入</div>`;
   fullItems.forEach((item, idx) => {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -175,14 +297,13 @@ function renderMentionPopover(query) {
     btn.innerHTML = `
       <div class="pop-item-main">
         <div class="pop-item-title">
-          <span class="led ${item.id === '__connect__' ? 'led-amber' : item.enabled ? 'led-green' : 'led-off'}"></span>
-          ${item.avatar ? `<span>${escapeAttr(item.avatar)}</span>` : ''}
+          <span class="led ${item.id === '__edit_members__' ? 'led-amber' : 'led-green'}"></span>
           <span style="color:${item.color}">${escapeAttr(item.handle)}</span>
           <span style="color:var(--text-secondary);font-weight:400">${escapeAttr(item.name)}</span>
         </div>
         <div class="pop-item-sub">${escapeAttr(item.desc)}</div>
       </div>
-      <span class="pop-item-tag">${item.id === '__connect__' ? 'STUDIO' : item.enabled ? 'ONLINE' : '唤醒'}</span>
+      <span class="pop-item-tag">${item.id === '__edit_members__' ? '编排' : '在室'}</span>
     `;
     btn.addEventListener('mousedown', (e) => {
       e.preventDefault();
@@ -193,8 +314,9 @@ function renderMentionPopover(query) {
 
   el.mentionPopover.classList.remove('hidden');
   el.commandPopover.classList.add('hidden');
+  el.membersPopover?.classList.add('hidden');
   el.permPopover.classList.add('hidden');
-  el.presetPopover.classList.add('hidden');
+  el.verifyPopover?.classList.add('hidden');
   el.effortPopover?.classList.add('hidden');
   el.briefPopover.classList.add('hidden');
 }
@@ -204,7 +326,7 @@ export function openEffortPopover(agent) {
   state.activePopover = 'effort';
   const options = state.effortOptionsByAdapter?.[agent.adapter] || ['auto'];
   const cur = agent.reasoningEffort || 'auto';
-  el.effortPopover.innerHTML = `<div class="pop-head">${agent.avatar ? `${escapeAttr(agent.avatar)} ` : ''}${escapeAttr(agent.name)} · 随时调节思考强度</div>`;
+  el.effortPopover.innerHTML = `<div class="pop-head">${escapeAttr(agent.name)} · 随时调节思考强度</div>`;
 
   for (const eff of options) {
     const btn = document.createElement('button');
@@ -234,23 +356,15 @@ export function openEffortPopover(agent) {
 }
 
 async function applyMentionChoice(item) {
-  if (item.id === '__connect__') {
+  if (item.id === '__edit_members__' || item.id === '__connect__') {
     if (state.mentionRange) {
       const val = el.msgInput.value;
       el.msgInput.value = val.slice(0, state.mentionRange.start) + val.slice(state.mentionRange.end);
     }
     closeAllPopovers();
-    void hooks.openNodeStudio(null);
+    if ((state.config?.agents || []).length > 0) openMembersPopover();
+    else void hooks.openNodeStudio(null);
     return;
-  }
-
-  if (item.id !== '__all__' && !item.enabled) {
-    try {
-      await apiFetch(`/api/agents/${encodeURIComponent(item.id)}/toggle`, { method: 'POST' });
-      toast(`已自动唤醒 ${item.name}`);
-    } catch (err) {
-      toast(err.message, 'error');
-    }
   }
 
   const val = el.msgInput.value;
@@ -295,7 +409,7 @@ function renderCommandPopover(query = '') {
     btn.innerHTML = `
       <div class="pop-item-main">
         <div class="pop-item-title">
-          <span style="color:var(--accent-amber)">${escapeAttr(item.cmd)}</span>
+          <span style="color:var(--accent-ink)">${escapeAttr(item.cmd)}</span>
           <span>${escapeAttr(item.title)}</span>
         </div>
         <div class="pop-item-sub">${escapeAttr(item.desc)}</div>
@@ -312,7 +426,7 @@ function renderCommandPopover(query = '') {
   el.commandPopover.classList.remove('hidden');
   el.mentionPopover.classList.add('hidden');
   el.permPopover.classList.add('hidden');
-  el.presetPopover.classList.add('hidden');
+  el.verifyPopover?.classList.add('hidden');
   el.effortPopover?.classList.add('hidden');
   el.briefPopover.classList.add('hidden');
 }
@@ -339,6 +453,19 @@ async function applyCommandChoice(item) {
         toast(err.message, 'error');
       }
       break;
+    case 'compact':
+      try {
+        await apiFetch('/api/compact', { method: 'POST', body: JSON.stringify({}) });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+      break;
+    case 'verify':
+      openVerifyPopover();
+      break;
+    case 'git':
+      hooks.openGitPanel();
+      break;
     case 'nodes':
       void hooks.openNodeStudio(null);
       break;
@@ -346,7 +473,7 @@ async function applyCommandChoice(item) {
       openBriefPopover();
       break;
     case 'preset':
-      openPresetPopover();
+      hooks.openRolePresets();
       break;
     case 'perm':
       openPermPopover();
@@ -387,34 +514,44 @@ function openPermPopover() {
   el.permPopover.classList.remove('hidden');
 }
 
-function openPresetPopover() {
+function openVerifyPopover() {
+  if (!el.verifyPopover) return;
   closeAllPopovers();
-  state.activePopover = 'preset';
-  el.presetPopover.innerHTML = `<div class="pop-head">切换小队角色视角预设</div>`;
-  for (const p of state.presets || []) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'pop-item';
-    btn.innerHTML = `
-      <div class="pop-item-main">
-        <div class="pop-item-title">${escapeAttr(p.name)}</div>
-        <div class="pop-item-sub">${escapeAttr(p.description)}</div>
-      </div>
-    `;
-    btn.addEventListener('click', async () => {
-      closeAllPopovers();
-      try {
-        await apiFetch('/api/config', {
-          method: 'PATCH',
-          body: JSON.stringify({ presetId: p.id }),
-        });
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    });
-    el.presetPopover.appendChild(btn);
+  state.activePopover = 'verify';
+  const verifiers = state.verifiers || [];
+  el.verifyPopover.innerHTML = `<div class="pop-head">选择客观验证器（仅白名单/探测命令）</div>`;
+  if (verifiers.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'pop-item';
+    empty.innerHTML = `<div class="pop-item-main"><div class="pop-item-title">未探测到验证命令</div><div class="pop-item-sub">可在 config.json 的 verifiers 字段自定义命令</div></div>`;
+    el.verifyPopover.appendChild(empty);
+  } else {
+    for (const v of verifiers) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pop-item';
+      btn.innerHTML = `
+        <div class="pop-item-main">
+          <div class="pop-item-title">${escapeAttr(v.name)}</div>
+          <div class="pop-item-sub"><code>${escapeAttr(v.command)}</code></div>
+        </div>
+        <span class="pop-item-tag">${v.source === 'config' ? '已配置' : '自动探测'}</span>
+      `;
+      btn.addEventListener('click', async () => {
+        closeAllPopovers();
+        try {
+          await apiFetch('/api/verify', {
+            method: 'POST',
+            body: JSON.stringify({ verifierId: v.id }),
+          });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+      el.verifyPopover.appendChild(btn);
+    }
   }
-  el.presetPopover.classList.remove('hidden');
+  el.verifyPopover.classList.remove('hidden');
 }
 
 function openBriefPopover() {
@@ -436,7 +573,7 @@ export function setComposerMode(mode) {
     renderVoteChips();
     el.msgInput.placeholder = '输入待投票表决的问题，回车后各模型将并行论证并计票...';
   } else {
-    el.msgInput.placeholder = '输入议题；打 @ 呼出队友，打 / 呼出圆桌与投票（行首 @队友 将自动接力传球）';
+    el.msgInput.placeholder = '输入想法，@ 成员，/ 能力';
   }
   updatePrimaryButton();
   el.msgInput.focus();
@@ -473,17 +610,17 @@ function endsOnBoundary(segment, patternLength) {
 }
 
 function resolveDraftTargets(text) {
-  const agents = (state.config?.agents || []).filter((a) => a.enabled);
-  if (agents.length === 0) return [];
+  const agents = getRoomAgents();
+  const allAgents = state.config?.agents || [];
   const cleaned = stripFencedCodeBlocks(text);
   if (ALL_MENTION_RE.test(cleaned)) {
-    return agents;
+    return { targets: agents, absentNames: [] };
   }
 
-  // Build handle table sorted longest-first, mirroring src/core/mention.ts
+  // Build handle table over all global agents so we detect mentions of agents removed from this room.
   const handles = [];
   const seenPat = new Set();
-  for (const a of agents) {
+  for (const a of allAgents) {
     const rawPatterns = [...(a.aliases || []), `@${a.id}`];
     for (const raw of rawPatterns) {
       const normalized = String(raw || '').trim().toLowerCase();
@@ -498,6 +635,7 @@ function resolveDraftTargets(text) {
 
   const lower = cleaned.toLowerCase();
   const matched = [];
+  const absentNames = [];
   const seenAgent = new Set();
 
   for (let i = 0; i < lower.length; i += 1) {
@@ -510,25 +648,37 @@ function resolveDraftTargets(text) {
     if (!hit) continue;
     if (!seenAgent.has(hit.agent.id)) {
       seenAgent.add(hit.agent.id);
-      matched.push(hit.agent);
+      if (isAgentInRoom(hit.agent.id)) {
+        matched.push(hit.agent);
+      } else {
+        absentNames.push(hit.agent.name);
+      }
     }
     i += hit.pattern.length - 1;
   }
 
-  if (matched.length > 0) return matched;
+  if (absentNames.length > 0) return { targets: matched, absentNames };
+  if (matched.length > 0) return { targets: matched, absentNames: [] };
+  if (agents.length === 0) return { targets: [], absentNames: [] };
   // Mirror fallbackTarget policy
   const policy = state.config?.fallbackTarget || 'last-responder';
-  if (policy === 'all') return agents;
+  if (policy === 'all') return { targets: agents, absentNames: [] };
   if (policy === 'last-responder') {
     for (let i = (state.messages || []).length - 1; i >= 0; i -= 1) {
       const m = state.messages[i];
       if (m?.role === 'agent' && m.meta?.status !== 'failed' && m.meta?.status !== 'canceled') {
         const found = agents.find((a) => a.id === m.senderId);
-        if (found) return [found];
+        if (found) return { targets: [found], absentNames: [] };
       }
     }
   }
-  return agents[0] ? [agents[0]] : [];
+  return { targets: agents[0] ? [agents[0]] : [], absentNames: [] };
+}
+
+function setDirectedAction(action, recipient) {
+  const detail = document.createElement('span');
+  detail.textContent = ' ' + recipient;
+  el.btnPrimaryAction.replaceChildren(action, detail);
 }
 
 export function updatePrimaryButton() {
@@ -537,13 +687,21 @@ export function updatePrimaryButton() {
   const hasText = text.length > 0;
 
   const chip = document.getElementById('draft-target');
-  const targets = resolveDraftTargets(text);
+  const { targets, absentNames } = resolveDraftTargets(text);
   const names = targets.map(a => a.name).join('、');
   const routing = targets.map(a => state.activeTurns.has(a.id) ? '纸条' : '启动').join('、');
-  chip.hidden = state.composerMode !== 'free' || !names;
-  chip.textContent = '发给 ' + names;
-  chip.title = names + ' · ' + routing + '（点击写入点名）';
-  if (text && !chip.hidden && routePreview?.session === state.sessionId &&
+  if (absentNames.length > 0 && state.composerMode === 'free') {
+    chip.hidden = false;
+    chip.classList.add('warn');
+    chip.textContent = '不在本室: ' + absentNames.join('、');
+    chip.title = '所提及成员不在当前讨论室，点击「编辑智能体」可将其加入';
+  } else {
+    chip.classList.remove('warn');
+    chip.hidden = state.composerMode !== 'free' || !names;
+    chip.textContent = '发给 ' + names;
+    chip.title = names + ' · ' + routing + '（点击写入点名）';
+  }
+  if (text && !chip.hidden && absentNames.length === 0 && routePreview?.session === state.sessionId &&
       routePreview.text === text && routePreview.routing !== routing) toast('目标状态已变化，当前将' + routing);
   routePreview = { text, routing, session: state.sessionId };
   document.getElementById('stop-all').classList.toggle('hidden', !busy || hasText);
@@ -562,7 +720,7 @@ export function updatePrimaryButton() {
     if (hasText) {
       if (isVote) {
         el.btnPrimaryAction.disabled = true;
-        el.btnPrimaryAction.textContent = '投票中请等待…';
+        el.btnPrimaryAction.textContent = '投票中';
         el.btnPrimaryAction.title = '投票协议进行中（防锚定独占），请等待完成或点击中止';
         return;
       }
@@ -573,7 +731,7 @@ export function updatePrimaryButton() {
         const name = resolveAgentVisual(idleTargets[0].id).name;
         const label = idleTargets.length === 1 ? name : `${idleTargets.length} 个空闲节点`;
         el.btnPrimaryAction.classList.add('mode-concurrent');
-        el.btnPrimaryAction.textContent = isRoundtable ? `⚡ 旁路问 ${label} ↵` : `⚡ 并发问 ${label} ↵`;
+        setDirectedAction(isRoundtable ? '旁路问' : '并发问', label);
         el.btnPrimaryAction.title = isRoundtable
           ? '圆桌旁路并发：可查看运行中圆桌队友实时进度并代你递纸条，不污染圆桌纪要'
           : '不打断正在工作的节点，立即并发唤醒目标并自动共享实时进度';
@@ -581,32 +739,32 @@ export function updatePrimaryButton() {
         const name = resolveAgentVisual(busyTargets[0].id).name;
         const label = busyTargets.length === 1 ? name : `${busyTargets.length} 个节点`;
         el.btnPrimaryAction.classList.add('mode-inbox');
-        el.btnPrimaryAction.textContent = isRoundtable ? `📨 给 ${label} 递纸条 ↵` : `📨 递纸条给 ${label} ↵`;
+        setDirectedAction('递纸条', '给 ' + label);
         el.btnPrimaryAction.title = isRoundtable
           ? '不打断当前圆桌进度，通过步间信箱实时投递（收尾未读自动带入下一阶段）'
           : '不打断当前进度，通过步间信箱实时投递给正在工作的节点';
       } else if (busyTargets.length > 0 && idleTargets.length > 0) {
         el.btnPrimaryAction.classList.add('mode-inbox');
-        el.btnPrimaryAction.textContent = isRoundtable ? '📨 递纸条 + 旁路问 ↵' : '📨 递纸条 + 并发 ↵';
+        el.btnPrimaryAction.textContent = isRoundtable ? '纸条+旁路' : '纸条+并发';
         el.btnPrimaryAction.title = '忙碌节点走步间信箱，空闲节点立即并发启动';
       } else {
         el.btnPrimaryAction.classList.add('mode-concurrent');
-        el.btnPrimaryAction.textContent = '⚡ 并发发送 ↵';
+        el.btnPrimaryAction.textContent = '并发发送';
         el.btnPrimaryAction.title = '按目标状态自动并发启动或投递步间信箱';
       }
     } else {
-      el.btnPrimaryAction.textContent = '↵ 发送';
+      el.btnPrimaryAction.textContent = '发送';
       el.btnPrimaryAction.title = '输入消息后发送';
     }
     return;
   }
 
   if (state.composerMode === 'roundtable') {
-    el.btnPrimaryAction.textContent = '启动圆桌 ↵';
+    el.btnPrimaryAction.textContent = '启动圆桌';
   } else if (state.composerMode === 'vote') {
-    el.btnPrimaryAction.textContent = '发起投票 ↵';
+    el.btnPrimaryAction.textContent = '发起投票';
   } else {
-    el.btnPrimaryAction.textContent = '↵ 发送';
+    el.btnPrimaryAction.textContent = '发送';
   }
   el.btnPrimaryAction.title = 'Enter 发送，Shift+Enter 换行';
 }
@@ -626,11 +784,18 @@ async function submitComposer(forceMode) {
     const rounds = Number(el.rtRounds.value) || 1;
     const synth = el.rtSynth.value || undefined;
     const strict = Boolean(el.rtStrict?.checked);
+    const verifierId = el.rtVerifier?.value || undefined;
     setComposerMode('free');
     try {
       await apiFetch('/api/roundtable', {
         method: 'POST',
-        body: JSON.stringify({ topic: text, crossRounds: rounds, synthesizerId: synth, strict }),
+        body: JSON.stringify({
+          topic: text,
+          crossRounds: rounds,
+          synthesizerId: synth,
+          strict,
+          ...(verifierId ? { verifierId } : {}),
+        }),
       });
     } catch (err) {
       if (state.sessionId === sentSessionId && !el.msgInput.value.trim()) {
@@ -750,8 +915,20 @@ function detectTriggers() {
 }
 
 export function bindComposerEvents() {
+  // Reflow a draft when the sidebars or delivery controls change the available width.
+  let inputWidth = el.msgInput.clientWidth;
+  new ResizeObserver(() => {
+    if (el.msgInput.clientWidth === inputWidth) return;
+    inputWidth = el.msgInput.clientWidth;
+    resizeComposerInput();
+  }).observe(el.msgInput);
+
   document.getElementById('draft-target').addEventListener('click', () => {
-    const targets = resolveDraftTargets(el.msgInput.value.trim());
+    const { targets, absentNames } = resolveDraftTargets(el.msgInput.value.trim());
+    if (absentNames.length > 0) {
+      openMembersPopover();
+      return;
+    }
     for (const a of targets.reverse()) {
       const handle = a.aliases?.[0] || '@' + a.id;
       if (!el.msgInput.value.includes(handle)) insertIntoComposer(handle);
@@ -780,11 +957,11 @@ export function bindComposerEvents() {
           ? [
               ...getMentionCandidates(state.mentionRange?.query || ''),
               {
-                id: '__connect__',
-                handle: '+ 接入新节点',
-                name: 'CLI / HTTP API',
+                id: '__edit_members__',
+                handle: (state.config?.agents || []).length > 0 ? '✎ 编辑智能体' : '+ 添加智能体',
+                name: '',
                 desc: '',
-                color: '#f59e0b',
+                color: '#755e44',
                 enabled: true,
               },
             ]
@@ -855,6 +1032,12 @@ export function bindComposerEvents() {
   });
   document.querySelectorAll('[data-close-popovers]').forEach((btn) => {
     btn.addEventListener('click', closeAllPopovers);
+  });
+
+  el.btnOpenStudio?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.activePopover === 'members') closeAllPopovers(false);
+    else openMembersPopover();
   });
 
   el.btnCmdTrigger.addEventListener('click', (e) => {
@@ -928,6 +1111,7 @@ export function bindComposerEvents() {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && e.repeat && !e.shiftKey) { e.preventDefault(); return; }
     if (e.key === 'Escape') {
+      if (el.gitDialog?.open) return;
       if (state.tokenPopoverOpen) {
         hooks.setTokenPopoverOpen(false);
         return;
@@ -937,7 +1121,7 @@ export function bindComposerEvents() {
         return;
       }
       if (state.activePopover) {
-        closeAllPopovers();
+        closeAllPopovers(true);
         return;
       }
       if (state.searchOpen) {

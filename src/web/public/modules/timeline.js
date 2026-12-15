@@ -3,14 +3,16 @@ import { minimap } from './minimap.js';
 import { scrollController } from './scroll-controller.js';
 import {
   apiFetch,
+  viewParams,
   copyToClipboard,
   computePendingAgents,
   el,
   escapeAttr,
   formatTime,
   formatTokenCount,
-  getNodeAvatar,
   getNodeColor,
+  getRoomAgents,
+  isAgentInRoom,
   PERM_META,
   state,
   toast,
@@ -23,6 +25,9 @@ let hooks = {
   renderNodesAndInspector: () => {},
   insertIntoComposer: () => {},
   setComposerQuote: () => {},
+  openMembersPopover: () => {},
+  ensureAgentInRoom: async () => false,
+  openTurnSnapshot: () => {},
 };
 
 export function initTimeline(callbacks) {
@@ -71,17 +76,18 @@ export function renderHeaderAndConsole() {
       el.btnCopySessionId.classList.add('hidden');
     }
   }
-  el.cwdDisplay.textContent = state.cwd;
+  el.cwdDisplay.textContent = state.cwd.split(/[\\/]/).filter(Boolean).pop() || state.cwd;
+  el.cwdDisplay.title = state.cwd;
 
   const busy = state.isBusy || state.activeTurns.size > 0;
-  el.stateLabel.textContent = busy
+  el.stateLabel.textContent = state.waitingForWorkspace ? '等待工作区写入' : busy
     ? state.activeTurns.size > 1
-      ? `PARALLEL ×${state.activeTurns.size}`
-      : 'THINKING'
-    : 'STANDBY';
+      ? `并行 ×${state.activeTurns.size}`
+      : '思考中'
+    : '就绪';
 
   const tok = state.totalTokens || 0;
-  el.tokenLabel.textContent = formatTokenCount(tok) + ' TOK';
+  el.tokenLabel.textContent = formatTokenCount(tok) + ' tokens';
   if (el.btnTokenBreakdown) {
     el.btnTokenBreakdown.title = `本会话累计 ${tok.toLocaleString()} tokens（点击展开各模型消耗明细）`;
   }
@@ -99,56 +105,77 @@ export function renderHeaderAndConsole() {
   el.briefStripText.textContent = state.pinnedBrief || '';
   el.btnBriefTrigger.classList.toggle('lit', hasBrief);
 
-  if (el.cfgPreset && Array.isArray(state.presets) && !el.presetsPopulated) {
-    el.cfgPreset.innerHTML = '';
-    for (const p of state.presets) {
-      const o = document.createElement('option');
-      o.value = p.id;
-      o.textContent = `${p.name} — ${p.description}`;
-      el.cfgPreset.appendChild(o);
-    }
-    el.presetsPopulated = true;
-  }
-  el.cfgFallback.value = state.config.fallbackTarget;
-  el.cfgHops.value = String(state.config.maxAutoHops);
-  el.cfgHopsVal.textContent = String(state.config.maxAutoHops);
-
   hooks.updatePrimaryButton();
 }
 
+// Line drawings use the card's ink color and scale without external assets.
+function modeArt(mode) {
+  let lines = '';
+  if (mode === 'pass') {
+    for (let i = 0; i <= 26; i++) {
+      const y = 18 * Math.cos(i * Math.PI / 13);
+      lines += `<ellipse cx="${17 + i * 3}" cy="${37 + y}" rx="13" ry="16"/>`;
+    }
+  } else if (mode === 'rt') {
+    for (let i = 0; i < 36; i++) {
+      lines += `<ellipse cx="78" cy="37" rx="14" ry="25" transform="rotate(${i * 10} 56 37)"/>`;
+    }
+  } else {
+    for (let i = 0; i < 14; i++) {
+      lines += `<path d="M56 3 98 21 56 39 14 21Z" transform="translate(0 ${i * 2.45})"/>`;
+    }
+  }
+  return `<svg class="mode-art" aria-hidden="true" viewBox="0 0 112 74">${lines}</svg>`;
+}
+
 export function renderEmptyState() {
-  const enabled = (state.config?.agents || []).filter((a) => a.enabled);
+  const enabled = getRoomAgents();
+  if (enabled.length === 0) {
+    const hasGlobal = (state.config?.agents || []).length > 0;
+    el.timeline.innerHTML = `
+      <div class="empty-brief">
+        <h1 class="brief-title">当前讨论室暂无智能体</h1>
+        <p class="brief-desc">${hasGlobal ? '从全局智能体库勾选至少 1 位成员即可开始讨论' : '先接入至少 1 位智能体后再开始讨论'}</p>
+        <div class="starter-grid">
+          <button type="button" class="starter-card" data-starter="pick-members">
+            ${modeArt('pass')}
+            <span class="starter-label">${hasGlobal ? '选择讨论成员' : '添加智能体'}</span>
+            <span class="starter-sample">${hasGlobal ? '勾选需要参与本讨论室的智能体' : '连接本地 CLI 或模型 API'}</span>
+          </button>
+        </div>
+      </div>
+    `;
+    el.timeline.querySelector('[data-starter="pick-members"]')?.addEventListener('click', () => {
+      hooks.openMembersPopover();
+    });
+    return;
+  }
+
   const firstHandle = enabled[0] ? resolveAgentHandle(enabled[0].id) : '@all';
   const secondHandle = enabled[1] ? resolveAgentHandle(enabled[1].id) : '';
-  const passSample = secondHandle
-    ? `${firstHandle} 提出方案，行首 ${secondHandle} 请它挑刺`
-    : `${firstHandle} 分析当前问题并给出建议`;
   const passTemplate = secondHandle
     ? `${firstHandle} 请分析本项目的核心瓶颈，并在行首 ${secondHandle} 请队友挑刺补充`
     : `${firstHandle} 请分析本项目的核心瓶颈并给出建议`;
 
   el.timeline.innerHTML = `
     <div class="empty-brief">
-      <div class="brief-kicker">COMPOSER-FIRST // MULTI-AGENT WORKBENCH</div>
-      <div class="brief-title">把本地 AI CLI 拉进同一场脑暴</div>
-      <div class="brief-desc">
-        在下方输入框打 <code>@</code> 选择参会模型（行首 <code>@队友</code> 会自动接力传球），打 <code>/</code> 随时切换圆桌盲发、独立投票、背景约束或权限档位。
-      </div>
+      <h1 class="brief-title">今天想讨论什么？</h1>
+      <p class="brief-desc">直接输入一个想法，或选择一种讨论方式</p>
       <div class="starter-grid">
         <button type="button" class="starter-card" data-starter="pass">
-          <div class="starter-tag">01 // FREE PASS</div>
-          <div class="starter-label">双模型架构交锋</div>
-          <div class="starter-sample">${escapeAttr(passSample)}</div>
+          ${modeArt('pass')}
+          <span class="starter-label">${secondHandle ? '接力讨论' : '自由讨论'}</span>
+          <span class="starter-sample">${secondHandle ? '一位提案，另一位补充或反驳' : '从一个问题开始，深入分析'}</span>
         </button>
         <button type="button" class="starter-card" data-starter="rt">
-          <div class="starter-tag">02 // RT-3</div>
-          <div class="starter-label">三阶段圆桌脑暴</div>
-          <div class="starter-sample">并行盲发防锚定 → 交叉质询 → 扇入综合</div>
+          ${modeArt('rt')}
+          <span class="starter-label">圆桌脑暴</span>
+          <span class="starter-sample">${secondHandle ? '独立思考，交叉质询，汇总观点' : '需至少 2 位成员，可随时编辑加入'}</span>
         </button>
         <button type="button" class="starter-card" data-starter="vote">
-          <div class="starter-tag">03 // VOTE</div>
-          <div class="starter-label">多模型独立投票</div>
-          <div class="starter-sample">各自论证并打 [VOTE:选项]，自动计票</div>
+          ${modeArt('vote')}
+          <span class="starter-label">独立投票</span>
+          <span class="starter-sample">各自论证选项，自动统计票数</span>
         </button>
       </div>
     </div>
@@ -165,6 +192,186 @@ export function renderEmptyState() {
   });
   el.timeline.querySelector('[data-starter="rt"]')?.addEventListener('click', () => hooks.setComposerMode('roundtable'));
   el.timeline.querySelector('[data-starter="vote"]')?.addEventListener('click', () => hooks.setComposerMode('vote'));
+}
+
+export async function triggerCheckpointRollback(turnId) {
+  try {
+    await apiFetch(`/api/checkpoints/${encodeURIComponent(turnId)}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ force: false }),
+    });
+  } catch (err) {
+    if (err.status === 409 || err.message.includes('冲突') || err.message.includes('409')) {
+      if (window.confirm(`${err.message}\n\n是否强制覆盖当前磁盘改动并执行回滚？（回滚前会自动生成保护快照）`)) {
+        try {
+          await apiFetch(`/api/checkpoints/${encodeURIComponent(turnId)}/rollback`, {
+            method: 'POST',
+            body: JSON.stringify({ force: true }),
+          });
+        } catch (err2) {
+          toast(err2.message, 'error');
+        }
+      }
+    } else {
+      toast(err.message, 'error');
+    }
+  }
+}
+
+function renderDiffPanelHtml(report) {
+  const files = report?.files || [];
+  if (files.length === 0) {
+    return '<div class="diff-empty">无文本文件差异可展示。</div>';
+  }
+  return files
+    .map((f) => {
+      const linesHtml = String(f.patch || '')
+        .split('\n')
+        .map((line) => {
+          const cls = line.startsWith('+') && !line.startsWith('+++')
+            ? 'diff-line-add'
+            : line.startsWith('-') && !line.startsWith('---')
+              ? 'diff-line-del'
+              : line.startsWith('@@')
+                ? 'diff-line-hunk'
+                : 'diff-line-ctx';
+          return `<div class="${cls}">${escapeAttr(line)}</div>`;
+        })
+        .join('');
+      return `
+        <div class="diff-file">
+          <div class="diff-file-head">
+            <span>${escapeAttr(f.path)} <em class="diff-kind">[${escapeAttr(f.kind)}]</em></span>
+            <span class="diff-counts">+${Number(f.insertions || 0)} / -${Number(f.deletions || 0)}</span>
+          </div>
+          <div class="diff-pre">${linesHtml}</div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function buildVerifyCardElement(msg) {
+  const report = msg.meta?.verification || {};
+  const card = document.createElement('div');
+  card.className = `verify-card ${report.ok ? 'verify-ok' : 'verify-fail'}${report.stale ? ' verify-stale' : ''}`;
+  card.dataset.msgSeq = String(msg.seq);
+  card.dataset.msgId = msg.id;
+  card.dataset.senderId = 'system';
+
+  const statusTag = report.timedOut ? 'TIMEOUT' : report.ok ? 'PASS' : 'FAIL';
+  const durationLabel = typeof report.durationMs === 'number' ? `${(report.durationMs / 1000).toFixed(2)}s` : '';
+  const exitLabel = report.exitCode === null || report.exitCode === undefined ? '' : `exit ${report.exitCode}`;
+  const metaParts = [durationLabel, exitLabel, `#${String(msg.seq).padStart(3, '0')}`].filter(Boolean).join(' · ');
+
+  let fixTargetMsg = null;
+  if (!report.ok) {
+    const idx = (state.messages || []).findIndex((m) => m.seq === msg.seq);
+    const searchEnd = idx >= 0 ? idx : (state.messages || []).length;
+    for (let i = searchEnd - 1; i >= 0; i -= 1) {
+      const candidate = state.messages[i];
+      if (candidate?.role === 'agent') {
+        fixTargetMsg = candidate;
+        break;
+      }
+    }
+  }
+  const canRollback =
+    !report.ok &&
+    fixTargetMsg?.meta?.turnId &&
+    Number(fixTargetMsg?.meta?.workspaceChanges?.changedFiles || 0) > 0;
+
+  const fixAgent = fixTargetMsg
+    ? (state.config?.agents || []).find((a) => a.id === fixTargetMsg.senderId) || null
+    : null;
+  const fixHandle = fixAgent?.aliases?.[0] || (fixAgent ? `@${fixAgent.id}` : '');
+  const fixBtnHtml =
+    !report.ok && fixAgent
+      ? `<button type="button" class="btn-util-act verify-fix-btn">让 ${escapeAttr(fixAgent.name)} 修复报错</button>`
+      : '';
+  const rollbackBtnHtml = canRollback
+    ? `<button type="button" class="btn-util-act verify-rollback-btn" title="回滚该回合的工作区改动">↩ 回滚刚才修改</button>`
+    : '';
+
+  const excerptText = report.outputExcerpt || '';
+  const detailsOpen = !report.ok && excerptText ? 'open' : '';
+
+  card.innerHTML = `
+    <div class="verify-head">
+      <div class="verify-head-left">
+        <span class="verify-status-pill">${statusTag}</span>
+        <span class="verify-title">${escapeAttr(report.name || '客观验证')}</span>
+        <code class="verify-cmd">${escapeAttr(report.command || '')}</code>
+        <span class="verify-stale-badge ${report.stale ? '' : 'hidden'}" data-verify-stale="1" title="${escapeAttr(report.staleReason || '后续发生了工作区改动')}">STALE · 已过期</span>
+      </div>
+      <div class="verify-meta">${escapeAttr(metaParts)}</div>
+    </div>
+    <div class="verify-summary">${escapeAttr(report.summary || '')}</div>
+    ${
+      excerptText
+        ? `<details class="verify-details" ${detailsOpen}>
+            <summary>查看验证输出日志（${excerptText.length} chars）</summary>
+            <pre class="verify-output">${escapeAttr(excerptText)}</pre>
+          </details>`
+        : ''
+    }
+    <div class="verify-actions">
+      <button type="button" class="btn-util-act verify-rerun-btn">重新验证</button>
+      ${fixBtnHtml}
+      ${rollbackBtnHtml}
+    </div>
+  `;
+
+  card.querySelector('.verify-rerun-btn')?.addEventListener('click', async () => {
+    try {
+      await apiFetch('/api/verify', {
+        method: 'POST',
+        body: JSON.stringify({ verifierId: report.verifierId }),
+      });
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  if (fixAgent) {
+    card.querySelector('.verify-fix-btn')?.addEventListener('click', async () => {
+      if (!isAgentInRoom(fixAgent.id)) {
+        const added = await hooks.ensureAgentInRoom(fixAgent.id);
+        if (!added) return;
+      }
+      const tail = (excerptText || report.summary || '').slice(-260).replace(/\s+/g, ' ').trim();
+      hooks.setComposerMode('free');
+      hooks.setComposerQuote({
+        seq: msg.seq,
+        senderId: 'system',
+        senderName: `Verifier (${report.name})`,
+        color: '#aa4746',
+        excerpt: tail || report.summary || '验证失败',
+      });
+      hooks.insertIntoComposer(`${fixHandle} 请根据以上客观验证失败信息定位原因并修复：`);
+    });
+  }
+
+  if (canRollback) {
+    card.querySelector('.verify-rollback-btn')?.addEventListener('click', () => {
+      void triggerCheckpointRollback(fixTargetMsg.meta.turnId);
+    });
+  }
+
+  return card;
+}
+
+export function markVerifyCardsStale(messageIds, reason) {
+  const idSet = new Set(messageIds || []);
+  el.timeline.querySelectorAll('.verify-card[data-msg-id]').forEach((card) => {
+    if (!idSet.has(card.dataset.msgId)) return;
+    card.classList.add('verify-stale');
+    const badge = card.querySelector('[data-verify-stale]');
+    if (badge) {
+      badge.classList.remove('hidden');
+      if (reason) badge.title = reason;
+    }
+  });
 }
 
 function getMilestonePhaseBanner(phase) {
@@ -265,6 +472,15 @@ export function appendMessageCard(msg, scroll = true) {
     return;
   }
 
+  if (msg.phase === 'verify:report' && msg.meta?.verification) {
+    const verifyCard = buildVerifyCardElement(msg);
+    el.timeline.appendChild(verifyCard);
+    if (scroll) {
+      scrollController.onContentAppended({ isMessage: true, senderId: 'system' });
+    }
+    return;
+  }
+
   const card = document.createElement('article');
   card.dataset.msgSeq = String(msg.seq);
   card.dataset.senderId = msg.senderId || '';
@@ -272,17 +488,20 @@ export function appendMessageCard(msg, scroll = true) {
   const turnStatus = msg.meta?.status;
   const statusCls = turnStatus === 'failed' ? ' status-failed' : turnStatus === 'canceled' ? ' status-canceled' : '';
   const asideCls = isAsideMsg ? ' is-aside' : '';
-  card.className = `msg-card role-${msg.role}${statusCls}${asideCls}`;
+  const phaseCardCls =
+    msg.phase === 'session:compaction'
+      ? ' msg-card-compaction'
+      : msg.phase === 'checkpoint:rollback'
+        ? ' msg-card-rollback'
+        : '';
+  card.className = `msg-card role-${msg.role}${statusCls}${asideCls}${phaseCardCls}`;
 
   const visual = resolveAgentVisual(msg.senderId, {
     senderName: msg.senderName,
-    avatar: msg.meta?.avatar,
   });
   card.style.setProperty('--node-color', visual.color);
 
-  const seqText = `SEQ #${String(msg.seq).padStart(3, '0')}`;
-  const avatar = msg.role === 'agent' ? getNodeAvatar(msg.senderId, msg.meta?.avatar) : '';
-  const avatarHtml = avatar ? `<span class="msg-avatar" style="font-size:13px;line-height:1">${escapeAttr(avatar)}</span>` : '';
+  const seqText = `#${String(msg.seq).padStart(3, '0')}`;
   const modelBadge = msg.meta?.model ? `<span class="msg-badge">${escapeAttr(msg.meta.model)}</span>` : '';
   const statusBadge =
     turnStatus === 'failed'
@@ -297,12 +516,23 @@ export function appendMessageCard(msg, scroll = true) {
       : '';
   const inboxDelivery = msg.meta?.delivery === 'inbox' || msg.meta?.delivery === 'mixed';
   const inboxBadgeHtml = inboxDelivery
-    ? `<span class="msg-badge badge-inbox-pending" data-inbox-badge="1">📤 已投递步间信箱</span>`
+    ? `<span class="msg-badge badge-inbox-pending" data-inbox-badge="1">已投递步间信箱</span>`
     : '';
   const targetBadge =
     msg.targets && msg.targets.length > 0
       ? `<span class="msg-badge" data-target-badge="1">→ ${msg.targets.map((t) => escapeAttr(resolveAgentHandle(t))).join(' ')}</span>`
       : '';
+  const wsChanges = msg.meta?.workspaceChanges;
+  const checkpointTurnId = msg.meta?.turnId || wsChanges?.checkpointId;
+  const hasWorkspaceDelta = Boolean(wsChanges && Number(wsChanges.changedFiles || 0) > 0 && checkpointTurnId);
+  const deltaCardHtml = hasWorkspaceDelta
+    ? `<button type="button" class="turn-delta-card" data-turn-delta="1" title="查看本轮文件改动快照（新增 ${wsChanges.added?.length || 0} / 修改 ${wsChanges.modified?.length || 0} / 删除 ${wsChanges.deleted?.length || 0}）">
+        <svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg>
+        <strong>本轮改动 · ${wsChanges.changedFiles} 个文件</strong>
+        <span class="turn-delta-counts"><span class="git-add">+${wsChanges.insertions || 0}</span><span class="git-del">−${wsChanges.deletions || 0}</span></span>
+        <span class="turn-delta-go">查看差异 ›</span>
+      </button>`
+    : '';
 
   const durationMs = msg.meta?.durationMs;
   const usage = msg.meta?.usage;
@@ -377,26 +607,31 @@ export function appendMessageCard(msg, scroll = true) {
   }
 
   const isIncompleteTurn = turnStatus === 'failed' || turnStatus === 'canceled';
+  const senderExistsGlobally = (state.config?.agents || []).some((a) => a.id === msg.senderId);
+  const forkBtnHtml = `<button type="button" class="hover-act" data-hover="fork" title="从本条消息处分叉创建新会话">⑂ 分叉</button>`;
   const hoverBarHtml =
     msg.role === 'agent'
       ? `
         <div class="msg-hover-bar">
-          ${isIncompleteTurn ? `<button type="button" class="hover-act hover-act-retry" data-hover="retry">▶ 让 ${escapeAttr(visual.name)} 继续 / 重试</button>` : ''}
+          ${isIncompleteTurn && senderExistsGlobally ? `<button type="button" class="hover-act hover-act-retry" data-hover="retry">▶ 让 ${escapeAttr(visual.name)} 继续 / 重试</button>` : ''}
           <button type="button" class="hover-act" data-hover="challenge">让队友反驳</button>
           <button type="button" class="hover-act" data-hover="followup">追问</button>
           <button type="button" class="hover-act" data-hover="pin">钉为约束</button>
+          ${forkBtnHtml}
+          ${hasWorkspaceDelta ? '<button type="button" class="hover-act" data-hover="diff">Diff</button><button type="button" class="hover-act" data-hover="rollback" title="安全回滚此回合改动">↩ 回滚</button>' : ''}
           <button type="button" class="hover-act" data-hover="copy">复制</button>
           ${diag ? '<button type="button" class="hover-act" data-hover="trace">TRACE</button>' : ''}
         </div>
       `
-      : '';
+      : msg.role === 'user'
+        ? `<div class="msg-hover-bar">${forkBtnHtml}</div>`
+        : '';
 
   card.innerHTML = `
     <div class="msg-head">
       <div class="msg-head-left">
         <span class="msg-seq">${seqText}</span>
-        ${avatarHtml}
-        <span class="msg-sender">${escapeAttr(visual.name.toUpperCase())}</span>
+        <span class="msg-sender">${escapeAttr(visual.name)}</span>
         ${modelBadge}
         ${statusBadge}
         ${phaseBadge}
@@ -412,6 +647,7 @@ export function appendMessageCard(msg, scroll = true) {
     ${quoteHtml}
     ${processHtml}
     <div class="md-body">${renderMarkdown(msg.content)}</div>
+    ${deltaCardHtml}
     ${isLongCard ? '<button type="button" class="msg-expand-footer hidden">展开完整内容 ▾</button>' : ''}
     ${hoverBarHtml}
   `;
@@ -443,8 +679,21 @@ export function appendMessageCard(msg, scroll = true) {
     });
   }
 
+  card.querySelector('[data-hover="fork"]')?.addEventListener('click', async () => {
+    if (!state.sessionId) return;
+    try {
+      await apiFetch(`/api/sessions/${encodeURIComponent(state.sessionId)}/fork`, {
+        method: 'POST',
+        body: JSON.stringify({ upToSeq: msg.seq, switchTo: true }),
+      });
+      toast(`已从 #${String(msg.seq).padStart(3, '0')} 分叉并切换至新分支`);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  const hoverBar = card.querySelector('.msg-hover-bar');
   if (msg.role === 'agent') {
-    const hoverBar = card.querySelector('.msg-hover-bar');
     let tracePanel = null;
     let challengeMenu = null;
 
@@ -457,7 +706,7 @@ export function appendMessageCard(msg, scroll = true) {
     };
 
     const buildQuotePayload = () => {
-      const v = resolveAgentVisual(msg.senderId, { senderName: msg.senderName, avatar: msg.meta?.avatar });
+      const v = resolveAgentVisual(msg.senderId, { senderName: msg.senderName });
       const excerpt = msg.content.replace(/\s+/g, ' ').trim().slice(0, 120);
       return {
         seq: msg.seq,
@@ -474,9 +723,9 @@ export function appendMessageCard(msg, scroll = true) {
         closeChallengeMenu();
         return;
       }
-      const others = (state.config?.agents || []).filter((a) => a.enabled && a.id !== msg.senderId);
+      const others = getRoomAgents().filter((a) => a.id !== msg.senderId);
       if (others.length === 0) {
-        toast('没有其他启用的节点可反驳', 'error');
+        toast('当前讨论室没有其他成员可反驳', 'error');
         return;
       }
       challengeMenu = document.createElement('div');
@@ -509,9 +758,17 @@ export function appendMessageCard(msg, scroll = true) {
       setTimeout(() => document.addEventListener('click', onceClose), 0);
     });
 
-    hoverBar?.querySelector('[data-hover="followup"]')?.addEventListener('click', () => {
+    hoverBar?.querySelector('[data-hover="followup"]')?.addEventListener('click', async () => {
       const targetAgent = (state.config?.agents || []).find((a) => a.id === msg.senderId);
-      const handle = targetAgent?.aliases?.[0] || `@${msg.senderId}`;
+      if (!targetAgent) {
+        toast('该智能体已从全局配置中删除，无法继续追问', 'error');
+        return;
+      }
+      if (!isAgentInRoom(msg.senderId)) {
+        const added = await hooks.ensureAgentInRoom(msg.senderId);
+        if (!added) return;
+      }
+      const handle = targetAgent.aliases?.[0] || `@${msg.senderId}`;
       hooks.setComposerMode('free');
       hooks.setComposerQuote(buildQuotePayload());
       hooks.insertIntoComposer(handle);
@@ -542,6 +799,10 @@ export function appendMessageCard(msg, scroll = true) {
 
     hoverBar?.querySelector('[data-hover="retry"]')?.addEventListener('click', async () => {
       try {
+        if (!isAgentInRoom(msg.senderId)) {
+          const added = await hooks.ensureAgentInRoom(msg.senderId);
+          if (!added) return;
+        }
         await apiFetch('/api/continue', {
           method: 'POST',
           body: JSON.stringify({ agentIds: [msg.senderId], messageId: msg.id }),
@@ -607,6 +868,25 @@ export function appendMessageCard(msg, scroll = true) {
     });
   }
 
+  if (hasWorkspaceDelta) {
+    const openDeltaSnapshot = () =>
+      hooks.openTurnSnapshot({
+        turnId: checkpointTurnId,
+        seq: msg.seq,
+        senderId: msg.senderId,
+        senderName: visual.name,
+        timestamp: msg.timestamp,
+        wsChanges,
+      });
+
+    card.querySelector('[data-turn-delta]')?.addEventListener('click', openDeltaSnapshot);
+    hoverBar?.querySelector('[data-hover="diff"]')?.addEventListener('click', openDeltaSnapshot);
+
+    hoverBar?.querySelector('[data-hover="rollback"]')?.addEventListener('click', () => {
+      void triggerCheckpointRollback(checkpointTurnId);
+    });
+  }
+
   card.querySelectorAll('[data-copy-code]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const idx = btn.getAttribute('data-copy-code');
@@ -641,11 +921,10 @@ export function refreshRenderedCardVisuals() {
     if (!msg) return;
     const visual = resolveAgentVisual(msg.senderId, {
       senderName: msg.senderName,
-      avatar: msg.meta?.avatar,
     });
     card.style.setProperty('--node-color', visual.color);
     const senderEl = card.querySelector('.msg-sender');
-    if (senderEl) senderEl.textContent = visual.name.toUpperCase();
+    if (senderEl) senderEl.textContent = visual.name;
     const targetBadge = card.querySelector('[data-target-badge]');
     if (targetBadge && msg.targets?.length) {
       targetBadge.textContent = `→ ${msg.targets.map((t) => resolveAgentHandle(t)).join(' ')}`;
@@ -657,7 +936,7 @@ export function appendRelayDivider(fromName, toIds, hop) {
   const div = document.createElement('div');
   div.className = 'relay-divider';
   const targetsText = (toIds || []).map((id) => resolveAgentHandle(id)).join(' ');
-  div.textContent = `RELAY HOP #${hop} · ${fromName.toUpperCase()} ──▶ ${targetsText}`;
+  div.textContent = `接力 #${hop} · ${fromName} → ${targetsText}`;
   el.timeline.appendChild(div);
   scrollController.onContentAppended({ isMessage: false });
 }
@@ -727,12 +1006,12 @@ export function scheduleLiveBayRender() {
 }
 
 const INBOX_BADGE_META = {
-  queued: { icon: '📤', label: '等待步间投递', cls: 'badge-inbox-pending' },
-  delivery_unknown: { icon: '⚠', label: '投递结果不明', cls: 'badge-inbox-pending' },
-  hook_emitted: { icon: '📬', label: 'Hook 已转交', cls: 'badge-inbox-delivered' },
-  fallback_pending: { icon: '⏳', label: '等待本轮结束后接力', cls: 'badge-inbox-pending' },
-  followup_started: { icon: '🔄', label: '正在接力处理', cls: 'badge-inbox-pending' },
-  turn_completed: { icon: '✅', label: '对应回合已完成', cls: 'badge-inbox-delivered' },
+  queued: { label: '等待步间投递', cls: 'badge-inbox-pending' },
+  delivery_unknown: { label: '投递结果不明', cls: 'badge-inbox-pending' },
+  hook_emitted: { label: 'Hook 已转交', cls: 'badge-inbox-delivered' },
+  fallback_pending: { label: '等待本轮结束后接力', cls: 'badge-inbox-pending' },
+  followup_started: { label: '正在接力处理', cls: 'badge-inbox-pending' },
+  turn_completed: { label: '对应回合已完成', cls: 'badge-inbox-delivered' },
 };
 
 export function markInboxDeliveredOnCard(seqs, agentName, deliveryState = 'hook_emitted') {
@@ -750,7 +1029,7 @@ export function markInboxDeliveredOnCard(seqs, agentName, deliveryState = 'hook_
       left.appendChild(badge);
     }
     badge.className = `msg-badge ${meta.cls}`;
-    badge.textContent = `${meta.icon} ${agentName} ${meta.label}`;
+    badge.textContent = `${agentName} ${meta.label}`;
   }
 }
 
@@ -761,7 +1040,7 @@ function triggerWhisperForTurn(turn) {
 }
 
 function getIdleEnabledAgents() {
-  return (state.config?.agents || []).filter((a) => a.enabled && !state.activeTurns.has(a.id));
+  return getRoomAgents().filter((a) => !state.activeTurns.has(a.id));
 }
 
 function triggerAsideReviewForTurn(turn) {
@@ -805,15 +1084,15 @@ function createLiveCardDom(turn) {
   card.innerHTML = `
     <div class="live-card-head">
       <div class="live-card-title-wrap">
-        <span style="color:${color};font-weight:700">● ${escapeAttr(visual.name.toUpperCase())} <span style="color:var(--text-muted);font-weight:400">${escapeAttr(subtitle)}</span></span>
+        <span style="color:${color};font-weight:700">● ${escapeAttr(visual.name)} <span style="color:var(--text-muted);font-weight:400">${escapeAttr(subtitle)}</span></span>
         <span class="live-clock" style="color:var(--text-muted);font-size:11px"></span>
         <span class="live-lease-tag hidden"></span>
         <span class="live-inbox-tag hidden"></span>
       </div>
       <div class="live-card-actions">
         <span class="live-tool-tag hidden"></span>
-        <button type="button" class="live-act-btn hidden" data-live-act="aside-review" title="让空闲节点实时审阅此圆桌成员进度并在需要时递纸条">👀 旁路评议</button>
-        <button type="button" class="live-act-btn" data-live-act="whisper" title="向此节点发送步间纸条（不打断）">💬 递纸条</button>
+        <button type="button" class="live-act-btn hidden" data-live-act="aside-review" title="让空闲节点实时审阅此圆桌成员进度并在需要时递纸条">旁路评议</button>
+        <button type="button" class="live-act-btn" data-live-act="whisper" title="向此节点发送步间纸条（不打断）">递纸条</button>
         <button type="button" class="live-act-btn danger" data-live-act="stop" title="仅中止此节点，不影响其他正在运行的节点">■ 停</button>
       </div>
     </div>
@@ -877,7 +1156,7 @@ function renderLiveCompactBar() {
       <span class="live-compact-name">${escapeAttr(visual.name)}</span>
       <span class="live-compact-clock">0s</span>
       ${toolLabel ? `<span class="live-compact-tool">${escapeAttr(toolLabel)}</span>` : ''}
-      <button type="button" class="live-act-btn" data-act="whisper" title="递纸条">💬</button>
+      <button type="button" class="live-act-btn" data-act="whisper" title="递纸条">递纸条</button>
       <button type="button" class="live-act-btn danger" data-act="stop" title="停止此节点">■</button>
     `;
     chip.querySelector('[data-act="whisper"]')?.addEventListener('click', () => triggerWhisperForTurn(turn));
@@ -922,7 +1201,7 @@ export function renderLiveBay() {
   el.liveGrid.classList.toggle('hidden', state.liveBayCompact);
 
   el.liveBayTitle.textContent =
-    count > 1 ? `PARALLEL SIGNAL STREAM (${count} NODES ACTIVE)` : 'LIVE SIGNAL STREAM';
+    count > 1 ? `${count} 位成员正在并行讨论` : '正在回复';
 
   for (const [id, entry] of liveCardRegistry.entries()) {
     if (state.activeTurns.get(id)?.turnId !== entry.turnId) {
@@ -932,12 +1211,12 @@ export function renderLiveBay() {
   }
 
   const idleAsideAgents = state.activeProtocol === 'roundtable' && !state.strictBlind ? getIdleEnabledAgents() : [];
-  const key = JSON.stringify(idleAsideAgents.map(a => [a.id, a.name, a.avatar, a.color]));
+  const key = JSON.stringify(idleAsideAgents.map(a => [a.id, a.name, a.color]));
   if (el.liveAsideBar && key !== asideKey) {
     asideKey = key;
     if (idleAsideAgents.length > 0) {
       el.liveAsideBar.classList.remove('hidden');
-      el.liveAsideBar.innerHTML = '<span class="live-aside-label">👀 空闲可旁路协作：</span>';
+      el.liveAsideBar.innerHTML = '<span class="live-aside-label">空闲可旁路协作：</span>';
       for (const ag of idleAsideAgents) {
         const visual = resolveAgentVisual(ag.id);
         const btn = document.createElement('button');
@@ -945,7 +1224,7 @@ export function renderLiveBay() {
         btn.className = 'live-aside-chip';
         btn.style.setProperty('--node-color', visual.color);
         btn.title = `点击 @${ag.name} 并发旁路交流（可实时查看运行中队友进度并代你递纸条）`;
-        btn.textContent = `${ag.avatar ? `${ag.avatar} ` : ''}@${ag.name}`;
+        btn.textContent = `@${ag.name}`;
         btn.addEventListener('click', () => {
           hooks.setComposerMode('free');
           hooks.insertIntoComposer(resolveAgentHandle(ag.id), { focus: true });
@@ -973,10 +1252,10 @@ export function renderLiveBay() {
     if (entry.leaseTag) {
       const roomWritable = state.config?.permissionMode && state.config.permissionMode !== 'read-only';
       if (turn.hasWriteLease) {
-        entry.leaseTag.textContent = '🔒 写锁';
+        entry.leaseTag.textContent = '写锁';
         entry.leaseTag.className = 'live-lease-tag lease-write';
       } else if (roomWritable && turn.effectivePermissionMode === 'read-only') {
-        entry.leaseTag.textContent = '👁 只读参谋';
+        entry.leaseTag.textContent = '只读参谋';
         entry.leaseTag.className = 'live-lease-tag lease-ro';
       } else {
         entry.leaseTag.className = 'live-lease-tag hidden';
@@ -988,10 +1267,10 @@ export function renderLiveBay() {
       const deliv = turn.deliveredInboxCount || 0;
       if (pend > 0) {
         entry.inboxTag.textContent =
-          turn.hookSupported === false ? `⏳ ${pend} 等待本轮结束后接力` : `📤 ${pend} 等待步间投递`;
+          turn.hookSupported === false ? `${pend} 等待本轮结束后接力` : `${pend} 等待步间投递`;
         entry.inboxTag.className = 'live-inbox-tag inbox-pending';
       } else if (deliv > 0) {
-        entry.inboxTag.textContent = `📬 ${deliv} Hook 已转交`;
+        entry.inboxTag.textContent = `${deliv} Hook 已转交`;
         entry.inboxTag.className = 'live-inbox-tag inbox-delivered';
       } else if (
         turn.hookSupported === false &&
@@ -999,7 +1278,7 @@ export function renderLiveBay() {
         ['untrusted', 'not-configured', 'unsupported'].includes(turn.hookStatus)
       ) {
         entry.inboxTag.textContent =
-          turn.hookStatus === 'untrusted' ? '🔓 未信任 · 收尾接力' : '🟡 当前使用收尾接力';
+          turn.hookStatus === 'untrusted' ? '未信任 · 收尾接力' : '当前使用收尾接力';
         entry.inboxTag.title =
           turn.hookStatus === 'untrusted'
             ? '当前目录尚未加入 Codex 受信任列表，可在右侧检查器复制一次性授权命令开启步间 Hook'
@@ -1099,31 +1378,43 @@ export function renderContextRibbon() {
 
   if (state.pingPongHit) {
     actions.push({
-      label: '⚖ 立即总结分歧交我拍板',
+      label: '立即总结分歧交我拍板',
       warn: true,
       onClick: () => void apiFetch('/api/summarize', { method: 'POST', body: JSON.stringify({}) }),
     });
   } else if (state.lastWaveAgents.size >= 2 || state.messages.length >= 4) {
     actions.push({
-      label: '⚡ 提炼共识与分歧',
+      label: '提炼共识与分歧',
       onClick: () => void apiFetch('/api/summarize', { method: 'POST', body: JSON.stringify({}) }),
     });
     actions.push({
-      label: '🗳 发起投票拍板',
+      label: '发起投票',
       onClick: () => hooks.setComposerMode('vote'),
     });
   }
 
   if (state.messages.length >= 2) {
     actions.push({
-      label: '↻ 启动圆桌深挖',
+      label: '展开圆桌讨论',
       onClick: () => hooks.setComposerMode('roundtable'),
     });
     actions.push({
-      label: '↓ 导出 .MD',
+      label: '导出 Markdown',
       onClick: () => {
-        window.location.href = '/api/export';
+        window.location.href = '/api/export?' + viewParams();
       },
+    });
+  }
+
+  // Proactive non-destructive compaction hint when older messages start overflowing window budget.
+  const latestAgentDiag = [...(state.messages || [])].reverse().find((m) => m.role === 'agent' && m.meta?.diagnostics?.promptSummary);
+  const droppedCount = Number(latestAgentDiag?.meta?.diagnostics?.promptSummary?.droppedMessages || 0);
+  const compactBoundary = state.compaction?.upToSeq || 0;
+  const hasNewUncovered = (state.messages || []).some((m) => m.seq > compactBoundary && m.phase !== 'session:compaction');
+  if (droppedCount >= 8 && hasNewUncovered) {
+    actions.push({
+      label: `压缩前序里程碑 (已溢出 ${droppedCount} 条)`,
+      onClick: () => void apiFetch('/api/compact', { method: 'POST', body: JSON.stringify({}) }).catch((err) => toast(err.message, 'error')),
     });
   }
 
@@ -1241,9 +1532,8 @@ export function renderTokenPopover() {
 
   const rowsHtml = rows
     .map((r) => {
-      const visual = resolveAgentVisual(r.senderId, { senderName: r.senderName, avatar: r.avatar });
+      const visual = resolveAgentVisual(r.senderId, { senderName: r.senderName });
       const color = visual.color;
-      const avatar = getNodeAvatar(r.senderId, r.avatar);
       const pct = total > 0 ? Math.round((r.totalTokens / total) * 100) : 0;
       const totalStr = r.hasUsage ? `${formatTokenCount(r.totalTokens)} TOK` : '未上报';
       const pctHtml = r.hasUsage && total > 0 ? `<span class="tok-row-pct">${pct}%</span>` : '';
@@ -1264,7 +1554,6 @@ export function renderTokenPopover() {
         <div class="tok-row" style="--node-color:${color}" title="合计 ${r.totalTokens.toLocaleString()} tokens (输入 ${r.inputTokens.toLocaleString()} / 输出 ${r.outputTokens.toLocaleString()}${r.thinkingTokens ? ` / 思考 ${r.thinkingTokens.toLocaleString()}` : ''})">
           <div class="tok-row-top">
             <div class="tok-row-name">
-              ${avatar ? `<span>${escapeAttr(avatar)}</span>` : ''}
               <span>${escapeAttr(visual.name)}</span>
               ${modelHtml}
             </div>

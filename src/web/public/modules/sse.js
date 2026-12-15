@@ -1,8 +1,17 @@
-import { restoreSessionDraft, saveSessionDraft, updatePrimaryButton } from './composer.js';
-import { renderDecisionLedger, renderNodesAndInspector, renderSessionList } from './inspector.js';
+import { renderMembersPopover, restoreSessionDraft, saveSessionDraft, updatePrimaryButton } from './composer.js';
+import {
+  clearTelemetry,
+  renderDecisionLedger,
+  renderNodesAndInspector,
+  renderProjectMemory,
+  renderSessionList,
+  renderVerifiers,
+  runDoctorCheck,
+} from './inspector.js';
 import { minimap } from './minimap.js';
+import { fetchGitStatus, onSessionChangedForGit, renderGitPanel, renderGitTopbarButton } from './git-panel.js';
 import { scrollController } from './scroll-controller.js';
-import { el, pushTelemetry, state, toast } from './state.js';
+import { el, pushTelemetry, state, toast, viewParams } from './state.js';
 import { renderStudioNodeList } from './studio.js';
 import {
   appendMessageCard,
@@ -13,6 +22,7 @@ import {
   ensureActiveTurn,
   hydrateActiveTurns,
   markInboxDeliveredOnCard,
+  markVerifyCardsStale,
   refreshRenderedCardVisuals,
   refreshSearchAgentOptions,
   renderContextRibbon,
@@ -25,7 +35,10 @@ import { invalidateVisualCache } from './visuals.js';
 
 export function applyStateSync(snapshot, patch = false) {
   const prevSessionId = state.sessionId;
-  const visualsChanged = patch && JSON.stringify(snapshot.config.agents) !== JSON.stringify(state.config?.agents);
+  const visualsChanged = patch && (
+    JSON.stringify(snapshot.config.agents) !== JSON.stringify(state.config?.agents) ||
+    JSON.stringify(snapshot.roomMemberIds) !== JSON.stringify(state.roomMemberIds)
+  );
   const sessionChanged = snapshot.sessionId !== prevSessionId;
   if (sessionChanged && prevSessionId) {
     scrollController.saveSessionPosition(prevSessionId);
@@ -33,16 +46,27 @@ export function applyStateSync(snapshot, patch = false) {
   }
 
   state.sessionId = snapshot.sessionId;
+  if (sessionChanged) {
+    try { sessionStorage.setItem('brainstormic.session', state.sessionId); } catch { /* disabled */ }
+  }
+  state.backgroundSessions = !!snapshot.backgroundSessions;
+  state.git.supported = Boolean(snapshot.capabilities?.git);
+  state.waitingForWorkspace = !!snapshot.waitingForWorkspace;
   state.sessionTitle = snapshot.sessionTitle || '新讨论室';
   state.cwd = snapshot.cwd;
   state.isBusy = snapshot.isBusy;
   state.strictBlind = Boolean(snapshot.strictBlind);
   state.activeProtocol = snapshot.activeProtocol || null;
   state.pinnedBrief = snapshot.pinnedBrief || '';
+  state.verifiers = snapshot.verifiers || [];
+  state.compaction = snapshot.compaction || null;
+  state.projectMemory = snapshot.projectMemory || { content: '', enabled: true, truncated: false, path: '' };
   state.decisionLedger = snapshot.decisionLedger || null;
   state.presets = snapshot.presets || [];
   state.effortOptionsByAdapter = snapshot.effortOptionsByAdapter || {};
   state.config = snapshot.config;
+  state.roomMemberIds = Array.isArray(snapshot.roomMemberIds) ? [...snapshot.roomMemberIds] : null;
+  state.hasExplicitMembers = Boolean(snapshot.hasExplicitMembers);
   state.messages = snapshot.messages || [];
   state.sessions = snapshot.sessions || [];
   state.pendingTargets = snapshot.pendingTargets || [];
@@ -53,13 +77,17 @@ export function applyStateSync(snapshot, patch = false) {
 
   hydrateActiveTurns(snapshot.activeTurns);
 
+  if (!prevSessionId) void runDoctorCheck(true);
   if (sessionChanged) {
+    clearTelemetry();
     state.lastWaveAgents.clear();
     state.lastFailureHint = null;
     state.pingPongHit = false;
     restoreSessionDraft(snapshot.sessionId);
     renderTimelineFull();
     scrollController.restoreSessionPosition(snapshot.sessionId);
+    onSessionChangedForGit();
+    if (state.git.supported) void fetchGitStatus(false);
   } else if (!patch) {
     for (const m of state.messages) {
       appendMessageCard(m, true);
@@ -67,21 +95,51 @@ export function applyStateSync(snapshot, patch = false) {
     refreshRenderedCardVisuals();
   } else if (visualsChanged) {
     refreshRenderedCardVisuals();
+    if (!state.messages.length) renderTimelineFull();
   }
   renderHeaderAndConsole();
-  renderSessionList();
+  if (!state.renamingSessionId) renderSessionList();
   renderNodesAndInspector();
   renderDecisionLedger();
+  renderProjectMemory();
+  renderVerifiers();
   renderLiveBay();
   renderContextRibbon();
   refreshSearchAgentOptions();
   if (state.searchOpen) applyTimelineSearch({ jump: false });
   minimap.scheduleRefresh();
   if (state.studioOpen) renderStudioNodeList();
+  if (state.activePopover === 'members') renderMembersPopover();
+  renderGitTopbarButton();
+  if (state.rightPanelMode === 'git') renderGitPanel();
 }
 
 export function handleWireEvent(ev) {
   switch (ev.type) {
+    case 'git_changed': {
+      if (!state.git.supported) break;
+      if (state.git.status && ev.revision && ev.revision !== state.git.status.revision) {
+        if (state.git.activePlan || el.gitDialog?.open) {
+          state.git.staleNotice = '仓库状态已发生变化，请刷新并核对后再操作。';
+        }
+      }
+      void fetchGitStatus(true);
+      break;
+    }
+
+    case 'session_list': {
+      state.sessions = ev.sessions;
+      const current = ev.sessions.find(s => s.id === state.sessionId);
+      const waiting = current?.activity === 'waiting';
+      if (waiting || state.waitingForWorkspace || (current?.activity === 'running' && !state.isBusy)) {
+        state.waitingForWorkspace = waiting;
+        state.isBusy = waiting || current?.activity === 'running' || state.activeTurns.size > 0;
+        renderHeaderAndConsole();
+      }
+      if (!state.renamingSessionId) renderSessionList();
+      break;
+    }
+
     case 'state_patch':
       applyStateSync({ ...ev.state, messages: state.messages }, true);
       break;
@@ -113,6 +171,7 @@ export function handleWireEvent(ev) {
       break;
 
     case 'turn_start':
+      state.waitingForWorkspace = false;
       state.isBusy = true;
       state.activeTurns.set(ev.agentId, {
         turnId: ev.turnId || '',
@@ -137,6 +196,7 @@ export function handleWireEvent(ev) {
       });
       renderHeaderAndConsole();
       renderNodesAndInspector();
+      renderVerifiers();
       renderLiveBay();
       renderContextRibbon();
       break;
@@ -185,6 +245,7 @@ export function handleWireEvent(ev) {
       }
       renderHeaderAndConsole();
       renderNodesAndInspector();
+      renderVerifiers();
       renderLiveBay();
       renderContextRibbon();
       break;
@@ -212,6 +273,7 @@ export function handleWireEvent(ev) {
       state.activeProtocol = ev.protocol || null;
       renderHeaderAndConsole();
       renderNodesAndInspector();
+      renderVerifiers();
       renderLiveBay();
       updatePrimaryButton();
       break;
@@ -228,12 +290,50 @@ export function handleWireEvent(ev) {
       break;
     }
 
+    case 'verify_result': {
+      const r = ev.report;
+      pushTelemetry(
+        `${r.ok ? '验证通过' : '验证失败'}：${r.name} (${r.summary})`,
+        r.ok ? 'phase' : 'warn',
+      );
+      break;
+    }
+
+    case 'verify_stale': {
+      const idSet = new Set(ev.messageIds || []);
+      state.messages = (state.messages || []).map((m) => {
+        if (!idSet.has(m.id) || m.phase !== 'verify:report' || !m.meta?.verification) return m;
+        return {
+          ...m,
+          meta: {
+            ...m.meta,
+            verification: {
+              ...m.meta.verification,
+              stale: true,
+              ...(ev.reason ? { staleReason: ev.reason } : {}),
+            },
+          },
+        };
+      });
+      markVerifyCardsStale(ev.messageIds || [], ev.reason);
+      if (ev.reason) {
+        pushTelemetry(`先前验证证据已标记过时：${ev.reason}`, 'warn');
+      }
+      break;
+    }
+
     case 'ledger_update':
       state.decisionLedger = ev.ledger || null;
       renderDecisionLedger();
       if (ev.ledger) {
         pushTelemetry(`决策账本已更新（共识 ${ev.ledger.consensus?.length || 0} / 分歧 ${ev.ledger.disagreements?.length || 0}）`);
       }
+      break;
+
+    case 'session_compacted':
+      state.compaction = ev.compaction || null;
+      pushTelemetry(`里程碑压缩完成（覆盖至 #${String(ev.compaction?.upToSeq || 0).padStart(3, '0')}）`, 'phase');
+      renderContextRibbon();
       break;
 
     case 'inbox_queued': {
@@ -249,8 +349,8 @@ export function handleWireEvent(ev) {
         markInboxDeliveredOnCard([ev.seq], ev.agentName, deliveryState);
       }
       const modeHint = ev.hookSupported ? '等待步间投递' : '当前使用收尾接力，等待本轮结束后接力';
-      toast(`📤 已向 ${ev.agentName} 投递纸条（${modeHint}）`);
-      pushTelemetry(`📤 步间信箱 → ${ev.agentName} (${ev.fromName}): ${ev.preview} [${modeHint}]`, 'pass');
+      toast(`已向 ${ev.agentName} 投递纸条（${modeHint}）`);
+      pushTelemetry(`步间信箱 → ${ev.agentName} (${ev.fromName}): ${ev.preview} [${modeHint}]`, 'pass');
       break;
     }
 
@@ -263,17 +363,17 @@ export function handleWireEvent(ev) {
         scheduleLiveBayRender();
       }
       markInboxDeliveredOnCard(ev.seqs || [], ev.agentName, ev.deliveryState || 'hook_emitted');
-      toast(`📬 ${ev.agentName} Hook 已转交新消息`);
-      pushTelemetry(`📬 ${ev.agentName} Hook 已转交 ${count} 条消息（待回合确认完成）`, 'phase');
+      toast(`${ev.agentName} Hook 已转交新消息`);
+      pushTelemetry(`${ev.agentName} Hook 已转交 ${count} 条消息（待回合确认完成）`, 'phase');
       break;
     }
 
     case 'inbox_status': {
       const stateLabel = ev.deliveryState === 'delivery_unknown' ? '投递结果不明，请核对后决定是否补发' :
         ev.deliveryState === 'followup_started'
-          ? '🔄 正在接力处理未读消息'
+          ? '正在接力处理未读消息'
           : ev.deliveryState === 'turn_completed'
-            ? '✅ 对应回合已完成'
+            ? '对应回合已完成'
             : ev.deliveryState;
       markInboxDeliveredOnCard(ev.seqs || [], ev.agentName, ev.deliveryState);
       pushTelemetry(`${ev.agentName}: ${stateLabel}`, 'phase');
@@ -288,12 +388,19 @@ export function handleWireEvent(ev) {
 }
 
 export function connectSse() {
-  const es = new EventSource('/api/events?compact=1');
+  let session = state.sessionId;
+  if (!session) {
+    try { session = sessionStorage.getItem('brainstormic.session') || ''; } catch { /* disabled */ }
+  }
+  const es = new EventSource('/api/events?compact=1&' + viewParams(session));
   es.onopen = () => {
     el.sseLed.className = 'led led-green';
   };
   es.onerror = () => {
     el.sseLed.className = 'led led-red led-pulse';
+    // The original EventSource URL may refer to a previous selection.
+    es.close();
+    setTimeout(connectSse, 1500);
   };
   es.onmessage = (msg) => {
     try {
@@ -305,8 +412,9 @@ export function connectSse() {
         return;
       }
       handleWireEvent(ev);
-    } catch {
-      // ignore keepalive
+    } catch (error) {
+      console.error('Failed to process room event', error);
+      toast('讨论室更新失败，请刷新页面重试', 'error');
     }
   };
 }

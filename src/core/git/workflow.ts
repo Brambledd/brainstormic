@@ -1,0 +1,985 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { PermissionMode } from '../types.js';
+import { readEntryDiff, type GitDiffResult } from './diff.js';
+import { GitDriver } from './driver.js';
+import {
+  readRepositoryStatus,
+  type GitFileEntry,
+  type GitLayer,
+  type GitStatusSnapshot,
+} from './status.js';
+
+export class GitServiceError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly details?: Readonly<Record<string, unknown>>,
+  ) {
+    super(message);
+  }
+}
+
+export interface GitPermissionsView {
+  readonly canRead: boolean;
+  readonly canWrite: boolean;
+  readonly writeDisabledReason?: string;
+}
+
+export interface GitStatusResponse extends GitStatusSnapshot {
+  readonly permissions: GitPermissionsView;
+  readonly busy: boolean;
+  readonly activeOperation?: string;
+}
+
+export interface GitDiffResponse extends GitDiffResult {
+  readonly fileToken?: string;
+}
+
+export interface GitCommitPlanResponse {
+  readonly planId: string;
+  readonly repoId: string;
+  readonly branch: string;
+  readonly headOid: string;
+  readonly treeOid: string;
+  readonly files: readonly GitFileEntry[];
+  readonly unstagedCount: number;
+  readonly expiresAt: number;
+  readonly warnings: readonly string[];
+}
+
+export interface GitCommitResult {
+  readonly ok: true;
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly branch: string;
+  readonly revision: string;
+  readonly warnings: readonly string[];
+  readonly treeMismatch?: boolean;
+  readonly status: GitStatusResponse;
+}
+
+export interface GitStageResult {
+  readonly ok: true;
+  readonly action: 'stage' | 'unstage';
+  readonly path: string;
+  readonly revision: string;
+  readonly status: GitStatusResponse;
+}
+
+export type GitOperationStatus = 'running' | 'succeeded' | 'failed' | 'unknown';
+
+export interface GitOperationRecord {
+  readonly requestId: string;
+  readonly op: 'stage' | 'unstage' | 'commit';
+  readonly view: string;
+  readonly sessionId: string;
+  readonly paramsDigest: string;
+  status: GitOperationStatus;
+  result?: unknown;
+  error?: string;
+  code?: string;
+  readonly startedAt: number;
+  finishedAt?: number;
+}
+
+export interface GitChangedEvent {
+  readonly type: 'git_changed';
+  readonly repoId: string;
+  readonly revision: string;
+  readonly reason: string;
+  readonly busy: boolean;
+  readonly availability: GitStatusSnapshot['availability'];
+}
+
+interface FileTokenRecord {
+  readonly token: string;
+  readonly repoId: string;
+  readonly repoRoot: string;
+  readonly view: string;
+  readonly sessionId: string;
+  readonly fileId: string;
+  readonly path: string;
+  readonly oldPath?: string;
+  readonly layer: GitLayer;
+  readonly headOid: string | null;
+  readonly indexHash?: string;
+  readonly contentFingerprint: string;
+  readonly issuedAt: number;
+  consumed: boolean;
+}
+
+interface CommitPlanRecord {
+  readonly planId: string;
+  readonly repoId: string;
+  readonly repoRoot: string;
+  readonly view: string;
+  readonly sessionId: string;
+  readonly branch: string;
+  readonly headOid: string;
+  readonly treeOid: string;
+  readonly files: readonly GitFileEntry[];
+  readonly warnings: readonly string[];
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  consumed: boolean;
+}
+
+const TOKEN_TTL_MS = 10 * 60_000;
+const PLAN_TTL_MS = 5 * 60_000;
+const STATUS_CACHE_MS = 1_500;
+const POLL_INTERVAL_MS = 4_000;
+const MAX_TOKENS = 500;
+const MAX_PLANS = 100;
+const MAX_OPERATIONS = 500;
+
+function digestParams(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+export interface GitServiceOptions {
+  readonly cwd: string;
+  readonly driver?: GitDriver;
+  readonly isAgentBusy: () => boolean;
+  readonly getPermissionMode: () => PermissionMode;
+  readonly isRemote: () => boolean;
+  readonly onChanged?: (event: GitChangedEvent) => void;
+  readonly pollIntervalMs?: number;
+}
+
+export class GitService {
+  private readonly cwd: string;
+  private readonly driver: GitDriver;
+  private readonly isAgentBusy: () => boolean;
+  private readonly getPermissionMode: () => PermissionMode;
+  private readonly isRemote: () => boolean;
+  private readonly onChanged?: (event: GitChangedEvent) => void;
+  private readonly pollIntervalMs: number;
+
+  private cachedStatus: GitStatusSnapshot | null = null;
+  private inFlightStatus: Promise<GitStatusSnapshot> | null = null;
+  private lastEmittedKey = '';
+  private pollTimer: NodeJS.Timeout | undefined;
+  private hasStatusConsumer = false;
+  private disposed = false;
+
+  private activeWriteOp: { readonly op: string; readonly startedAt: number } | null = null;
+  private readonly tokens = new Map<string, FileTokenRecord>();
+  private readonly plans = new Map<string, CommitPlanRecord>();
+  private readonly operations = new Map<string, GitOperationRecord>();
+
+  constructor(options: GitServiceOptions) {
+    this.cwd = options.cwd;
+    this.driver = options.driver ?? new GitDriver();
+    this.isAgentBusy = options.isAgentBusy;
+    this.getPermissionMode = options.getPermissionMode;
+    this.isRemote = options.isRemote;
+    this.onChanged = options.onChanged;
+    this.pollIntervalMs = options.pollIntervalMs ?? POLL_INTERVAL_MS;
+  }
+
+  get isWriteBusy(): boolean {
+    return this.activeWriteOp !== null;
+  }
+
+  setPollingActive(active: boolean): void {
+    if (this.disposed) return;
+    if (active && !this.pollTimer) {
+      this.pollTimer = setInterval(() => {
+        if (this.disposed || this.activeWriteOp) return;
+        void this.refreshAndNotify('poll');
+      }, this.pollIntervalMs);
+      this.pollTimer.unref();
+    } else if (!active && this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+
+  invalidate(reason: string): void {
+    if (this.disposed) return;
+    this.cachedStatus = null;
+    if (this.hasStatusConsumer || this.pollTimer) {
+      void this.refreshAndNotify(reason);
+    }
+  }
+
+  private async refreshAndNotify(reason: string): Promise<void> {
+    try {
+      const raw = await this.fetchRawStatus(true);
+      const status = this.decorateStatus(raw);
+      this.emitIfChanged(status, reason);
+    } catch {
+      // Non-fatal background refresh failure
+    }
+  }
+
+  private emitIfChanged(status: GitStatusResponse, reason: string): void {
+    const nextKey = `${status.repoId}|${status.revision}|${status.availability}|${status.busy}`;
+    if (nextKey !== this.lastEmittedKey) {
+      this.lastEmittedKey = nextKey;
+      this.onChanged?.({
+        type: 'git_changed',
+        repoId: status.repoId,
+        revision: status.revision,
+        reason,
+        busy: status.busy,
+        availability: status.availability,
+      });
+    }
+  }
+
+  private computePermissions(snapshot: GitStatusSnapshot): GitPermissionsView {
+    if (snapshot.availability !== 'ready') {
+      return { canRead: false, canWrite: false, writeDisabledReason: snapshot.reason || '当前目录不可执行 Git 操作' };
+    }
+    if (this.isRemote()) {
+      return { canRead: true, canWrite: false, writeDisabledReason: '非本机监听模式下已关闭 Git 写入操作' };
+    }
+    if (this.getPermissionMode() !== 'full') {
+      return {
+        canRead: true,
+        canWrite: false,
+        writeDisabledReason: '当前权限不是「全自动 (FULL AUTO)」，仅开放只读审查与引用',
+      };
+    }
+    if (snapshot.unborn) {
+      return {
+        canRead: true,
+        canWrite: false,
+        writeDisabledReason: '当前仓库尚无首次提交 (unborn HEAD)，首版仅支持只读审查，请在终端完成首次提交',
+      };
+    }
+    if (snapshot.detached) {
+      return {
+        canRead: true,
+        canWrite: false,
+        writeDisabledReason: '当前处于游离 HEAD 状态，首版仅支持只读审查，请先切回本地分支',
+      };
+    }
+    if (snapshot.operation) {
+      return {
+        canRead: true,
+        canWrite: false,
+        writeDisabledReason: `仓库正处于 ${snapshot.operation} 过程中，请先在外部处理完成并刷新`,
+      };
+    }
+    if (snapshot.counts.conflicted > 0) {
+      return {
+        canRead: true,
+        canWrite: false,
+        writeDisabledReason: '存在未解决的合并冲突，请先在外部解决冲突后刷新',
+      };
+    }
+    if (snapshot.truncated) {
+      return {
+        canRead: true,
+        canWrite: false,
+        writeDisabledReason: '变更条目超出 2,000 项安全上限，禁止通过页面写入',
+      };
+    }
+    if (this.activeWriteOp) {
+      return {
+        canRead: true,
+        canWrite: false,
+        writeDisabledReason: '另一项 Git 写入操作正在进行中，请稍候',
+      };
+    }
+    if (this.isAgentBusy()) {
+      return {
+        canRead: true,
+        canWrite: false,
+        writeDisabledReason: '仍有讨论室任务正在执行或等待写入，完成后再操作 Git',
+      };
+    }
+    return { canRead: true, canWrite: true };
+  }
+
+  private decorateStatus(snapshot: GitStatusSnapshot): GitStatusResponse {
+    const permissions = this.computePermissions(snapshot);
+    return {
+      ...snapshot,
+      permissions,
+      busy: this.activeWriteOp !== null,
+      ...(this.activeWriteOp ? { activeOperation: this.activeWriteOp.op } : {}),
+    };
+  }
+
+  private async fetchRawStatus(force: boolean): Promise<GitStatusSnapshot> {
+    if (!force && this.cachedStatus && Date.now() - this.cachedStatus.fetchedAt < STATUS_CACHE_MS) {
+      return this.cachedStatus;
+    }
+    if (!force && this.inFlightStatus) {
+      return this.inFlightStatus;
+    }
+    const promise = readRepositoryStatus(this.driver, this.cwd)
+      .then((snap) => {
+        this.cachedStatus = snap;
+        return snap;
+      })
+      .finally(() => {
+        if (this.inFlightStatus === promise) {
+          this.inFlightStatus = null;
+        }
+      });
+    this.inFlightStatus = promise;
+    return promise;
+  }
+
+  async getStatus(force = false): Promise<GitStatusResponse> {
+    this.hasStatusConsumer = true;
+    const raw = await this.fetchRawStatus(force);
+    const response = this.decorateStatus(raw);
+    this.lastEmittedKey = `${response.repoId}|${response.revision}|${response.availability}|${response.busy}`;
+    return response;
+  }
+
+  private assertCanMutateEnvironment(): void {
+    if (this.isRemote()) {
+      throw new GitServiceError(403, 'REMOTE_WRITE_DISABLED', '非本机监听模式下已关闭 Git 写入操作。');
+    }
+    if (this.getPermissionMode() !== 'full') {
+      throw new GitServiceError(403, 'PERMISSION_DENIED', 'Git 暂存与提交需要「全自动 (FULL AUTO)」权限。');
+    }
+  }
+
+  private acquireWriteLockSync(op: string): (opts?: { refresh?: boolean; silent?: boolean }) => void {
+    if (this.disposed) {
+      throw new GitServiceError(409, 'SERVICE_DISPOSED', 'Git 服务正在关闭。');
+    }
+    if (this.activeWriteOp) {
+      throw new GitServiceError(409, 'GIT_BUSY', '另一项 Git 写入操作正在进行中，请稍后重试。');
+    }
+    if (this.isAgentBusy()) {
+      throw new GitServiceError(409, 'WORKSPACE_BUSY', '当前仍有讨论室在运行或等待写入，请等待完成后再操作 Git。');
+    }
+    this.activeWriteOp = { op, startedAt: Date.now() };
+    this.emitBusyChange(`lock:${op}`);
+    return (opts) => {
+      if (this.activeWriteOp?.op === op) {
+        this.activeWriteOp = null;
+        if (opts?.silent) return;
+        if (opts?.refresh !== false) {
+          this.invalidate(`unlock:${op}`);
+        } else {
+          this.emitBusyChange(`unlock:${op}`);
+        }
+      }
+    };
+  }
+
+  private emitBusyChange(reason: string): void {
+    if (!this.cachedStatus) return;
+    const busy = this.activeWriteOp !== null;
+    const nextKey = `${this.cachedStatus.repoId}|${this.cachedStatus.revision}|${this.cachedStatus.availability}|${busy}`;
+    if (nextKey !== this.lastEmittedKey) {
+      this.lastEmittedKey = nextKey;
+      this.onChanged?.({
+        type: 'git_changed',
+        repoId: this.cachedStatus.repoId,
+        revision: this.cachedStatus.revision,
+        reason,
+        busy,
+        availability: this.cachedStatus.availability,
+      });
+    }
+  }
+
+  private assertWritableStatus(status: GitStatusSnapshot): void {
+    if (status.availability !== 'ready' || !status.repoRoot) {
+      throw new GitServiceError(409, 'REPO_UNAVAILABLE', status.reason || '当前目录不是可操作的 Git 仓库。');
+    }
+    if (status.unborn) {
+      throw new GitServiceError(409, 'UNBORN_HEAD', '当前仓库尚无首次提交，首版仅支持只读审查。');
+    }
+    if (status.detached) {
+      throw new GitServiceError(409, 'DETACHED_HEAD', '当前处于游离 HEAD 状态，首版仅支持只读审查。');
+    }
+    if (status.operation) {
+      throw new GitServiceError(409, 'OPERATION_IN_PROGRESS', `仓库正在进行 ${status.operation}，请先在外部完成后刷新。`);
+    }
+    if (status.counts.conflicted > 0) {
+      throw new GitServiceError(409, 'MERGE_CONFLICT', '存在未解决的合并冲突，请先在编辑器解决后刷新。');
+    }
+    if (status.truncated) {
+      throw new GitServiceError(413, 'STATUS_TRUNCATED', '工作区变更超过 2,000 项安全上限，已拒绝写入。');
+    }
+  }
+
+  private storeToken(record: FileTokenRecord): void {
+    const now = Date.now();
+    for (const [k, v] of this.tokens) {
+      if (v.consumed || now - v.issuedAt > TOKEN_TTL_MS) this.tokens.delete(k);
+    }
+    while (this.tokens.size >= MAX_TOKENS) {
+      this.tokens.delete(this.tokens.keys().next().value!);
+    }
+    this.tokens.set(record.token, record);
+  }
+
+  private storePlan(record: CommitPlanRecord): void {
+    const now = Date.now();
+    for (const [k, v] of this.plans) {
+      if (v.consumed || now > v.expiresAt) this.plans.delete(k);
+    }
+    while (this.plans.size >= MAX_PLANS) {
+      this.plans.delete(this.plans.keys().next().value!);
+    }
+    this.plans.set(record.planId, record);
+  }
+
+  private recordOperation(record: GitOperationRecord): void {
+    while (this.operations.size >= MAX_OPERATIONS) {
+      this.operations.delete(this.operations.keys().next().value!);
+    }
+    this.operations.set(this.opKey(record.view, record.sessionId, record.requestId), record);
+  }
+
+  private opKey(view: string, sessionId: string, requestId: string): string {
+    return `${view}\0${sessionId}\0${requestId}`;
+  }
+
+  getOperation(requestId: string, view: string, sessionId: string): GitOperationRecord | null {
+    const rec = this.operations.get(this.opKey(view, sessionId, requestId));
+    if (!rec) return null;
+    if (rec.view !== view || rec.sessionId !== sessionId) return null;
+    return rec;
+  }
+
+  async getDiff(params: {
+    readonly fileId: string;
+    readonly layer: GitLayer;
+    readonly revision: string;
+    readonly planId?: string;
+    readonly view: string;
+    readonly sessionId: string;
+  }): Promise<GitDiffResponse> {
+    if (params.planId) {
+      const plan = this.plans.get(params.planId);
+      if (!plan) {
+        throw new GitServiceError(404, 'PLAN_NOT_FOUND', '提交预览计划不存在或已失效，请重新核对。');
+      }
+      if (plan.view !== params.view || plan.sessionId !== params.sessionId) {
+        throw new GitServiceError(403, 'SCOPE_MISMATCH', '提交预览计划不属于当前标签页或会话。');
+      }
+      if (Date.now() > plan.expiresAt || plan.consumed) {
+        throw new GitServiceError(409, 'PLAN_EXPIRED', '提交预览计划已过期或已执行，请重新核对。');
+      }
+      if (params.layer !== 'staged') {
+        throw new GitServiceError(400, 'INVALID_LAYER', '提交核对窗口只能查看已暂存区差异。');
+      }
+      const entry = plan.files.find((f) => f.fileId === params.fileId);
+      if (!entry) {
+        throw new GitServiceError(404, 'FILE_NOT_IN_PLAN', '该文件不在当前提交预览清单中。');
+      }
+      const diff = await readEntryDiff(this.driver, plan.repoRoot, entry);
+      return diff;
+    }
+
+    const status = await this.getStatus(false);
+    if (status.availability !== 'ready' || !status.repoRoot) {
+      throw new GitServiceError(409, 'REPO_UNAVAILABLE', status.reason || '当前目录不可读取 Git 差异。');
+    }
+    if (status.revision !== params.revision) {
+      throw new GitServiceError(409, 'STALE_STATUS', '仓库状态已变化，请刷新后再查看差异。');
+    }
+
+    const entry = status.files.find((f) => f.fileId === params.fileId && f.layer === params.layer);
+    if (!entry) {
+      throw new GitServiceError(404, 'FILE_NOT_FOUND', '目标文件变更已不存在，请刷新仓库状态。');
+    }
+
+    const diff = await readEntryDiff(this.driver, status.repoRoot, entry);
+    const canIssueToken =
+      status.permissions.canWrite &&
+      !diff.protected &&
+      !diff.binary &&
+      !diff.truncated &&
+      !entry.unsafePath &&
+      !entry.isSubmodule &&
+      !entry.isSymlink &&
+      !entry.conflicted &&
+      !diff.reason;
+
+    if (!canIssueToken) {
+      return diff;
+    }
+
+    const token = randomUUID();
+    this.storeToken({
+      token,
+      repoId: status.repoId,
+      repoRoot: status.repoRoot,
+      view: params.view,
+      sessionId: params.sessionId,
+      fileId: entry.fileId,
+      path: entry.path,
+      ...(entry.oldPath ? { oldPath: entry.oldPath } : {}),
+      layer: entry.layer,
+      headOid: status.headOid,
+      indexHash: entry.indexHash,
+      contentFingerprint: diff.contentFingerprint,
+      issuedAt: Date.now(),
+      consumed: false,
+    });
+
+    return { ...diff, fileToken: token };
+  }
+
+  async mutateStage(params: {
+    readonly action: 'stage' | 'unstage';
+    readonly fileToken: string;
+    readonly requestId: string;
+    readonly view: string;
+    readonly sessionId: string;
+  }): Promise<GitStageResult> {
+    if (!params.view || !params.sessionId) {
+      throw new GitServiceError(400, 'MISSING_SCOPE', '缺少视图或会话上下文标识。');
+    }
+    if (!params.fileToken || !params.requestId) {
+      throw new GitServiceError(400, 'INVALID_PARAMS', '缺少操作凭据或请求编号。');
+    }
+
+    const digest = digestParams({ action: params.action, fileToken: params.fileToken });
+    const existingOp = this.getOperation(params.requestId, params.view, params.sessionId);
+    if (existingOp) {
+      if (existingOp.paramsDigest !== digest) {
+        throw new GitServiceError(409, 'REQUEST_ID_CONFLICT', '同一请求编号不能用于不同的暂存操作。');
+      }
+      if (existingOp.status === 'succeeded' && existingOp.result) {
+        return existingOp.result as GitStageResult;
+      }
+      if (existingOp.status === 'running') {
+        throw new GitServiceError(409, 'OPERATION_RUNNING', '该请求仍在处理中，请稍候查询结果。');
+      }
+      throw new GitServiceError(409, existingOp.code || 'OPERATION_FAILED', existingOp.error || '该请求先前已失败。');
+    }
+
+    this.assertCanMutateEnvironment();
+
+    const tokenRec = this.tokens.get(params.fileToken);
+    if (!tokenRec) {
+      throw new GitServiceError(409, 'TOKEN_INVALID', '文件操作凭据无效或已过期，请重新打开差异预览。');
+    }
+    if (tokenRec.view !== params.view || tokenRec.sessionId !== params.sessionId) {
+      throw new GitServiceError(403, 'SCOPE_MISMATCH', '文件操作凭据与当前标签页或会话不匹配。');
+    }
+    if (tokenRec.consumed || Date.now() - tokenRec.issuedAt > TOKEN_TTL_MS) {
+      throw new GitServiceError(409, 'TOKEN_EXPIRED', '文件操作凭据已使用或过期，请重新打开差异预览。');
+    }
+    const expectedLayer: GitLayer = params.action === 'stage' ? 'unstaged' : 'staged';
+    if (tokenRec.layer !== expectedLayer) {
+      throw new GitServiceError(400, 'LAYER_MISMATCH', `操作凭据层级 (${tokenRec.layer}) 与请求 (${params.action}) 不符。`);
+    }
+
+    const release = this.acquireWriteLockSync(params.action);
+    const opRecord: GitOperationRecord = {
+      requestId: params.requestId,
+      op: params.action,
+      view: params.view,
+      sessionId: params.sessionId,
+      paramsDigest: digest,
+      status: 'running',
+      startedAt: Date.now(),
+    };
+    this.recordOperation(opRecord);
+
+    try {
+      const fresh = await readRepositoryStatus(this.driver, this.cwd);
+      this.cachedStatus = fresh;
+      this.assertWritableStatus(fresh);
+      if (fresh.repoId !== tokenRec.repoId || !fresh.repoRoot) {
+        throw new GitServiceError(409, 'REPO_CHANGED', '工作区仓库已变化，请刷新后再试。');
+      }
+
+      const entry = fresh.files.find(
+        (f) => f.fileId === tokenRec.fileId && f.layer === tokenRec.layer && f.path === tokenRec.path,
+      );
+      if (!entry) {
+        throw new GitServiceError(409, 'CONTENT_CHANGED', '该文件状态已发生变化，请刷新并重新审查差异。');
+      }
+      if (entry.protected) {
+        throw new GitServiceError(403, 'PROTECTED_PATH', '受保护路径或凭据文件禁止操作。');
+      }
+      if (fresh.headOid !== tokenRec.headOid || entry.indexHash !== tokenRec.indexHash) {
+        throw new GitServiceError(409, 'CONTENT_CHANGED', '索引或 HEAD 已发生变化，请重新核对差异后再操作。');
+      }
+
+      const freshDiff = await readEntryDiff(this.driver, fresh.repoRoot, entry);
+      if (freshDiff.contentFingerprint !== tokenRec.contentFingerprint) {
+        throw new GitServiceError(409, 'CONTENT_CHANGED', '文件内容在预览后已发生修改，请重新查看差异后再操作。');
+      }
+      if (freshDiff.binary || freshDiff.truncated || freshDiff.protected || entry.unsafePath || entry.isSubmodule || entry.isSymlink) {
+        throw new GitServiceError(403, 'UNSAFE_FILE', freshDiff.reason || '该文件当前不可安全写入。');
+      }
+
+      const targetPaths = entry.oldPath ? [entry.oldPath, entry.path] : [entry.path];
+      const gitArgs =
+        params.action === 'stage'
+          ? ['--literal-pathspecs', 'add', ...(entry.kind === 'deleted' || entry.oldPath ? ['-A'] : []), '--', ...targetPaths]
+          : ['--literal-pathspecs', 'restore', '--staged', '--', ...targetPaths];
+
+      const execRes = await this.driver.run({
+        cwd: fresh.repoRoot,
+        args: gitArgs,
+        isWrite: true,
+      });
+
+      if (execRes.timedOut || execRes.aborted) {
+        opRecord.status = 'unknown';
+        opRecord.finishedAt = Date.now();
+        opRecord.code = 'OPERATION_UNKNOWN';
+        opRecord.error = execRes.timedOut ? 'Git 操作超时，结果未明，请刷新并核对仓库状态。' : 'Git 操作被中断，结果未明。';
+        throw new GitServiceError(504, 'OPERATION_UNKNOWN', opRecord.error, { outcome: 'unknown' });
+      }
+
+      if (execRes.exitCode !== 0) {
+        opRecord.status = 'failed';
+        opRecord.finishedAt = Date.now();
+        opRecord.code = 'GIT_STAGE_FAILED';
+        opRecord.error = execRes.stderr || '更新 Git 暂存区失败';
+        throw new GitServiceError(409, 'GIT_STAGE_FAILED', opRecord.error);
+      }
+
+      tokenRec.consumed = true;
+      const nextRaw = await this.fetchRawStatus(true);
+      release({ refresh: false, silent: true });
+      const nextStatus = this.decorateStatus(nextRaw);
+      this.emitIfChanged(nextStatus, params.action);
+      const result: GitStageResult = {
+        ok: true,
+        action: params.action,
+        path: entry.path,
+        revision: nextStatus.revision,
+        status: nextStatus,
+      };
+      opRecord.status = 'succeeded';
+      opRecord.finishedAt = Date.now();
+      opRecord.result = result;
+      return result;
+    } catch (err) {
+      if (opRecord.status === 'running') {
+        opRecord.status = 'failed';
+        opRecord.finishedAt = Date.now();
+        opRecord.code = err instanceof GitServiceError ? err.code : 'GIT_STAGE_FAILED';
+        opRecord.error = err instanceof Error ? err.message : String(err);
+      }
+      throw err;
+    } finally {
+      release();
+    }
+  }
+
+  async prepareCommit(params: {
+    readonly revision: string;
+    readonly view: string;
+    readonly sessionId: string;
+  }): Promise<GitCommitPlanResponse> {
+    if (!params.view || !params.sessionId) {
+      throw new GitServiceError(400, 'MISSING_SCOPE', '缺少视图或会话上下文标识。');
+    }
+    this.assertCanMutateEnvironment();
+
+    const release = this.acquireWriteLockSync('prepare-commit');
+    try {
+      const fresh = await readRepositoryStatus(this.driver, this.cwd);
+      this.cachedStatus = fresh;
+      this.assertWritableStatus(fresh);
+      if (fresh.revision !== params.revision) {
+        throw new GitServiceError(409, 'STALE_STATUS', '仓库状态已更新，请先刷新列表后再核对提交。');
+      }
+      if (fresh.counts.protectedStaged > 0) {
+        throw new GitServiceError(
+          403,
+          'PROTECTED_STAGED',
+          `暂存区包含受保护文件（${fresh.protectedStagedPaths.join('、')}），请先在外部取消其暂存再提交。`,
+        );
+      }
+      const stagedFiles = fresh.files.filter((f) => f.layer === 'staged');
+      if (stagedFiles.length === 0) {
+        throw new GitServiceError(409, 'NOTHING_STAGED', '当前暂存区为空，请先勾选并暂存需要提交的文件。');
+      }
+      const blockedItem = stagedFiles.find((f) => f.unsafePath || f.isSubmodule || f.isSymlink);
+      if (blockedItem) {
+        throw new GitServiceError(
+          403,
+          'UNSAFE_STAGED_ITEM',
+          `暂存项「${blockedItem.path}」包含不支持的符号链接、子模块或异常路径，已阻止提交。`,
+        );
+      }
+      if (!fresh.branch || !fresh.headOid || !fresh.repoRoot) {
+        throw new GitServiceError(409, 'UNAVAILABLE_HEAD', '无法确认当前分支或 HEAD 提交。');
+      }
+
+      const treeRes = await this.driver.run({
+        cwd: fresh.repoRoot,
+        args: ['write-tree'],
+        isWrite: true,
+      });
+      if (treeRes.timedOut || treeRes.exitCode !== 0) {
+        throw new GitServiceError(
+          treeRes.timedOut ? 504 : 409,
+          'WRITE_TREE_FAILED',
+          treeRes.stderr || '读取暂存区树指纹失败',
+        );
+      }
+      const treeOid = treeRes.stdout.toString('utf-8').trim();
+      if (!/^[0-9a-f]{40,64}$/i.test(treeOid)) {
+        throw new GitServiceError(500, 'INVALID_TREE_OID', '暂存区树指纹格式异常。');
+      }
+
+      const warnings: string[] = ['暂存区由所有讨论室共享，本次将提交当前全部已暂存文件。'];
+      const unstagedCount = fresh.counts.unstaged + fresh.counts.untracked;
+      if (unstagedCount > 0) {
+        warnings.push(`工作区另有 ${unstagedCount} 项未暂存或未跟踪改动，不会进入本次提交。`);
+      }
+      if (fresh.branch === 'master' || fresh.branch === 'main') {
+        warnings.push(`当前目标分支为默认分支「${fresh.branch}」，请确认提交内容无误。`);
+      }
+
+      const now = Date.now();
+      const planId = randomUUID();
+      const expiresAt = now + PLAN_TTL_MS;
+      this.storePlan({
+        planId,
+        repoId: fresh.repoId,
+        repoRoot: fresh.repoRoot,
+        view: params.view,
+        sessionId: params.sessionId,
+        branch: fresh.branch,
+        headOid: fresh.headOid,
+        treeOid,
+        files: stagedFiles,
+        warnings,
+        createdAt: now,
+        expiresAt,
+        consumed: false,
+      });
+
+      return {
+        planId,
+        repoId: fresh.repoId,
+        branch: fresh.branch,
+        headOid: fresh.headOid,
+        treeOid,
+        files: stagedFiles,
+        unstagedCount,
+        expiresAt,
+        warnings,
+      };
+    } finally {
+      release({ refresh: false });
+    }
+  }
+
+  async commit(params: {
+    readonly planId: string;
+    readonly message: string;
+    readonly requestId: string;
+    readonly view: string;
+    readonly sessionId: string;
+  }): Promise<GitCommitResult> {
+    if (!params.view || !params.sessionId) {
+      throw new GitServiceError(400, 'MISSING_SCOPE', '缺少视图或会话上下文标识。');
+    }
+    if (!params.planId || !params.requestId) {
+      throw new GitServiceError(400, 'INVALID_PARAMS', '缺少提交计划编号或请求编号。');
+    }
+    const cleanMessage = typeof params.message === 'string' ? params.message.trim() : '';
+    if (!cleanMessage) {
+      throw new GitServiceError(400, 'EMPTY_COMMIT_MESSAGE', '请填写提交说明后再确认提交。');
+    }
+
+    const digest = digestParams({ planId: params.planId, message: cleanMessage });
+    const existingOp = this.getOperation(params.requestId, params.view, params.sessionId);
+    if (existingOp) {
+      if (existingOp.paramsDigest !== digest) {
+        throw new GitServiceError(409, 'REQUEST_ID_CONFLICT', '同一请求编号不能用于不同的提交内容。');
+      }
+      if (existingOp.status === 'succeeded' && existingOp.result) {
+        return existingOp.result as GitCommitResult;
+      }
+      if (existingOp.status === 'running') {
+        throw new GitServiceError(409, 'OPERATION_RUNNING', '该提交请求仍在执行中，请稍候查询结果。');
+      }
+      throw new GitServiceError(409, existingOp.code || 'COMMIT_FAILED', existingOp.error || '该提交请求先前已失败。');
+    }
+
+    this.assertCanMutateEnvironment();
+
+    const plan = this.plans.get(params.planId);
+    if (!plan) {
+      throw new GitServiceError(409, 'PLAN_NOT_FOUND', '提交预览计划不存在，请重新核对暂存区。');
+    }
+    if (plan.view !== params.view || plan.sessionId !== params.sessionId) {
+      throw new GitServiceError(403, 'SCOPE_MISMATCH', '提交预览计划不属于当前标签页或会话。');
+    }
+    if (plan.consumed) {
+      throw new GitServiceError(409, 'PLAN_USED', '该提交计划已执行过，请勿重复提交。');
+    }
+    if (Date.now() > plan.expiresAt) {
+      throw new GitServiceError(409, 'PLAN_EXPIRED', '提交预览计划已过期，请重新核对后再提交。');
+    }
+
+    const release = this.acquireWriteLockSync('commit');
+    const opRecord: GitOperationRecord = {
+      requestId: params.requestId,
+      op: 'commit',
+      view: params.view,
+      sessionId: params.sessionId,
+      paramsDigest: digest,
+      status: 'running',
+      startedAt: Date.now(),
+    };
+    this.recordOperation(opRecord);
+
+    try {
+      const fresh = await readRepositoryStatus(this.driver, this.cwd);
+      this.cachedStatus = fresh;
+      this.assertWritableStatus(fresh);
+
+      if (fresh.repoId !== plan.repoId || !fresh.repoRoot) {
+        plan.consumed = true;
+        throw new GitServiceError(409, 'REPO_CHANGED', '仓库上下文已变化，提交已取消，请重新核对。');
+      }
+      if (fresh.counts.protectedStaged > 0) {
+        plan.consumed = true;
+        throw new GitServiceError(
+          403,
+          'PROTECTED_STAGED',
+          `暂存区包含受保护文件（${fresh.protectedStagedPaths.join('、')}），已阻止提交。`,
+        );
+      }
+      if (fresh.branch !== plan.branch || fresh.headOid !== plan.headOid) {
+        plan.consumed = true;
+        throw new GitServiceError(
+          409,
+          'STALE_PLAN',
+          `分支或 HEAD 已由 ${plan.branch}@${plan.headOid.slice(0, 7)} 变为 ${fresh.branch ?? '?'}@${fresh.headOid?.slice(0, 7) ?? '?'}，提交已取消，请重新核对。`,
+        );
+      }
+
+      const treeRes = await this.driver.run({
+        cwd: fresh.repoRoot,
+        args: ['write-tree'],
+        isWrite: true,
+      });
+      if (treeRes.timedOut || treeRes.exitCode !== 0) {
+        throw new GitServiceError(
+          treeRes.timedOut ? 504 : 409,
+          'WRITE_TREE_FAILED',
+          treeRes.stderr || '提交前核对暂存区树失败',
+        );
+      }
+      const currentTreeOid = treeRes.stdout.toString('utf-8').trim();
+      if (currentTreeOid !== plan.treeOid) {
+        plan.consumed = true;
+        throw new GitServiceError(
+          409,
+          'STALE_PLAN',
+          '暂存区内容在核对后已被修改，本次提交已取消，请重新核对文件清单。',
+        );
+      }
+
+      // Notice: worktree changes outside the index do NOT change `currentTreeOid`, so commit proceeds with a note.
+      const commitWarnings: string[] = [];
+      const unstagedNow = fresh.counts.unstaged + fresh.counts.untracked;
+      if (unstagedNow > 0) {
+        commitWarnings.push(`工作区中未暂存的 ${unstagedNow} 项改动未包含在本次提交内。`);
+      }
+
+      const commitRes = await this.driver.run({
+        cwd: fresh.repoRoot,
+        args: ['commit', '-F', '-'],
+        stdin: `${cleanMessage}\n`,
+        isWrite: true,
+      });
+
+      if (commitRes.timedOut || commitRes.aborted) {
+        plan.consumed = true;
+        opRecord.status = 'unknown';
+        opRecord.finishedAt = Date.now();
+        opRecord.code = 'OPERATION_UNKNOWN';
+        opRecord.error = commitRes.timedOut
+          ? 'Git 提交超时，实际结果未明，请刷新并核对提交历史与工作区状态。'
+          : 'Git 提交被中断，结果未明。';
+        throw new GitServiceError(504, 'OPERATION_UNKNOWN', opRecord.error, { outcome: 'unknown' });
+      }
+
+      if (commitRes.exitCode !== 0) {
+        plan.consumed = true;
+        const rawErr = commitRes.stderr || commitRes.stdout.toString('utf-8').trim() || 'Git 提交失败';
+        const lower = rawErr.toLowerCase();
+        const isIdentityMissing =
+          lower.includes('please tell me who you are') ||
+          lower.includes('unable to auto-detect email') ||
+          lower.includes('empty ident name');
+        const code = isIdentityMissing ? 'IDENTITY_MISSING' : 'HOOK_OR_COMMIT_REJECTED';
+        const message = isIdentityMissing
+          ? '未配置 Git 提交身份 (user.name / user.email)，请先在终端配置后重试。'
+          : `Git 提交被拒绝：${rawErr}`;
+        opRecord.status = 'failed';
+        opRecord.finishedAt = Date.now();
+        opRecord.code = code;
+        opRecord.error = message;
+        throw new GitServiceError(422, code, message);
+      }
+
+      plan.consumed = true;
+
+      // Verify actual HEAD, parent, and tree after commit (catches hooks/external races that alter the commit).
+      const verifyRes = await this.driver.run({
+        cwd: fresh.repoRoot,
+        args: ['rev-parse', 'HEAD', 'HEAD^{tree}', 'HEAD^1'],
+      });
+      const verifyLines = verifyRes.stdout.toString('utf-8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const commitOid = verifyLines[0] ?? '';
+      const actualTreeOid = verifyLines[1] ?? '';
+      const actualParentOid = verifyLines[2] ?? '';
+
+      let treeMismatch = false;
+      if (!commitOid || actualTreeOid !== plan.treeOid || (actualParentOid && actualParentOid !== plan.headOid)) {
+        treeMismatch = true;
+        commitWarnings.push('仓库已变化，需核对实际提交内容与父提交。');
+      }
+
+      const nextRaw = await this.fetchRawStatus(true);
+      release({ refresh: false, silent: true });
+      const nextStatus = this.decorateStatus(nextRaw);
+      this.emitIfChanged(nextStatus, 'commit');
+      const result: GitCommitResult = {
+        ok: true,
+        commitOid,
+        treeOid: actualTreeOid || plan.treeOid,
+        branch: nextStatus.branch || plan.branch,
+        revision: nextStatus.revision,
+        warnings: commitWarnings,
+        ...(treeMismatch ? { treeMismatch: true } : {}),
+        status: nextStatus,
+      };
+      opRecord.status = 'succeeded';
+      opRecord.finishedAt = Date.now();
+      opRecord.result = result;
+      return result;
+    } catch (err) {
+      if (opRecord.status === 'running') {
+        opRecord.status = 'failed';
+        opRecord.finishedAt = Date.now();
+        opRecord.code = err instanceof GitServiceError ? err.code : 'COMMIT_FAILED';
+        opRecord.error = err instanceof Error ? err.message : String(err);
+      }
+      throw err;
+    } finally {
+      release();
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    this.setPollingActive(false);
+    await this.driver.disposeAsync();
+    if (this.inFlightStatus) {
+      await Promise.allSettled([this.inFlightStatus]);
+    }
+  }
+}

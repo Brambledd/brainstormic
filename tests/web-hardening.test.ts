@@ -306,7 +306,7 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     expect((await fetch(url,{headers:{'If-None-Match':etag}})).status).toBe(304);
   });
 
-  it('restores admission when a preflighted session disappears during drain', async () => {
+  it('keeps the current room usable when a session disappears during loading', async () => {
     const cwd = newDir();
     const store = new SessionStore(cwd);
     store.createSession({id:'target',createdAt:1,updatedAt:1,cwd});
@@ -548,17 +548,25 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     expect(claude.prompts.some((p) => p.includes('STRAY_BRIEF'))).toBe(false);
   });
 
-  it('switching rooms waits for the aborted wave to settle first', async () => {
+  it('switching leaves a running wave live and restores the same turn', async () => {
     const claude = new HangingAdapter('claude', 80);
     const { url } = await open(newDir(), testConfig(), testAdapters(claude));
 
     await json(`${url}/api/message`, 'POST', { text: '@claude 慢任务' });
     for (let i = 0; i < 300 && !claude.started; i += 1) await sleep(10);
 
+    const before = await (await fetch(url + '/api/state')).json();
     const res = await fetch(`${url}/api/sessions/new`, { method: 'POST' });
     expect(res.status).toBe(200);
+    expect(claude.settled).toBe(false);
+    expect(await res.json()).toMatchObject({ state: { isBusy: false, sessions: [
+      expect.objectContaining({ id: before.sessionId, activity: 'running' }),
+    ] } });
+    const restored = await json(url + '/api/sessions/' + before.sessionId + '/load', 'POST');
+    expect((await restored.json()).state.activeTurns[0].turnId).toBe(before.activeTurns[0].turnId);
+    await json(url + '/api/stop', 'POST', {});
+    await waitIdle(url);
     expect(claude.settled).toBe(true);
-    expect(((await res.json()) as { state: { isBusy: boolean } }).state.isBusy).toBe(false);
   });
 
   it('deleting the busy current session leaves no ghost journal behind', async () => {
@@ -607,47 +615,100 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
 
     await post('message', { text: '@claude first' });
     await post('message', { text: '@claude steer', mode: 'steer' }); // aborts "first", then waits for it to settle
-    await post('sessions/new'); // must also wait for that queued steer — and stop it from ever starting
+    const first = await currentSession(url);
+    await post('sessions/new');
     await post('message', { text: '@claude second' });
     await waitIdle(url);
 
-    expect(claude.started).toEqual(['@claude first', '@claude second']);
+    await post('sessions/' + first + '/load');
+    await waitIdle(url);
+    expect(claude.started.sort()).toEqual(['@claude first', '@claude second', '@claude steer']);
     expect(claude.peak).toBe(1);
   });
 
-  it('a message sent while the room is being switched away gets a 409, not a false 202', async () => {
-    const claude = new SlowCliAdapter(180);
-    const { url } = await open(newDir(), testConfig(), testAdapters(claude));
-
-    await json(`${url}/api/message`, 'POST', { text: '@claude first' });
-    const switching = fetch(`${url}/api/sessions/new`, { method: 'POST' });
-    for (let i = 0; i < 300 && !claude.abortRequested; i += 1) await sleep(5);
-    expect(claude.abortRequested).toBe(true); // the switch is draining "first" right now
-
-    // A 202 would clear the composer while the room silently drops the text; a 409 makes
-    // the UI put it back. 202 must mean the task really was accepted.
-    const res = await json(`${url}/api/message`, 'POST', { text: '@claude late steer' });
-    expect(res.status).toBe(409);
-    expect(((await res.json()) as { error: string }).error).toMatch(/切换|关闭/);
-    const bodies: Record<string, unknown> = {
-      roundtable: { topic: '议题' },
-      vote: { question: '问题', options: ['A', 'B'] },
-      summarize: {},
-      continue: {},
-    };
-    for (const [path, body] of Object.entries(bodies)) {
-      const rejected = await json(`${url}/api/${path}`, 'POST', body);
-      expect(rejected.status, path).toBe(409);
-    }
-
-    expect((await switching).status).toBe(200);
+  it('stops a waiting writer without interrupting the other session or starting it later', async () => {
+    const claude = new StubbornAdapter();
+    const config: BrainstormConfig = { ...testConfig(), permissionMode: 'full', allowEdit: true };
+    const { url } = await open(newDir(), config, testAdapters(claude));
+    const first = await currentSession(url);
+    await json(url + '/api/message', 'POST', { text: '@claude first' });
+    await json(url + '/api/sessions/new', 'POST');
+    const waiting = await currentSession(url);
+    await json(url + '/api/message', 'POST', { text: '@claude second' });
+    expect(await (await fetch(url + '/api/state')).json()).toMatchObject({
+      isBusy: true, waitingForWorkspace: true, activeTurns: [],
+    });
+    expect(await (await json(url + '/api/stop', 'POST', {})).json()).toMatchObject({ aborted: true });
     await waitIdle(url);
-    await sleep(250); // long enough for a wrongly queued steer to have started and finished
-
-    expect(claude.started).toEqual(['@claude first']);
+    const snapshot = await (await fetch(url + '/api/state')).json();
+    expect(snapshot.sessions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: first, activity: 'running' }),
+      expect.objectContaining({ id: waiting, activity: 'canceled' }),
+    ]));
+    claude.stop();
+    await json(url + '/api/sessions/' + first + '/load', 'POST');
+    await waitIdle(url);
+    expect(claude.invocations).toBe(1);
   });
 
-  it('a queued steer cancelled by a room switch is reported back with its text', async () => {
+  it('deletes a live background session without redirecting the foreground or recreating the journal', async () => {
+    const cwd = newDir();
+    const claude = new HangingAdapter('claude', 40);
+    const { url } = await open(cwd, testConfig(), testAdapters(claude));
+    const background = await currentSession(url);
+    await json(url + '/api/message', 'POST', { text: '@claude background' });
+    await json(url + '/api/sessions/new', 'POST');
+    const foreground = await currentSession(url);
+    expect((await fetch(url + '/api/sessions/' + background, { method: 'DELETE' })).status).toBe(200);
+    expect(claude.settled).toBe(true);
+    expect(await currentSession(url)).toBe(foreground);
+    expect(new SessionStore(cwd).loadSession(background)).toBeNull();
+  });
+
+  it('rejects stale sends and controls while two read-only sessions run independently', async () => {
+    const claude = new SlowCliAdapter(450);
+    const cwd = newDir();
+    const { url } = await open(cwd, testConfig(), testAdapters(claude));
+    const first = await currentSession(url);
+    await json(url + '/api/message', 'POST', { text: '@claude first' });
+    await json(url + '/api/sessions/new', 'POST');
+    const second = await currentSession(url);
+    const stale = { 'X-Brainstorm-Session': first };
+    for (const path of ['message', 'stop', 'vote', 'continue', 'summarize', 'roundtable']) {
+      const res = await json(url + '/api/' + path, 'POST', { text: '@claude stale' }, stale);
+      expect(res.status, path).toBe(409);
+    }
+    expect((await json(url + '/api/config', 'PATCH', { permissionMode: 'full' })).status).toBe(409);
+    await json(url + '/api/message', 'POST', { text: '@claude second' });
+    expect(claude.peak).toBe(2);
+    await json(url + '/api/stop', 'POST', {});
+    await waitIdle(url);
+    await json(url + '/api/sessions/' + first + '/load', 'POST');
+    await waitIdle(url);
+    const store = new SessionStore(cwd);
+    expect(store.loadSession(first)?.messages.map(m => m.content)).toEqual(['@claude first', 'SLOW_REPLY']);
+    expect(store.loadSession(second)?.turns?.at(-1)?.status).toBe('canceled');
+  });
+
+  it('forking a running session takes a prefix without cloning its live turn', async () => {
+    const claude = new StubbornAdapter();
+    const cwd = newDir();
+    const { url } = await open(cwd, testConfig(), testAdapters(claude));
+    const first = await currentSession(url);
+    await json(url + '/api/message', 'POST', { text: '@claude original' });
+    const fork = await json(url + '/api/sessions/' + first + '/fork', 'POST', { upToSeq: 1 });
+    const { forkedSessionId, state } = await fork.json();
+    expect(state).toMatchObject({ isBusy: false, activeTurns: [], sessionId: forkedSessionId });
+    expect(new SessionStore(cwd).loadSession(forkedSessionId)?.turns ?? []).toEqual([]);
+    claude.stop();
+    await json(url + '/api/sessions/' + first + '/load', 'POST');
+    await waitIdle(url);
+    const store = new SessionStore(cwd);
+    expect(store.loadSession(first)?.messages.at(-1)?.content).toBe('STUBBORN_REPLY');
+    expect(store.loadSession(forkedSessionId)?.messages).toHaveLength(1);
+  });
+
+  it('a queued steer cancelled by deletion is reported back with its text', async () => {
     const claude = new StubbornAdapter();
     const handle = await open(newDir(), testConfig(), testAdapters(claude), { roomCloseTimeoutMs: 60 });
     const log = openEventLog(handle.port);
@@ -658,8 +719,8 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
       const steerText = '@claude 请记住这条纠偏';
       expect((await json(`${handle.url}/api/message`, 'POST', { text: steerText, steer: true })).status).toBe(202);
 
-      // The switch gives up because the running turn refuses to stop…
-      expect((await fetch(`${handle.url}/api/sessions/new`, { method: 'POST' })).status).toBe(409);
+      // Deletion gives up because the running turn refuses to stop…
+      expect((await fetch(`${handle.url}/api/sessions/${await currentSession(handle.url)}`, { method: 'DELETE' })).status).toBe(409);
       // …so the queued steer must be cancelled for good, not revived once the turn ends
       claude.stop();
       await waitIdle(handle.url);
@@ -684,7 +745,7 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     const sessionId = await currentSession(url);
 
     await post('message', { text: '@claude reload' });
-    // Still busy: the reload must first let the aborted turn write its trace, then read the journal
+    // Reload must reuse the live room, including its next sequence number.
     expect((await post(`sessions/${sessionId}/load`)).status).toBe(200);
     await post('message', { text: '@claude after' });
     await waitIdle(url);
@@ -692,13 +753,13 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     const onDisk = new SessionStore(cwd).loadSession(sessionId)?.messages.map((m) => m.seq) ?? [];
     const inMemory = ((await (await fetch(`${url}/api/state`)).json()) as { messages: Array<{ seq: number }> })
       .messages.map((m) => m.seq);
-    expect(onDisk.length).toBeGreaterThanOrEqual(4); // reload, canceled trace, after, reply
+    expect(onDisk.length).toBeGreaterThanOrEqual(4);
     expect(new Set(onDisk).size).toBe(onDisk.length);
     expect([...onDisk].sort((a, b) => a - b)).toEqual(onDisk);
     expect(inMemory).toEqual(onDisk);
   });
 
-  it('a turn that refuses to stop fails the switch explicitly instead of letting rooms overlap', async () => {
+  it('a stubborn background turn prevents its deletion without blocking navigation', async () => {
     const claude = new StubbornAdapter();
     const { url } = await open(newDir(), testConfig(), testAdapters(claude), { roomCloseTimeoutMs: 60 });
     const before = await currentSession(url);
@@ -706,15 +767,15 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     await json(`${url}/api/message`, 'POST', { text: '@claude 卡住' });
     for (let i = 0; i < 300 && !claude.started; i += 1) await sleep(5);
 
-    const res = await fetch(`${url}/api/sessions/new`, { method: 'POST' });
+    expect((await json(url + '/api/sessions/new', 'POST')).status).toBe(200);
+    const after = await currentSession(url);
+    const res = await fetch(url + '/api/sessions/' + before, { method: 'DELETE' });
     expect(res.status).toBe(409);
     expect(((await res.json()) as { error: string }).error).toMatch(/未能停止|未停止/);
-    expect(await currentSession(url)).toBe(before);
-
-    // The switch was abandoned, so this is still the current room: it must work again once the turn is gone
+    expect(await currentSession(url)).toBe(after);
     claude.stop();
+    expect((await json(url + '/api/sessions/' + before + '/load', 'POST')).status).toBe(200);
     await waitIdle(url);
-    expect((await fetch(`${url}/api/sessions/new`, { method: 'POST' })).status).toBe(200);
   });
 
   it('consecutive session switches each land on a consistent state', async () => {
@@ -724,7 +785,7 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     const first = await currentSession(url);
     await json(`${url}/api/message`, 'POST', { text: '@claude s1' });
 
-    // Three switches fired while the room is busy; each must drain the outgoing room before the next starts
+    // Three switches fired while the room is busy; each response must reflect its own selection
     const finishedIn: string[] = [];
     const track = async (request: Promise<Response>) => {
       const res = await request;
@@ -766,7 +827,7 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     const seqs = new SessionStore(cwd).loadSession(first)?.messages.map((m) => m.seq) ?? [];
     expect(seqs.length).toBeGreaterThanOrEqual(4); // s1, canceled trace, after, reply
     expect(new Set(seqs).size).toBe(seqs.length);
-    expect(claude.started).not.toContain('@claude steer');
+    expect(claude.started).toContain('@claude steer');
     expect(claude.peak).toBe(1);
   });
 

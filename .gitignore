@@ -1,5 +1,11 @@
 node_modules/
 dist/
 .brainstormic/
+.agents/
+.codex/
 brainstormic.config.json
+brainstormic.config.*.json
+.env
+.env.*
+!.env.example
 *.log

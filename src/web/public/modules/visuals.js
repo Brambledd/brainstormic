@@ -1,50 +1,32 @@
 import { state } from './state.js';
 
-export const SWATCH_COLORS = [
-  '#22d3ee', // cyan
-  '#34d399', // emerald
-  '#a78bfa', // violet
-  '#fbbf24', // amber
-  '#38bdf8', // sky
-  '#f472b6', // pink
-  '#60a5fa', // blue
-  '#2dd4bf', // teal
-  '#c084fc', // purple
-  '#a3e635', // lime
-  '#e879f9', // fuchsia
-  '#818cf8', // indigo
+// Map the original vivid presets by position, without rewriting stored preferences.
+const legacyColors = [
+  '#22d3ee', '#34d399', '#a78bfa', '#fbbf24', '#38bdf8', '#f472b6',
+  '#60a5fa', '#2dd4bf', '#c084fc', '#a3e635', '#e879f9', '#818cf8',
 ];
-
-const FALLBACK_LEGACY_COLORS = [
-  '#38bdf8',
-  '#c084fc',
-  '#2dd4bf',
-  '#a3e635',
-  '#f472b6',
-  '#818cf8',
-  '#22d3ee',
-  '#34d399',
+export const SWATCH_COLORS = [
+  '#486783', '#476e60', '#72618b', '#926043', '#3c717d', '#985366',
+  '#506496', '#34716c', '#855985', '#627042', '#90547b', '#625d93',
 ];
 
 const BUILTIN_VISUALS = {
   user: {
     id: 'user',
-    name: 'You',
+    name: '我',
     handle: 'You',
-    avatar: '',
-    color: '#f97316',
-    originalColor: '#f97316',
+    color: '#37393d',
+    originalColor: '#37393d',
     colorAutoShifted: false,
     conflictWithName: '',
     deleted: false,
   },
   system: {
     id: 'system',
-    name: 'System',
+    name: '系统',
     handle: 'System',
-    avatar: '',
-    color: '#94a3b8',
-    originalColor: '#94a3b8',
+    color: '#666a73',
+    originalColor: '#666a73',
     colorAutoShifted: false,
     conflictWithName: '',
     deleted: false,
@@ -80,13 +62,27 @@ function hslToHex(h, s, l) {
   return `#${toHex(f(0))}${toHex(f(8))}${toHex(f(4))}`;
 }
 
+// Limit chroma and lightness of arbitrary custom colors for legibility on white.
+export function displayColor(value) {
+  const hex = normalizeHex(value);
+  if (!hex || SWATCH_COLORS.includes(hex)) return hex;
+  const index = legacyColors.indexOf(hex);
+  if (index >= 0) return SWATCH_COLORS[index];
+  const [r, g, b] = hex.slice(1).match(/../g).map(v => parseInt(v, 16));
+  const high = Math.max(r, g, b);
+  const delta = high - Math.min(r, g, b);
+  if (!delta) return '#575e69';
+  const sector = high === r ? (g - b) / delta : high === g ? 2 + (b - r) / delta : 4 + (r - g) / delta;
+  return hslToHex((sector * 60 + 360) % 360, Math.min(23, delta / 2), 35);
+}
+
 function generateOverflowColor(index) {
   // Golden angle spread, skipping warm red/orange [0..36] and [342..360] to avoid clashing with user/error
   let hue = (index * 137.508 + 185) % 360;
   if (hue < 38 || hue > 340) {
     hue = (hue + 48) % 360;
   }
-  return hslToHex(hue, 74, 64);
+  return hslToHex(hue, 21, 36);
 }
 
 let cachedAgentsRef = null;
@@ -98,12 +94,12 @@ export function resolveAllAgentVisuals(agents = state.config?.agents || []) {
   }
 
   const claimedByColor = new Map();
-  const usedColors = new Set(['#f97316', '#ef4444']);
+  const usedColors = new Set(['#37393d', '#aa4746']);
 
   // Pass 1: let the first owner of each valid color keep it
   for (const agent of agents) {
     if (!agent?.id) continue;
-    const norm = normalizeHex(agent.color);
+    const norm = displayColor(agent.color);
     if (norm && !claimedByColor.has(norm)) {
       claimedByColor.set(norm, agent);
       usedColors.add(norm);
@@ -116,7 +112,7 @@ export function resolveAllAgentVisuals(agents = state.config?.agents || []) {
 
   for (const agent of agents) {
     if (!agent?.id) continue;
-    const norm = normalizeHex(agent.color);
+    const norm = displayColor(agent.color);
     const owner = norm ? claimedByColor.get(norm) : null;
     const keepsOwn = Boolean(norm && owner?.id === agent.id);
 
@@ -145,9 +141,8 @@ export function resolveAllAgentVisuals(agents = state.config?.agents || []) {
       id: agent.id,
       name: agent.name || agent.id,
       handle,
-      avatar: agent.avatar || '',
       color: resolvedColor,
-      originalColor: norm || resolvedColor,
+      originalColor: normalizeHex(agent.color) || resolvedColor,
       colorAutoShifted,
       conflictWithName,
       deleted: false,
@@ -176,10 +171,10 @@ export function resolveAgentVisual(agentId, fallbackMeta = null) {
   if (hit) return hit;
 
   const usedColors = new Set([...map.values()].map((v) => v.color.toLowerCase()));
-  const startIdx = hashString(key) % FALLBACK_LEGACY_COLORS.length;
-  let fallbackColor = FALLBACK_LEGACY_COLORS[startIdx];
-  for (let i = 0; i < FALLBACK_LEGACY_COLORS.length; i += 1) {
-    const candidate = FALLBACK_LEGACY_COLORS[(startIdx + i) % FALLBACK_LEGACY_COLORS.length];
+  const startIdx = hashString(key) % SWATCH_COLORS.length;
+  let fallbackColor = SWATCH_COLORS[startIdx];
+  for (let i = 0; i < SWATCH_COLORS.length; i += 1) {
+    const candidate = SWATCH_COLORS[(startIdx + i) % SWATCH_COLORS.length];
     if (!usedColors.has(candidate.toLowerCase())) {
       fallbackColor = candidate;
       break;
@@ -191,7 +186,6 @@ export function resolveAgentVisual(agentId, fallbackMeta = null) {
     id: key,
     name,
     handle: `@${key}`,
-    avatar: fallbackMeta?.avatar || '',
     color: fallbackColor,
     originalColor: fallbackColor,
     colorAutoShifted: false,
@@ -216,10 +210,10 @@ export function pickNextAvailableColor(preferredColor, agents = state.config?.ag
   const used = new Set();
   for (const a of agents) {
     if (!a || a.id === excludeAgentId) continue;
-    const norm = normalizeHex(a.color);
+    const norm = displayColor(a.color);
     if (norm) used.add(norm);
   }
-  const prefNorm = normalizeHex(preferredColor);
+  const prefNorm = displayColor(preferredColor);
   if (prefNorm && !used.has(prefNorm)) return prefNorm;
   const free = SWATCH_COLORS.find((hex) => !used.has(hex.toLowerCase()));
   if (free) return free;
@@ -227,7 +221,7 @@ export function pickNextAvailableColor(preferredColor, agents = state.config?.ag
 }
 
 export function findColorConflictAgent(colorHex, agents = state.config?.agents || [], excludeAgentId = null) {
-  const norm = normalizeHex(colorHex);
+  const norm = displayColor(colorHex);
   if (!norm) return null;
-  return agents.find((a) => a && a.id !== excludeAgentId && normalizeHex(a.color) === norm) || null;
+  return agents.find((a) => a && a.id !== excludeAgentId && displayColor(a.color) === norm) || null;
 }

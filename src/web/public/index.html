@@ -3,31 +3,61 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>BRAINSTORMIC // Multi-Agent Composer</title>
+    <title>BRAINSTORMIC · 多模型讨论室</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+      <symbol id="i-team" viewBox="0 0 24 24"><path d="M2 20v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2M16 4a4 4 0 0 1 0 7m3 3a5 5 0 0 1 3 5"/><circle cx="9" cy="7" r="4"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+      <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-panel" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM9 4v16"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6"/></symbol>
+      <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3M12 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm6 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+      <symbol id="i-tools" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 14h6v6h-6zM4 14h6v6H4zM14 7h6m-3-3v6"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v5q0 6 8 10 8-4 8-10V6zM9 12l2 2 4-4"/></symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24"><path d="m14 3 7 7-2 1-5 4-1 5-9-9 5-1 4-5zM8 16l-5 5"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2Z"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 14a4 4 0 0 1-4 4h-7l-6 3v-5q-1-1-1-3V8a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 9h11v12H9zM5 15H3V3h11v2"/></symbol>
+      <symbol id="i-pen" viewBox="0 0 24 24"><path d="m4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1zM14 6l4 4"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></symbol>
+      <symbol id="i-git" viewBox="0 0 24 24"><path d="M6 3v12m0 0q12 0 12-6"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></symbol>
+      <symbol id="i-doc" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h5"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-5L3 9m0-5v5h5M4 13a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/></symbol>
+    </svg>
     <div class="chassis">
-      <!-- ── Minimal 44px Topbar ──────────────────────────────────────────── -->
+      <!-- ── Topbar ──────────────────────────────────────────── -->
       <header class="topbar">
         <div class="topbar-left">
-          <button id="btn-toggle-left" class="icon-btn active" title="折叠/展开会话列表">
-            ◧
-          </button>
-          <div class="brand-mark" aria-hidden="true"><span class="mark-core"></span></div>
-          <span class="brand-name">BRAINSTORMIC</span>
-          <span class="sep">/</span>
+          <div class="brand">
+            <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+              <ellipse cx="16" cy="10" rx="4.5" ry="8.5" transform="rotate(0 16 16)"/>
+              <ellipse cx="16" cy="10" rx="4.5" ry="8.5" transform="rotate(36 16 16)"/>
+              <ellipse cx="16" cy="10" rx="4.5" ry="8.5" transform="rotate(72 16 16)"/>
+              <ellipse cx="16" cy="10" rx="4.5" ry="8.5" transform="rotate(108 16 16)"/>
+              <ellipse cx="16" cy="10" rx="4.5" ry="8.5" transform="rotate(144 16 16)"/>
+              <ellipse cx="16" cy="10" rx="4.5" ry="8.5" transform="rotate(180 16 16)"/>
+              <ellipse cx="16" cy="10" rx="4.5" ry="8.5" transform="rotate(216 16 16)"/>
+              <ellipse cx="16" cy="10" rx="4.5" ry="8.5" transform="rotate(252 16 16)"/>
+              <ellipse cx="16" cy="10" rx="4.5" ry="8.5" transform="rotate(288 16 16)"/>
+              <ellipse cx="16" cy="10" rx="4.5" ry="8.5" transform="rotate(324 16 16)"/>
+            </svg>
+            <span class="brand-name">Brainstormic</span>
+            <button id="btn-toggle-left" class="icon-btn active" title="折叠/展开会话列表"><svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg></button>
+          </div>
           <button id="btn-session-title" class="topbar-title" title="点击重命名当前会话">
             新讨论室
           </button>
           <button id="btn-copy-session-id" class="session-id-pill hidden" type="button" title="点击复制完整 Session ID"></button>
-          <span class="topbar-cwd" id="cwd-display" title="当前工作目录"></span>
         </div>
 
         <div class="topbar-right">
           <div class="status-cluster">
             <span class="led led-green" id="sse-led" title="SSE 实时连接"></span>
-            <span id="state-label" class="status-text">STANDBY</span>
+            <span id="state-label" class="status-text">就绪</span>
             <span class="sep">·</span>
             <div class="token-popover-anchor">
               <button
@@ -43,10 +73,15 @@
               <div id="token-popover" class="token-popover hidden" role="dialog" aria-label="各模型 Token 消耗明细"></div>
             </div>
           </div>
-          <button id="btn-timeline-search" class="top-btn" type="button" title="在当前会话内搜索与定位">🔍 搜索</button>
-          <button id="btn-export" class="top-btn" title="导出当前讨论为 Markdown">导出 .MD</button>
-          <button id="btn-toggle-right" class="icon-btn" title="高级检查器（预设详情 / 遥测日志 / Doctor）">
-            ⚙
+          <button id="btn-timeline-search" class="top-btn" type="button" title="在当前会话内搜索与定位"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></button>
+          <button id="btn-export" class="top-btn" title="导出当前讨论为 Markdown"><svg class="icon" aria-hidden="true"><use href="#i-export"/></svg></button>
+          <button id="btn-toggle-git" class="git-branch-btn" type="button" title="Git 审查与本地提交 (/git)" aria-label="Git 审查与本地提交" aria-controls="git-rail" aria-expanded="false">
+            <svg class="icon" aria-hidden="true"><use href="#i-git"/></svg>
+            <span class="git-branch-name" id="git-branch-name">Git</span>
+            <span class="git-branch-count hidden" id="git-branch-count"></span>
+          </button>
+          <button id="btn-toggle-right" class="icon-btn" title="讨论设置、结论与记忆、运行检查" aria-label="讨论设置" aria-controls="inspector-rail" aria-expanded="false">
+            <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>讨论设置</span>
           </button>
         </div>
       </header>
@@ -57,23 +92,33 @@
         <!-- Left Rail: Session List -->
         <aside class="session-rail" id="session-rail">
           <div class="session-rail-top">
-            <button id="btn-new-session" class="btn-new-session" type="button">+ 新讨论室</button>
-            <input
-              id="session-search"
-              class="session-search"
-              type="text"
-              placeholder="搜索会话..."
-              autocomplete="off"
-            />
+            <div class="new-session-anchor">
+              <button id="btn-new-session" class="btn-new-session" type="button" aria-haspopup="dialog" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>新讨论室</button>
+              <div class="new-session-popover hidden" id="new-session-popover" role="dialog" aria-label="选择带入新讨论室的智能体"></div>
+            </div>
+            <label class="rail-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+              <input
+                id="session-search"
+                class="session-search"
+                type="text"
+                placeholder="搜索讨论"
+                autocomplete="off"
+              />
+            </label>
+            <h2>最近讨论</h2>
           </div>
           <div class="session-list" id="session-list"></div>
+          <button class="rail-agents" type="button" id="btn-manage-agents" aria-haspopup="dialog">
+            <svg class="icon" aria-hidden="true"><use href="#i-team"/></svg>智能体管理<span id="agent-count"></span>
+          </button>
+          <div class="rail-folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span id="cwd-display"></span></div>
         </aside>
 
         <!-- Center Focus Stage -->
         <main class="stage">
           <div class="timeline-search-bar hidden" id="timeline-search-bar">
             <div class="search-row-top">
-              <span class="search-icon">🔍</span>
+              <span class="search-icon"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></span>
               <input
                 id="timeline-search-input"
                 class="timeline-search-input"
@@ -123,7 +168,7 @@
               <div class="live-bay-head">
                 <div class="live-bay-head-left">
                   <span class="led led-amber led-pulse"></span>
-                  <span id="live-bay-title">ACTIVE SIGNAL STREAM</span>
+                  <span id="live-bay-title">正在回复</span>
                 </div>
                 <button type="button" id="btn-live-compact" class="mini-link" title="切换展开/紧凑状态条">▾ 紧凑模式</button>
               </div>
@@ -139,12 +184,13 @@
               <!-- Popovers anchored directly above the Composer -->
               <div class="popover hidden" id="mention-popover" role="listbox"></div>
               <div class="popover hidden" id="command-popover" role="listbox"></div>
+              <div class="popover popover-members hidden" id="members-popover" role="dialog" aria-label="编辑当前讨论室智能体"></div>
               <div class="popover popover-compact hidden" id="perm-popover"></div>
-              <div class="popover popover-compact hidden" id="preset-popover"></div>
+              <div class="popover popover-compact hidden" id="verify-popover"></div>
               <div class="popover popover-compact hidden" id="effort-popover"></div>
               <div class="popover popover-brief hidden" id="brief-popover">
                 <div class="brief-pop-head">
-                  <span>📌 钉住的讨论背景 / 硬约束（每轮置顶注入，永不截断）</span>
+                  <span>钉住的讨论背景 / 硬约束（每轮置顶注入，永不截断）</span>
                   <button type="button" class="mini-link" data-close-popovers>ESC</button>
                 </div>
                 <textarea
@@ -161,7 +207,7 @@
 
               <!-- Pinned Brief Active Strip (only visible when non-empty in Free mode) -->
               <button type="button" class="brief-strip hidden" id="brief-strip" title="点击编辑钉住的背景约束">
-                <span class="brief-strip-pin">📌</span>
+                <span class="brief-strip-pin"><svg class="icon" aria-hidden="true"><use href="#i-pin"/></svg></span>
                 <span class="brief-strip-text" id="brief-strip-text"></span>
                 <span class="brief-strip-edit">编辑</span>
               </button>
@@ -175,6 +221,9 @@
                     <option value="2">2 轮深挖</option>
                   </select>
                   <select id="rt-synth" class="morph-select" title="第3阶段扇入综合者"></select>
+                  <select id="rt-verifier" class="morph-select" title="圆桌前先跑一次客观验证，把真实结果锚定到讨论中">
+                    <option value="">证据锚定: 关闭</option>
+                  </select>
                   <label class="morph-check" title="第1阶段禁用旁路和引用，可直接向运行中成员递纸条。第2阶段禁止礼貌附和，必须给反例或核查证据">
                     <input id="rt-strict" type="checkbox" />
                     <span>严格反虚假共识</span>
@@ -210,129 +259,211 @@
                 <div class="composer-quote-body" id="composer-quote-body"></div>
               </div>
 
-              <!-- Main Textarea -->
-              <textarea
-                id="msg-input"
-                class="composer-input"
-                rows="2"
-                placeholder="输入议题；打 @ 呼出队友，打 / 呼出圆桌与投票（行首 @队友 将自动接力传球）"
-              ></textarea>
+              <div class="composer-line">
+                <textarea
+                  id="msg-input"
+                  class="composer-input"
+                  rows="1"
+                  aria-label="讨论内容"
+                  placeholder="输入想法，@ 成员，/ 能力"
+                ></textarea>
+                <button type="button" id="draft-target" class="foot-btn" title="点击将收件人写入输入框" hidden></button>
+                <button type="button" id="stop-all" class="btn-secondary-act hidden">停止本会话</button>
+                <button
+                  type="button"
+                  id="btn-force-steer"
+                  class="btn-secondary-act hidden"
+                  title="强制中止目标节点当前回合，并按输入指令重跑"
+                >
+                  急刹重跑
+                </button>
+              </div>
 
-              <!-- 34px Micro-Console Footer -->
               <div class="composer-foot">
                 <div class="foot-left">
-                  <div class="node-pills" id="node-pills"></div>
-                  <button type="button" id="btn-open-studio" class="node-add-btn" title="接入或管理本地 CLI / HTTP API 节点">
-                    +
+                  <div class="node-pills" id="node-pills" role="group" aria-label="讨论成员，可横向滚动"></div>
+                  <button type="button" id="btn-open-studio" class="node-add-btn" title="编辑当前讨论室智能体" aria-label="编辑智能体" aria-haspopup="dialog" aria-expanded="false">
+                    <svg class="icon" aria-hidden="true"><use href="#i-team"/></svg><span>编辑<span class="add-noun">智能体</span></span>
                   </button>
                   <span class="foot-divider"></span>
                   <button type="button" id="btn-cmd-trigger" class="foot-btn" title="呼出能力指令菜单 (/)">
-                    + 能力
+                    <svg class="icon" aria-hidden="true"><use href="#i-tools"/></svg>能力
                   </button>
                   <button type="button" id="btn-perm-trigger" class="foot-btn" title="切换执行权限档位">
-                    <span id="perm-trigger-label">🔒 只读</span>
+                    <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span id="perm-trigger-label"> 只读</span>
                   </button>
                   <button type="button" id="btn-brief-trigger" class="foot-btn" title="钉住讨论背景或硬约束">
-                    📌 背景
+                    <svg class="icon" aria-hidden="true"><use href="#i-pin"/></svg>背景
                   </button>
                 </div>
 
-                <div class="foot-right">
-                  <button type="button" id="draft-target" class="foot-btn" title="点击将收件人写入输入框"></button>
-                  <button type="button" id="stop-all" class="btn-secondary-act hidden">■ 全部停止</button>
-                  <button
-                    type="button"
-                    id="btn-force-steer"
-                    class="btn-secondary-act hidden"
-                    title="强制中止目标节点当前回合，并按输入指令重跑"
-                  >
-                    ⚡ 急刹重跑
-                  </button>
-                  <button type="button" id="btn-primary-action" class="btn-primary-act">
-                    ↵ 发送
-                  </button>
-                </div>
+                <button type="button" id="btn-primary-action" class="btn-primary-act">发送</button>
               </div>
             </div>
           </div>
         </main>
 
         <!-- Right Drawer: On-Demand Inspector (Default Collapsed) -->
-        <aside class="inspector-rail" id="inspector-rail">
+        <aside class="inspector-rail" id="inspector-rail" aria-label="讨论设置">
           <div class="inspector-head">
-            <span>INSPECTOR // 高级检查器</span>
-            <button type="button" id="btn-close-inspector" class="mini-link">收起 ×</button>
+            <h2>讨论设置</h2>
+            <button type="button" id="btn-close-inspector" class="icon-btn" aria-label="关闭讨论设置" title="关闭 (Esc)">
+              <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+            </button>
+          </div>
+          <div class="inspector-tabs" role="tablist" aria-label="讨论设置分类">
+            <button type="button" role="tab" id="tab-rules" aria-selected="true" aria-controls="panel-rules">讨论规则</button>
+            <button type="button" role="tab" id="tab-memory" aria-selected="false" aria-controls="panel-memory" tabindex="-1">结论与记忆</button>
+            <button type="button" role="tab" id="tab-checks" aria-selected="false" aria-controls="panel-checks" tabindex="-1">运行检查</button>
           </div>
 
-          <section class="insp-sec">
-            <div class="insp-title">
-              <span>小队角色预设</span>
-              <div style="display:flex;gap:8px">
-                <button type="button" id="btn-insp-studio" class="mini-link">+ 接入节点</button>
-                <button type="button" id="btn-doctor" class="mini-link">CLI 自检</button>
+          <div class="insp-pane" id="panel-rules" role="tabpanel" aria-labelledby="tab-rules">
+            <section class="insp-sec">
+              <h3 class="insp-title">自动接力<span class="scope-label">所有会话</span></h3>
+              <label class="rule-field">
+                没有 @ 成员时，由谁回复？
+                <select id="cfg-fallback" class="ctrl-select">
+                  <option value="last-responder">最近回复的成员</option>
+                  <option value="all">所有已启用的成员</option>
+                  <option value="first">第一位已启用的成员</option>
+                </select>
+              </label>
+              <div class="rule-field">
+                <label for="cfg-hops">最多接力次数 <output for="cfg-hops" id="cfg-hops-val">6</output></label>
+                <input id="cfg-hops" type="range" min="0" max="20" step="1" value="6" aria-describedby="hops-help" />
+                <p class="insp-help" id="hops-help">成员之间可自动转交讨论。设为 0 可关闭接力。</p>
               </div>
-            </div>
-            <select id="cfg-preset" class="ctrl-select"></select>
-            <div class="insp-agent-roles" id="insp-agent-roles"></div>
-          </section>
-
-          <section class="insp-sec">
-            <div class="insp-title"><span>传球调度参数</span></div>
-            <label class="dial-row">
-              <span>无 @ 默认路由</span>
-              <select id="cfg-fallback" class="ctrl-select ctrl-select-sm">
-                <option value="last-responder">最近发言者</option>
-                <option value="all">全员并行</option>
-                <option value="first">首位在线节点</option>
+            </section>
+            <section class="insp-sec">
+              <h3 class="insp-title">角色分工<span class="scope-label">所有会话</span></h3>
+              <select id="cfg-preset" class="ctrl-select" aria-label="选择角色预设">
+                <option value="">选择角色预设…</option>
               </select>
-            </label>
-            <label class="dial-row">
-              <span>最大传球跳数 <strong id="cfg-hops-val">6</strong></span>
-              <input id="cfg-hops" type="range" min="0" max="12" step="1" value="6" class="ctrl-range" />
-            </label>
-          </section>
+              <div id="preset-preview" class="hidden">
+                <p id="preset-description"></p>
+                <p class="insp-help">应用后会替换所有智能体的角色描述。</p>
+                <div class="insp-actions">
+                  <button type="button" id="btn-cancel-preset" class="mini-link">取消</button>
+                  <button type="button" id="btn-apply-preset" class="top-btn top-btn-accent">应用预设</button>
+                </div>
+              </div>
+              <div class="insp-agent-roles" id="insp-agent-roles"></div>
+            </section>
+          </div>
 
-          <section class="insp-sec" id="insp-ledger-sec">
-            <div class="insp-title">
-              <span>结构化决策账本</span>
-              <div style="display:flex;gap:8px">
-                <button type="button" id="btn-pin-ledger" class="mini-link hidden" title="将当前账本结论钉入讨论背景">📌 钉入背景</button>
+          <div class="insp-pane" id="panel-memory" role="tabpanel" aria-labelledby="tab-memory" hidden>
+            <section class="insp-sec" id="insp-ledger-sec">
+              <h3 class="insp-title">讨论结论<span class="scope-label">当前会话</span></h3>
+              <div class="ledger-panel" id="insp-ledger"></div>
+              <div class="insp-actions" id="ledger-actions">
+                <button type="button" id="btn-promote-ledger" class="top-btn hidden" title="写入项目记忆，供其他会话使用">存为项目记忆</button>
+                <button type="button" id="btn-pin-ledger" class="top-btn hidden" title="将结论钉入当前会话背景">钉入背景</button>
                 <button type="button" id="btn-clear-ledger" class="mini-link hidden">清空</button>
               </div>
-            </div>
-            <div class="ledger-panel" id="insp-ledger">
-              <div class="log-empty">执行 /roundtable 或 /summarize 后自动沉淀共识、分歧与推翻条件。</div>
-            </div>
-          </section>
+            </section>
+            <section class="insp-sec" id="insp-memory-sec">
+              <h3 class="insp-title">项目记忆<span class="scope-label">项目共享</span></h3>
+              <label class="memory-toggle">在当前会话中使用<input type="checkbox" id="chk-project-memory" role="switch" checked /></label>
+              <div class="memory-panel" id="insp-memory"></div>
+              <button type="button" id="btn-edit-memory" class="top-btn">编辑项目记忆</button>
+              <div class="memory-editor hidden" id="memory-editor">
+                <textarea id="memory-textarea" class="memory-textarea" aria-label="项目记忆" rows="7" placeholder="记录架构决策、项目约定与长期约束…"></textarea>
+                <div class="insp-actions">
+                  <button type="button" id="btn-cancel-memory" class="mini-link">取消</button>
+                  <button type="button" id="btn-save-memory" class="top-btn top-btn-accent">保存记忆</button>
+                </div>
+              </div>
+            </section>
+          </div>
 
-          <section class="insp-sec insp-sec-grow">
-            <div class="insp-title">
-              <span>传球与阶段遥测日志</span>
-              <button id="btn-clear-log" class="mini-link" type="button">清空</button>
+          <div class="insp-pane" id="panel-checks" role="tabpanel" aria-labelledby="tab-checks" hidden>
+            <section class="insp-sec">
+              <h3 class="insp-title">智能体连接<button type="button" id="btn-doctor" class="top-btn">重新检查</button></h3>
+              <div id="doctor-results" aria-live="polite"></div>
+            </section>
+            <section class="insp-sec" id="insp-verifier-sec">
+              <h3 class="insp-title">项目验证</h3>
+              <div class="verifier-list" id="insp-verifiers"></div>
+            </section>
+            <section class="insp-sec">
+              <h3 class="insp-title">运行日志<button id="btn-clear-log" class="mini-link" type="button">清空</button></h3>
+              <div class="telemetry-log" id="telemetry-log">
+                <div class="log-empty">本次查看期间的接力和执行记录会显示在这里。</div>
+              </div>
+            </section>
+          </div>
+        </aside>
+
+        <!-- Right Drawer: Git Review & Local Commit (Mutually exclusive with Inspector) -->
+        <aside class="git-rail" id="git-rail" aria-label="Git 变更" hidden>
+          <div class="git-rail-head">
+            <div class="git-rail-head-top">
+              <h2>Git 变更</h2>
+              <div class="git-rail-head-actions">
+                <button type="button" id="btn-git-refresh" class="icon-btn" title="刷新 Git 状态" aria-label="刷新 Git 状态">
+                  <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+                </button>
+                <button type="button" id="btn-close-git" class="icon-btn" aria-label="关闭 Git 面板" title="关闭 (Esc)">
+                  <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+                </button>
+              </div>
             </div>
-            <div class="telemetry-log" id="telemetry-log">
-              <div class="log-empty">等待传球与阶段事件...</div>
+            <div class="git-rail-branch" id="git-rail-branch">
+              <svg class="icon" aria-hidden="true"><use href="#i-git"/></svg>
+              <span class="git-rail-branch-name" id="git-rail-branch-name">检测中…</span>
+              <span class="git-rail-upstream" id="git-rail-upstream"></span>
             </div>
-          </section>
+            <p class="git-rail-scope" id="git-rail-scope">所有讨论室共享</p>
+          </div>
+
+          <div class="git-tabs" id="git-tabs" role="tablist" aria-label="Git 视图切换">
+            <button type="button" role="tab" id="git-tab-repo" aria-selected="true" aria-controls="git-files-wrap">当前仓库</button>
+            <button type="button" role="tab" id="git-tab-turn" aria-selected="false" aria-controls="git-files-wrap" hidden>本轮快照</button>
+          </div>
+
+          <div class="git-files-wrap" id="git-files-wrap">
+            <div id="git-banner-area"></div>
+            <div id="git-files-list"></div>
+          </div>
+
+          <div class="git-rail-foot" id="git-rail-foot">
+            <p class="git-foot-hint" id="git-foot-hint" aria-live="polite"></p>
+            <button type="button" class="git-primary-btn" id="btn-git-primary">查看改动</button>
+          </div>
         </aside>
       </div>
     </div>
 
+    <!-- ── Git Diff & Commit Review Dialog ───────────────────────────────── -->
+    <dialog id="git-dialog" class="git-dialog" aria-label="Git 审查与本地提交">
+      <div class="git-dialog-head">
+        <div class="git-dialog-title-wrap">
+          <h2 id="git-dialog-title">代码差异</h2>
+          <p id="git-dialog-context" class="git-dialog-context"></p>
+        </div>
+        <button type="button" id="btn-git-dialog-close" class="icon-btn" aria-label="关闭窗口" title="关闭 (Esc)">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <div class="git-dialog-body" id="git-dialog-body"></div>
+      <div class="git-dialog-foot" id="git-dialog-foot"></div>
+    </dialog>
+
     <!-- ── Node Studio Modal (Manual CLI / API Onboarding & Management) ─── -->
     <div class="modal-backdrop hidden" id="studio-backdrop">
-      <div class="studio-modal" role="dialog" aria-modal="true" aria-label="节点接入工作台">
+      <div class="studio-modal" role="dialog" aria-modal="true" aria-label="智能体管理">
         <div class="studio-head">
           <div class="studio-head-left">
-            <span class="studio-kicker">NODE STUDIO</span>
-            <span class="studio-title">接入与管理本地 CLI / HTTP API 模型</span>
+            <svg class="icon" aria-hidden="true"><use href="#i-team"/></svg>
+            <span class="studio-title">智能体管理</span>
           </div>
-          <button type="button" id="btn-close-studio" class="mini-link">ESC ×</button>
+          <button type="button" id="btn-close-studio" class="icon-btn" aria-label="关闭智能体管理" title="关闭 (Esc)"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
         </div>
 
         <div class="studio-body">
           <!-- Left: Connected Nodes List -->
           <div class="studio-sidebar">
-            <button type="button" id="btn-studio-new" class="btn-new-session">+ 接入新节点</button>
+            <button type="button" id="btn-studio-new" class="btn-new-session"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加智能体</button>
             <div class="studio-node-list" id="studio-node-list"></div>
           </div>
 
@@ -340,9 +471,11 @@
           <div class="studio-main" id="studio-main">
             <!-- Quick Template Gallery (shown when adding a new node) -->
             <div class="studio-gallery hidden" id="studio-gallery">
+              <h2>选择接入方式</h2>
+              <p class="gallery-help">使用本机已安装的命令行工具，或通过 API 连接模型服务。</p>
               <div class="gallery-tabs">
-                <button type="button" class="gallery-tab active" data-gal-tab="cli">本地 Agent CLI（复用订阅）</button>
-                <button type="button" class="gallery-tab" data-gal-tab="api">直连 HTTP API（零安装）</button>
+                <button type="button" class="gallery-tab active" data-gal-tab="cli">本地工具 · CLI</button>
+                <button type="button" class="gallery-tab" data-gal-tab="api">模型服务 · API</button>
               </div>
               <div class="template-grid" id="template-grid"></div>
             </div>
@@ -350,23 +483,16 @@
             <!-- Node Config Form -->
             <form class="studio-form hidden" id="studio-form">
               <div class="form-banner" id="form-banner">
-                <span class="form-banner-title" id="form-banner-title">配置助手</span>
-                <button type="button" id="btn-back-gallery" class="mini-link hidden">← 换一种提供方</button>
+                <span class="form-banner-title" id="form-banner-title">配置智能体</span>
+                <button type="button" id="btn-back-gallery" class="mini-link hidden">重新选择提供方</button>
               </div>
 
-              <!-- Avatar + Name + Aliases -->
+              <!-- Name and aliases -->
               <div class="identity-row">
-                <div class="field avatar-field">
-                  <span>头像</span>
-                  <div class="avatar-picker-wrap">
-                    <input id="f-avatar" class="avatar-input" type="text" maxlength="4" value="🐱" title="可输入任意 Emoji" />
-                    <div class="avatar-grid" id="f-avatar-grid"></div>
-                  </div>
-                </div>
                 <div class="identity-fields">
                   <div class="form-grid-2">
                     <label class="field">
-                      <span>助手名字</span>
+                      <span>智能体名称</span>
                       <input id="f-name" class="ctrl-input" type="text" required placeholder="例：Ragdoll / DeepSeek" />
                     </label>
                     <label class="field">
@@ -375,7 +501,7 @@
                     </label>
                   </div>
                   <div class="field">
-                    <span>信号色</span>
+                    <span>标识色</span>
                     <div class="color-swatches" id="f-colors"></div>
                     <div class="color-conflict-hint hidden" id="f-color-hint"></div>
                   </div>
@@ -384,7 +510,7 @@
 
               <!-- Locked Provider / Model Badge (shown in Edit mode) -->
               <div class="locked-identity hidden" id="locked-identity">
-                <span class="locked-badge">🔒 提供方与模型已定死（创建后不可更改，如需换模型请点下方「复制副本」）</span>
+                <span class="locked-badge">提供方与模型已定死（创建后不可更改，如需换模型请点下方「复制副本」）</span>
                 <div class="locked-vals">
                   <span id="locked-provider-val"></span>
                   <span class="sep">·</span>
@@ -417,7 +543,7 @@
 
               <!-- Thinking / Reasoning Effort (Always adjustable!) -->
               <div class="field">
-                <span>思考强度 <span style="color:var(--accent-amber)">（随时可调，下轮即刻生效）</span></span>
+                <span>思考强度 <span style="color:var(--accent-ink)">（随时可调，下轮即刻生效）</span></span>
                 <div class="effort-bar" id="f-effort-bar"></div>
               </div>
 
@@ -454,7 +580,7 @@
               </div>
 
               <label class="field">
-                <span>讨论室角色定位（注入给所有队友的花名册简介）</span>
+                <span>角色描述（其他成员可见）</span>
                 <textarea id="f-role" class="brief-textarea" rows="2" placeholder="描述它擅长什么视角、负责挑刺还是发散..."></textarea>
               </label>
 
@@ -463,9 +589,9 @@
 
               <div class="studio-foot">
                 <div class="studio-foot-left">
-                  <button type="button" id="btn-test-node" class="top-btn">⚡ 测试连通</button>
+                  <button type="button" id="btn-test-node" class="top-btn">测试连通</button>
                   <button type="button" id="btn-clone-node" class="top-btn hidden">复制副本</button>
-                  <button type="button" id="btn-delete-node" class="top-btn top-btn-danger hidden">删除节点</button>
+                  <button type="button" id="btn-delete-node" class="top-btn top-btn-danger hidden">删除智能体</button>
                 </div>
                 <div class="studio-foot-right">
                   <label class="morph-check">

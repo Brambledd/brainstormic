@@ -6,9 +6,12 @@ import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDefaultAdapters, EFFORT_OPTIONS_BY_ADAPTER, PROVIDER_TEMPLATES, runDoctor } from '../adapters/registry.js';
 import { loadConfig, sanitizeAgentForClient, saveConfig } from '../core/config.js';
+import { GitService, type GitChangedEvent } from '../core/git/index.js';
+import { loadProjectMemory, saveProjectMemory } from '../core/memory.js';
 import { TEAM_PRESETS } from '../core/presets.js';
-import { BrainstormRoom, TaskNotAcceptedError } from '../core/room.js';
+import { BrainstormRoom, TaskNotAcceptedError, type WorkspaceLease } from '../core/room.js';
 import { SessionStore, createTokenSummary } from '../core/store.js';
+import { handleGitRoute } from './git.js';
 import type {
   AdapterKind,
   AgentAdapter,
@@ -38,7 +41,7 @@ export interface WebServerOptions {
    */
   readonly cliOverrides?: readonly (keyof BrainstormConfig)[];
   /**
-   * How long a room switch (new / load / delete session) waits for the outgoing room's
+   * How long deletion waits for the target room's
    * turn and steer queue to drain before it fails. Default 5000 ms.
    */
   readonly roomCloseTimeoutMs?: number;
@@ -55,6 +58,7 @@ export interface WebServerHandle {
 
 type WireEvent =
   | RoomEvent
+  | GitChangedEvent
   | { readonly type: 'state_sync'; readonly state: ReturnType<WebController['getSnapshot']> };
 
 const MIME_TYPES: Record<string, string> = {
@@ -250,31 +254,47 @@ const isPermissionMode = (value: unknown): value is PermissionMode =>
   value === 'read-only' || value === 'edit' || value === 'full';
 
 class WebController {
-  private tokens = createTokenSummary();
-  private room: BrainstormRoom;
-  private unsubscribeRoom: () => void;
+  // Unscoped API clients follow the most recent selection. Browser tabs
+  // subscribe independently and bind every action to their displayed session.
+  private selected: BrainstormRoom;
+  private readonly rooms = new Map<string, BrainstormRoom>();
+  private readonly workspaceLease: WorkspaceLease = { holder: null };
+  private readonly tokens = new WeakMap<BrainstormRoom, ReturnType<typeof createTokenSummary>>();
+  private readonly subscriptions = new Map<ServerResponse, { view: string; room: BrainstormRoom }>();
+  private readonly pending = new Map<BrainstormRoom, number>();
+  private readonly outcomes = new Map<string, string>();
+  private readonly deleting = new Set<string>();
+  private disposed = false;
   private readonly pendingSnapshot = new WeakMap<ServerResponse, number>();
   private readonly compactClients = new WeakSet<ServerResponse>();
-  private readonly sseClients = new Set<ServerResponse>();
   private readonly adapters: ReadonlyMap<AdapterKind, AgentAdapter>;
   private readonly store: SessionStore;
   private readonly cwd: string;
   private readonly configPath?: string;
   private readonly config: BrainstormConfig;
+  private readonly isRemote: boolean;
+  readonly git: GitService;
+  private readonly gitVisibleViews = new Set<string>();
   /** Config keys a one-shot CLI flag overrode; not written back until the user edits them in the UI. */
   private readonly cliOverrides: Set<keyof BrainstormConfig>;
   private readonly closeTimeoutMs: number;
-  /** Tail of the chain of serialized room switches (see `withRoomSwitch`). */
-  private roomSwitch: Promise<unknown> = Promise.resolve();
-
-  constructor(options: WebServerOptions) {
+  constructor(options: WebServerOptions, isRemote = false) {
     this.config = options.config;
     this.cwd = options.cwd;
     this.configPath = options.configPath;
+    this.isRemote = isRemote;
     this.cliOverrides = new Set(options.cliOverrides ?? []);
     this.closeTimeoutMs = options.roomCloseTimeoutMs ?? 5000;
     this.adapters = options.adapters ?? createDefaultAdapters();
     this.store = options.store ?? new SessionStore(options.cwd);
+    this.git = new GitService({
+      cwd: this.cwd,
+      isAgentBusy: () => this.anyBusy || this.workspaceLease.holder !== null,
+      getPermissionMode: () => this.config.permissionMode,
+      isRemote: () => this.isRemote,
+      onChanged: (ev) => this.broadcastGlobal(ev),
+    });
+    this.workspaceLease.isExternalWriteBusy = () => this.git.isWriteBusy;
 
     let initialSession = options.existingSession;
     if (!initialSession && !options.newSession) {
@@ -285,36 +305,159 @@ class WebController {
       }
     }
 
-    this.room = new BrainstormRoom({
-      config: this.config,
-      adapters: this.adapters,
-      cwd: this.cwd,
-      store: this.store,
-      existingSession: initialSession,
+    this.selected = this.createRoom(initialSession);
+  }
+
+  private createRoom(existingSession?: SessionRecord, initialMemberIds?: readonly string[]): BrainstormRoom {
+    const room = new BrainstormRoom({
+      config: this.config, adapters: this.adapters, cwd: this.cwd,
+      store: this.store, existingSession, workspaceLease: this.workspaceLease,
+      ...(initialMemberIds !== undefined ? { initialMemberIds } : {}),
     });
-    this.unsubscribeRoom = this.room.onEvent((ev) => this.broadcast(ev));
+    this.rooms.set(room.sessionId, room);
+    this.tokens.set(room, createTokenSummary());
+    room.onEvent(ev => {
+      if (ev.type === 'turn_end') {
+        this.recordOutcome(room, ev.status);
+        this.git.invalidate('turn_end');
+      }
+      if (ev.type === 'verify_result') {
+        this.recordOutcome(room, ev.report.ok ? 'completed' : 'failed');
+        this.git.invalidate('verify_result');
+      }
+      if (ev.type === 'message' && ev.message.phase === 'checkpoint:rollback') {
+        this.git.invalidate('checkpoint_rollback');
+      }
+      this.broadcast(room, ev);
+      if (ev.type === 'turn_start' || ev.type === 'turn_end') this.scheduleActivity();
+    });
+    return room;
   }
 
-  get currentRoom(): BrainstormRoom {
-    return this.room;
+  private resolveRoom(id: string): BrainstormRoom | undefined {
+    if (this.deleting.has(id)) return;
+    const live = this.rooms.get(id);
+    if (live) return live;
+    const record = this.store.loadSession(id);
+    return record && record.meta.id === id && this.store.version(id) ? this.createRoom(record) : undefined;
   }
 
-  getSnapshot() {
-    const messages = this.room.getMessages();
-    const { totalTokens, byModel } = this.tokens(messages);
-    const cfg = this.room.getConfig();
-    const decisionLedger = this.room.getDecisionLedger();
+  private releaseIdle(): void {
+    const visible = new Set([...this.subscriptions.values()].map(s => s.room));
+    for (const [id, room] of this.rooms) {
+      if (room === this.selected || visible.has(room) || this.busy(room) || this.deleting.has(id)) continue;
+      this.rooms.delete(id);
+      room.seal();
+    }
+  }
+
+  roomFor(view: string, expected?: string): BrainstormRoom {
+    const room = view ? [...this.subscriptions.values()].find(s => s.view === view)?.room : this.selected;
+    if (!room || (expected && room.sessionId !== expected) || this.disposed) {
+      throw new RequestError(409, '会话已切换或正在重连，请检查操作目标。');
+    }
+    return room;
+  }
+
+  private busy(room: BrainstormRoom): boolean {
+    return room.isBusy || this.pending.has(room);
+  }
+
+  get anyBusy(): boolean {
+    return [...this.rooms.values()].some(room => this.busy(room));
+  }
+
+  resetBindings(except: BrainstormRoom): void {
+    for (const room of this.rooms.values()) {
+      if (room !== except) for (const agent of this.config.agents) room.resetAgentSession(agent.id);
+    }
+  }
+
+  stop(room: BrainstormRoom, target?: { agentId?: string; turnId?: string }): boolean {
+    const waiting = room.waitingForWorkspace;
+    const aborted = room.abortCurrentWave(target);
+    // A waiter canceled before admission has no turn_end event.
+    if (aborted && waiting) this.recordOutcome(room, 'canceled');
+    return aborted;
+  }
+
+  private recordOutcome(room: BrainstormRoom, status: string): void {
+    this.outcomes.delete(room.sessionId);
+    this.outcomes.set(room.sessionId, status);
+    if (this.outcomes.size > 500) this.outcomes.delete(this.outcomes.keys().next().value!);
+  }
+
+  // Count accepted work too: a steer can outlive the wave it replaces.
+  track(room: BrainstormRoom, completion: Promise<unknown>, onError: (error: unknown) => void): void {
+    if (!this.pending.has(room)) this.outcomes.delete(room.sessionId);
+    const wasBusy = this.anyBusy;
+    this.pending.set(room, (this.pending.get(room) ?? 0) + 1);
+    if (!wasBusy) this.git.invalidate('room_busy');
+    this.scheduleActivity();
+    void completion.catch(error => {
+      this.recordOutcome(room, 'failed');
+      onError(error);
+    }).finally(() => {
+      const left = this.pending.get(room)! - 1;
+      if (left) this.pending.set(room, left);
+      else this.pending.delete(room);
+      if (!this.anyBusy) this.git.invalidate('room_idle');
+      if (this.rooms.get(room.sessionId) !== room || this.disposed) return;
+      this.broadcastStateSync(false, room);
+      this.scheduleActivity();
+      this.releaseIdle();
+    });
+  }
+
+  private sessionList() {
+    return this.store.listSessions(500).map(s => {
+      const room = this.rooms.get(s.id);
+      const activity = room && this.busy(room)
+        ? room.waitingForWorkspace ? 'waiting' : 'running'
+        : this.outcomes.get(s.id);
+      return { ...s, activity };
+    });
+  }
+
+  private activityScheduled = false;
+  private scheduleActivity(): void {
+    if (this.activityScheduled) return;
+    this.activityScheduled = true;
+    setImmediate(() => {
+      this.activityScheduled = false;
+      if (!this.subscriptions.size) return;
+      const payload = 'data: ' + JSON.stringify({ type: 'session_list', sessions: this.sessionList() }) + '\n\n';
+      for (const client of this.subscriptions.keys()) this.writeEvent(client, payload);
+    });
+  }
+
+  getSnapshot(room: BrainstormRoom) {
+    const messages = room.getMessages();
+    const { totalTokens, byModel } = this.tokens.get(room)!(messages);
+    const cfg = room.getConfig();
+    const decisionLedger = room.getDecisionLedger();
     return {
-      sessionId: this.room.sessionId,
-      sessionTitle: this.room.getTitle(),
+      backgroundSessions: true,
+      capabilities: { git: true },
+      sessionId: room.sessionId,
+      sessionTitle: room.getTitle(),
       cwd: this.cwd,
-      isBusy: this.room.isBusy,
-      activeProtocol: this.room.getActiveProtocol(),
-      strictBlind: this.room.strictBlind,
-      pinnedBrief: this.room.getPinnedBrief(),
+      isBusy: this.busy(room),
+      waitingForWorkspace: room.waitingForWorkspace,
+      activeProtocol: room.getActiveProtocol(),
+      strictBlind: room.strictBlind,
+      pinnedBrief: room.getPinnedBrief(),
+      verifiers: room.getAvailableVerifiers(),
+      compaction: room.getCompaction() ?? null,
+      projectMemory: {
+        ...loadProjectMemory(this.cwd),
+        enabled: room.isProjectMemoryEnabled(),
+      },
       ...(decisionLedger ? { decisionLedger } : {}),
-      activeTurns: this.room.getActiveTurns(),
-      pendingTargets: this.room.getPendingTargets().map((a) => a.id),
+      activeTurns: room.getActiveTurns(),
+      pendingTargets: room.getPendingTargets().map((a) => a.id),
+      roomMemberIds: room.getRoomMemberIds(),
+      hasExplicitMembers: room.hasExplicitMembers(),
       totalTokens,
       tokenBreakdown: byModel,
       presets: TEAM_PRESETS.map((p) => ({ id: p.id, name: p.name, description: p.description })),
@@ -324,7 +467,7 @@ class WebController {
         agents: cfg.agents.map((a) => sanitizeAgentForClient(a)),
       },
       messages,
-      sessions: this.store.listSessions(500),
+      sessions: this.sessionList(),
     };
   }
 
@@ -367,7 +510,7 @@ class WebController {
     }));
   }
 
-  createAgent(raw: Record<string, unknown>): AgentConfig {
+  createAgent(raw: Record<string, unknown>, targetRoom?: BrainstormRoom): AgentConfig {
     const adapter = typeof raw.adapter === 'string' && VALID_ADAPTER_KINDS.has(raw.adapter as AdapterKind)
       ? (raw.adapter as AdapterKind)
       : null;
@@ -403,6 +546,9 @@ class WebController {
     };
 
     this.config.agents.push(agent);
+    if (raw.addToCurrentRoom === true && agent.enabled !== false && targetRoom) {
+      targetRoom.addRoomMember(agent.id);
+    }
     this.persistConfig();
     this.broadcastStateSync();
     return agent;
@@ -458,7 +604,7 @@ class WebController {
       (typeof raw.apiKey === 'string' && !raw.apiKey.trim().includes('••••')) ||
       raw.extraArgs !== undefined;
     if (structuralChanged) {
-      this.room.resetAgentSession(agent.id);
+      for (const room of this.rooms.values()) room.resetAgentSession(agent.id);
     }
     this.persistConfig();
     this.broadcastStateSync();
@@ -469,6 +615,7 @@ class WebController {
     const idx = this.config.agents.findIndex((a) => a.id === id);
     if (idx === -1) return false;
     this.config.agents.splice(idx, 1);
+    for (const room of this.rooms.values()) room.removeDeletedAgentId(id);
     this.persistConfig();
     this.broadcastStateSync();
     return true;
@@ -504,19 +651,46 @@ class WebController {
     return adapter.checkAvailable(draft.command ?? adapterKind, draft, this.cwd);
   }
 
-  addSseClient(res: ServerResponse, compact: boolean): void {
-    const initial = 'data: ' + JSON.stringify({ type: 'state_sync', state: this.getSnapshot() }) + '\n\n';
+  addSseClient(res: ServerResponse, compact: boolean, view: string, sessionId: string): void {
+    const requested = view && sessionId ? this.resolveRoom(sessionId) : undefined;
+    const room = requested ?? this.selected;
+    if (view) {
+      for (const [client, sub] of this.subscriptions) {
+        if (sub.view === view) {
+          this.subscriptions.delete(client);
+          client.end();
+        }
+      }
+    }
+    const initial = 'data: ' + JSON.stringify({ type: 'state_sync', state: this.getSnapshot(room) }) + '\n\n';
     if (compact) this.compactClients.add(res);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
     });
-    this.sseClients.add(res);
+    this.subscriptions.set(res, { view, room });
     this.writeEvent(res, initial, true);
     res.on('close', () => {
-      this.sseClients.delete(res);
+      this.subscriptions.delete(res);
+      if (view) this.setGitPanelVisible(view, false);
+      this.releaseIdle();
     });
+  }
+
+  setGitPanelVisible(view: string, visible: boolean): void {
+    if (!view) return;
+    if (visible) this.gitVisibleViews.add(view);
+    else this.gitVisibleViews.delete(view);
+    this.git.setPollingActive(this.gitVisibleViews.size > 0);
+  }
+
+  broadcastGlobal(event: GitChangedEvent): void {
+    if (!this.subscriptions.size) return;
+    const payload = 'data: ' + JSON.stringify(event) + '\n\n';
+    for (const client of this.subscriptions.keys()) {
+      this.writeEvent(client, payload);
+    }
   }
 
   private writeEvent(client: ServerResponse, payload: string, snapshot = false): void {
@@ -526,7 +700,7 @@ class WebController {
     const large = size > limit;
     if (client.destroyed || (large && this.pendingSnapshot.has(client)) ||
         client.writableLength > limit + (this.pendingSnapshot.get(client) ?? 0)) {
-      this.sseClients.delete(client);
+      this.subscriptions.delete(client);
       client.destroy();
       return;
     }
@@ -538,155 +712,150 @@ class WebController {
         client.write(payload);
       }
     } catch {
-      this.sseClients.delete(client);
+      this.subscriptions.delete(client);
       client.destroy();
     }
   }
 
   heartbeat(): void {
-    for (const client of this.sseClients) this.writeEvent(client, ': ping\n\n');
+    for (const client of this.subscriptions.keys()) this.writeEvent(client, ': ping\n\n');
   }
 
-  broadcast(event: WireEvent): void {
-    if (!this.sseClients.size) return;
+  broadcast(room: BrainstormRoom, event: WireEvent): void {
+    if (!this.subscriptions.size) return;
     const wire = event.type === 'message' && event.message.role === 'agent'
-      ? { ...event, tokens: this.tokens(this.room.getMessages()) } : event;
-    const payload = 'data: ' + JSON.stringify(wire) + '\n\n';
-    for (const client of this.sseClients) this.writeEvent(client, payload);
-  }
-
-  broadcastStateSync(full = false): void {
-    if (!this.sseClients.size) return;
-    const snapshot = this.getSnapshot();
-    const { messages, ...state } = snapshot;
-    let complete, compact;
-    for (const client of this.sseClients) {
-      if (!full && this.compactClients.has(client)) {
-        compact ??= JSON.stringify({ type: 'state_patch', state, count: messages.length, lastId: messages.at(-1)?.id });
-        this.writeEvent(client, 'data: ' + compact + '\n\n');
-      } else {
-        complete ??= JSON.stringify({ type: 'state_sync', state: snapshot });
-        this.writeEvent(client, 'data: ' + complete + '\n\n', true);
-      }
+      ? { ...event, tokens: this.tokens.get(room)!(room.getMessages()) } : event;
+    let payload: string | undefined;
+    for (const [client, sub] of this.subscriptions) {
+      if (sub.room !== room) continue;
+      payload ??= 'data: ' + JSON.stringify(wire) + '\n\n';
+      this.writeEvent(client, payload);
     }
   }
 
-  /**
-   * Run room switches (new / load / delete session) one at a time: each drains and
-   * replaces the current room before the next one may start.
-   */
-  private async withRoomSwitch<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.roomSwitch.then(async () => {
-      const previous = this.room;
-      try {
-        return await fn();
-      } finally {
-        if (this.room === previous) previous.resumeAfterFailedSwitch();
+  broadcastStateSync(full = false, target?: BrainstormRoom): void {
+    const cache = new Map<BrainstormRoom, { full?: string; patch?: string }>();
+    for (const [client, { room }] of this.subscriptions) {
+      if (target && room !== target) continue;
+      const key = !full && this.compactClients.has(client) ? 'patch' : 'full';
+      const payloads = cache.get(room) ?? {};
+      if (!payloads[key]) {
+        const snapshot = this.getSnapshot(room);
+        const { messages, ...state } = snapshot;
+        const event = key === 'patch'
+          ? { type: 'state_patch', state, count: messages.length, lastId: messages.at(-1)?.id }
+          : { type: 'state_sync', state: snapshot };
+        payloads[key] = 'data: ' + JSON.stringify(event) + '\n\n';
+        cache.set(room, payloads);
       }
-    });
-    this.roomSwitch = run.catch(() => undefined);
-    return run;
-  }
-
-  /**
-   * Retire the current room and wait until nothing is running in it any more. Fails
-   * with 409 when its turn does not stop in time: the switch is then abandoned instead
-   * of letting a still-running turn overlap with the next room.
-   */
-  private async drainRoom(): Promise<void> {
-    try {
-      await this.room.close(this.closeTimeoutMs);
-    } catch (err) {
-      throw new RequestError(409, err instanceof Error ? err.message : String(err));
+      this.writeEvent(client, payloads[key], key === 'full');
     }
   }
 
-  /** Install a new room as the current one. The caller must have drained the previous room. */
-  private swapRoom(existingSession?: SessionRecord): void {
-    const next = new BrainstormRoom({
-      config: this.config,
-      adapters: this.adapters,
-      cwd: this.cwd,
-      store: this.store,
-      existingSession,
-    });
-    this.unsubscribeRoom();
-    this.tokens = createTokenSummary();
-    this.room = next;
-    this.unsubscribeRoom = next.onEvent((ev) => this.broadcast(ev));
-    this.broadcastStateSync(true);
+  select(view: string, room = this.createRoom()): void {
+    this.selected = room;
+    for (const sub of this.subscriptions.values()) {
+      if (!sub.view || sub.view === view) sub.room = room;
+    }
+    this.broadcastStateSync(true, room);
+    this.scheduleActivity();
+    this.releaseIdle();
   }
 
-  async replaceRoom(existingSession?: SessionRecord): Promise<void> {
-    return this.withRoomSwitch(async () => {
-      await this.drainRoom();
-      this.swapRoom(existingSession);
-    });
+  createNewSession(view: string, initialMemberIds?: readonly string[]): BrainstormRoom {
+    const room = this.createRoom(undefined, initialMemberIds);
+    this.select(view, room);
+    return room;
   }
 
-  async loadSessionById(id: string): Promise<boolean> {
-    return this.withRoomSwitch(async () => {
-      const version = this.store.version(id);
-      const initial = this.store.loadSession(id);
-      if (!initial) return false;
-      await this.drainRoom();
-      // Draining a busy room may have appended cancellation records.
-      const record = version && version === this.store.version(id) ? initial : this.store.loadSession(id);
-      if (!record) return false;
-      this.swapRoom(record);
-      return true;
+  updateSessionMembers(id: string, memberIds: readonly string[]): BrainstormRoom | null {
+    if (this.deleting.has(id)) return null;
+    const room = this.resolveRoom(id);
+    if (!room) return null;
+    room.setRoomMembers(memberIds);
+    this.broadcastStateSync(false, room);
+    this.scheduleActivity();
+    this.releaseIdle();
+    return room;
+  }
+
+  loadSessionById(view: string, id: string): boolean {
+    const room = this.resolveRoom(id);
+    if (!room) return false;
+    this.select(view, room);
+    return true;
+  }
+
+  forkSessionById(view: string, id: string, upToSeq: number, title?: string, switchTo = true) {
+    if (this.deleting.has(id)) return null;
+    const forked = this.store.forkSession(id, upToSeq, {
+      title, sourceRecord: this.rooms.get(id)?.exportSnapshotRecord(),
     });
+    if (forked) {
+      if (switchTo) this.select(view, this.createRoom(forked));
+      else this.scheduleActivity();
+    }
+    return forked;
   }
 
   renameSessionById(id: string, title: string): boolean {
-    if (id === this.room.sessionId) {
-      this.room.setTitle(title, true);
-      this.broadcastStateSync();
-      return true;
-    }
-    const updated = this.store.renameSession(id, title);
-    if (!updated) return false;
+    if (this.deleting.has(id)) return false;
+    const room = this.rooms.get(id);
+    if (room) room.setTitle(title, true);
+    else if (!this.store.renameSession(id, title)) return false;
     this.broadcastStateSync();
     return true;
   }
 
   async deleteSessionById(id: string): Promise<boolean> {
-    return this.withRoomSwitch(async () => {
-      if (id !== this.room.sessionId) {
-        if (!this.store.deleteSession(id)) return false;
-        this.broadcastStateSync();
-        return true;
+    if (this.deleting.has(id)) throw new RequestError(409, '会话正在删除中。');
+    const room = this.rooms.get(id);
+    this.deleting.add(id);
+    try {
+      if (room) {
+        try {
+          await room.close(this.closeTimeoutMs);
+        } catch (err) {
+          throw new RequestError(409, err instanceof Error ? err.message : String(err));
+        }
       }
-      await this.drainRoom();
-      let deleted = false;
-      try {
-        deleted = this.store.deleteSession(id);
-        if (!deleted) return false;
-        const [latest] = this.store.listSessions();
-        this.swapRoom(latest ? this.store.loadSession(latest.id) ?? undefined : undefined);
-        return true;
-      } finally {
-        if (deleted && this.room.sessionId === id) this.swapRoom();
+      if (!this.store.deleteSession(id)) return false;
+      this.rooms.delete(id);
+      this.outcomes.delete(id);
+      if (this.selected === room) {
+        const latest = this.store.listSessions().find(s => !this.deleting.has(s.id));
+        this.selected = (latest && this.resolveRoom(latest.id)) || this.createRoom();
       }
-    });
+      for (const sub of this.subscriptions.values()) {
+        if (sub.room === room) sub.room = this.selected;
+      }
+      this.broadcastStateSync(true);
+      return true;
+    } finally {
+      this.deleting.delete(id);
+      if (room && this.rooms.has(id)) room.resumeAfterFailedSwitch();
+      this.releaseIdle();
+    }
   }
 
   async runDoctor() {
     return runDoctor(this.config, this.adapters, this.cwd);
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     // No queued steer may start a wave while the server is going away.
-    this.room.seal();
-    this.unsubscribeRoom();
-    for (const client of this.sseClients) {
+    this.disposed = true;
+    this.gitVisibleViews.clear();
+    const draining = [...this.rooms.values()].map(room => room.close(this.closeTimeoutMs));
+    for (const client of this.subscriptions.keys()) {
       try {
         client.end();
       } catch {
         // ignore
       }
     }
-    this.sseClients.clear();
+    this.subscriptions.clear();
+    await Promise.allSettled([...draining, this.git.dispose()]);
   }
 }
 
@@ -704,29 +873,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     return loginCode.toString('hex');
   };
   const assets = new Map<string, { version: string; body: Buffer; etag: string }>();
-  const controller = new WebController(options);
+  const controller = new WebController(options, remote);
   // Bound replay state to this server and session. Never cache message plaintext.
   const admissions = new Map<string, { digest: string; receipt: object }>();
-
-  // 202 must mean "accepted": a room that is being switched away or shut down answers
-  // 409 at once, so the UI keeps the user's text instead of clearing it for a dropped task.
-  const notAcceptingWork = (res: ServerResponse): boolean => {
-    if (controller.currentRoom.isAcceptingWork) return false;
-    sendJson(res, 409, { error: '房间正在切换或关闭，暂不接受新任务，请稍后重试。' });
-    return true;
-  };
-
-  const requireIdleRoom = () => {
-    if (controller.currentRoom.isBusy) throw new RequestError(409, '当前有讨论回合进行中，请先等待或中止。');
-    if (!controller.currentRoom.isAcceptingWork) throw new RequestError(409, '房间正在切换或关闭，请稍后重试。');
-  };
-
-  const startProtocol = (res: ServerResponse, run: () => Promise<unknown>) => {
-    sendJson(res, 202, { ok: true });
-    void run().catch(err => {
-      controller.broadcast({ type: 'notice', level: 'error', text: err instanceof Error ? err.message : String(err) });
-    }).finally(() => controller.broadcastStateSync());
-  };
 
   const heartbeatTimer = setInterval(() => controller.heartbeat(), 20_000);
   heartbeatTimer.unref();
@@ -779,15 +928,65 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         }
       }
 
+      const view = String(req.headers['x-brainstorm-view'] ?? parsedUrl.searchParams.get('view') ?? '');
+      const expected = String(req.headers['x-brainstorm-session'] ?? parsedUrl.searchParams.get('session') ?? '');
       // ── SSE Stream ────────────────────────────────────────────────────────
       if (method === 'GET' && pathname === '/api/events') {
-        controller.addSseClient(res, parsedUrl.searchParams.get('compact') === '1');
+        controller.addSseClient(res, parsedUrl.searchParams.get('compact') === '1', view, expected);
+        return;
+      }
+
+      const room = controller.roomFor(view, expected);
+      const checkRoom = () => {
+        if (controller.roomFor(view, expected) !== room || !room.isAcceptingWork) {
+          throw new RequestError(409, '会话已切换或正在关闭，请检查操作目标。');
+        }
+      };
+      // Reading the request yields to other tabs, navigation and deletion.
+      const readBody = async () => {
+        const body = await readJsonBody(req);
+        checkRoom();
+        return body;
+      };
+      const requireIdleRoom = () => {
+        if (room.isBusy) throw new RequestError(409, '当前有讨论回合进行中，请先等待或中止。');
+        if (controller.git.isWriteBusy) {
+          throw new RequestError(409, 'Git 正在执行写入操作（暂存或提交），请稍后再发起讨论或验证。');
+        }
+      };
+      const startProtocol = (res: ServerResponse, run: () => Promise<unknown>) => {
+        const completion = run();
+        controller.track(room, completion, err => {
+          controller.broadcast(room, { type: 'notice', level: 'error', text: err instanceof Error ? err.message : String(err) });
+        });
+        sendJson(res, 202, { ok: true });
+      };
+      if (method !== 'GET') checkRoom();
+
+      // ── Git Review & Commit ───────────────────────────────────────────────
+      if (
+        await handleGitRoute(
+          controller.git,
+          {
+            method,
+            pathname,
+            searchParams: parsedUrl.searchParams,
+            view,
+            sessionId: expected,
+            readBody,
+            checkRoom,
+            setPanelVisible: (v, visible) => controller.setGitPanelVisible(v, visible),
+            sendJson,
+          },
+          res,
+        )
+      ) {
         return;
       }
 
       // ── State & Metadata ──────────────────────────────────────────────────
       if (method === 'GET' && pathname === '/api/state') {
-        sendJson(res, 200, controller.getSnapshot());
+        sendJson(res, 200, controller.getSnapshot(room));
         return;
       }
 
@@ -806,12 +1005,12 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
 
       if (method === 'GET' && pathname === '/api/ledger') {
-        sendJson(res, 200, { ledger: controller.currentRoom.getDecisionLedger() ?? null });
+        sendJson(res, 200, { ledger: room.getDecisionLedger() ?? null });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/ledger/pin') {
-        const pinnedBrief = controller.currentRoom.pinDecisionLedgerToBrief();
+        const pinnedBrief = room.pinDecisionLedgerToBrief();
         if (pinnedBrief === null) {
           sendJson(res, 404, { error: '当前会话尚无结构化决策账本' });
           return;
@@ -819,21 +1018,68 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         controller.broadcastStateSync();
         sendJson(res, 200, {
           pinnedBrief,
-          ledger: controller.currentRoom.getDecisionLedger() ?? null,
+          ledger: room.getDecisionLedger() ?? null,
         });
         return;
       }
 
       if (method === 'DELETE' && pathname === '/api/ledger') {
-        controller.currentRoom.clearDecisionLedger();
+        room.clearDecisionLedger();
         controller.broadcastStateSync();
         sendJson(res, 200, { ok: true });
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/memory') {
+        sendJson(res, 200, {
+          memory: loadProjectMemory(room.workspaceCwd),
+          enabled: room.isProjectMemoryEnabled(),
+        });
+        return;
+      }
+
+      if (method === 'PUT' && pathname === '/api/memory') {
+        const body = await readBody();
+        if (typeof body.content !== 'string') {
+          sendJson(res, 400, { error: 'content 必须是字符串' });
+          return;
+        }
+        const memory = saveProjectMemory(room.workspaceCwd, body.content);
+        controller.broadcastStateSync();
+        sendJson(res, 200, { memory, enabled: room.isProjectMemoryEnabled() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/memory/promote') {
+        const promoted = room.promoteLedgerToProjectMemory();
+        if (!promoted) {
+          sendJson(res, 404, { error: '当前会话尚无结构化决策账本' });
+          return;
+        }
+        controller.broadcastStateSync();
+        sendJson(res, 200, {
+          memory: promoted.snapshot,
+          addedCount: promoted.addedCount,
+          enabled: room.isProjectMemoryEnabled(),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/memory/toggle') {
+        const body = await readBody();
+        if (typeof body.enabled !== 'boolean') {
+          sendJson(res, 400, { error: 'enabled 必须是布尔值' });
+          return;
+        }
+        room.setProjectMemoryEnabled(body.enabled);
+        controller.broadcastStateSync();
+        sendJson(res, 200, { enabled: room.isProjectMemoryEnabled() });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/export') {
-        const md = controller.currentRoom.exportMarkdown();
-        const filename = `${controller.currentRoom.sessionId}.md`;
+        const md = room.exportMarkdown();
+        const filename = `${room.sessionId}.md`;
         res.writeHead(200, {
           'Content-Type': 'text/markdown; charset=utf-8',
           'Content-Disposition': `attachment; filename="${filename}"`,
@@ -845,13 +1091,12 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
       // ── Room Actions ──────────────────────────────────────────────────────
       if (method === 'POST' && pathname === '/api/message') {
-        const body = await readJsonBody(req);
+        const body = await readBody();
         const text = typeof body.text === 'string' ? body.text.trim() : '';
         if (!text) {
           sendJson(res, 400, { error: '消息内容不能为空' });
           return;
         }
-        if (notAcceptingWork(res)) return;
         const requestedMode =
           body.mode === 'auto' || body.mode === 'inbox'
             ? 'auto'
@@ -873,7 +1118,6 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
                 excerpt: rawQuote.excerpt.trim().slice(0, 300),
               }
             : undefined;
-        const room = controller.currentRoom;
         const id = body.clientRequestId;
         if (id !== undefined && (typeof id !== 'string' || !id.trim() || id.length > 128)) {
           sendJson(res, 400, { error: 'clientRequestId 无效' });
@@ -898,28 +1142,24 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           if (admissions.size > 2048) admissions.delete(admissions.keys().next().value!);
         }
         sendJson(res, 202, receipt);
-        void completion
-          .catch((err) => {
-            if (err instanceof TaskNotAcceptedError && admissions.get(key)?.receipt === receipt) admissions.delete(key);
-            const reason = err instanceof Error ? err.message : String(err);
-            controller.broadcast({
-              type: 'notice',
-              level: 'error',
-              // A queued steer can be cancelled by a room switch after it was accepted.
-              // The UI has already cleared the composer, so hand the text back.
-              text: err instanceof TaskNotAcceptedError
-                ? `这条消息没有被接受，请重新发送：「${text.length > 200 ? `${text.slice(0, 200)}…` : text}」\n原因：${reason}`
-                : reason,
-            });
-          })
-          .finally(() => {
-            controller.broadcastStateSync();
+        controller.track(room, completion, err => {
+          if (err instanceof TaskNotAcceptedError && admissions.get(key)?.receipt === receipt) admissions.delete(key);
+          const reason = err instanceof Error ? err.message : String(err);
+          controller.broadcast(room, {
+            type: 'notice',
+            level: 'error',
+            // A queued steer can be cancelled by deletion after it was accepted.
+            // The UI has already cleared the composer, so hand the text back.
+            text: err instanceof TaskNotAcceptedError
+              ? `这条消息没有被接受，请重新发送：「${text.length > 200 ? `${text.slice(0, 200)}…` : text}」\n原因：${reason}`
+              : reason,
           });
+        });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/roundtable') {
-        const body = await readJsonBody(req);
+        const body = await readBody();
         const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
         if (!topic) {
           sendJson(res, 400, { error: '请输入圆桌脑暴议题' });
@@ -931,13 +1171,29 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         if (body.strict !== undefined && typeof body.strict !== 'boolean') throw new RequestError(400, 'strict 必须是布尔值');
         const synthesizerId = typeof body.synthesizerId === 'string' ? body.synthesizerId : undefined;
         const strict = body.strict === true;
-        controller.currentRoom.protocolRoster('roundtable');
-        startProtocol(res, () => controller.currentRoom.runRoundtable(topic, { crossRounds, synthesizerId, strict }));
+        const verifierId =
+          typeof body.verifierId === 'string' && body.verifierId.trim() ? body.verifierId.trim() : undefined;
+        if (
+          verifierId &&
+          verifierId !== 'none' &&
+          !room.getAvailableVerifiers().some((v) => v.id === verifierId)
+        ) {
+          throw new RequestError(400, `未找到可用的验证器：${verifierId}`);
+        }
+        room.protocolRoster('roundtable');
+        startProtocol(res, () =>
+          room.runRoundtable(topic, {
+            crossRounds,
+            synthesizerId,
+            strict,
+            ...(verifierId !== undefined ? { verifierId } : {}),
+          }),
+        );
         return;
       }
 
       if (method === 'POST' && pathname === '/api/vote') {
-        const body = await readJsonBody(req);
+        const body = await readBody();
         const question = typeof body.question === 'string' ? body.question.trim() : '';
         const optionsList = Array.isArray(body.options)
           ? body.options.map((o) => String(o).trim()).filter(Boolean)
@@ -947,53 +1203,117 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           return;
         }
         requireIdleRoom();
-        controller.currentRoom.protocolRoster('vote');
-        startProtocol(res, () => controller.currentRoom.runVote(question, optionsList));
+        room.protocolRoster('vote');
+        startProtocol(res, () => room.runVote(question, optionsList));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/verifiers') {
+        sendJson(res, 200, { verifiers: room.getAvailableVerifiers() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/verify') {
+        const body = await readBody();
+        const verifierId = typeof body.verifierId === 'string' ? body.verifierId.trim() : '';
+        if (!verifierId) {
+          sendJson(res, 400, { error: '请指定已注册或自动探测的 verifierId（禁止执行未注册的任意命令）' });
+          return;
+        }
+        const registered = room.getAvailableVerifiers().find((v) => v.id === verifierId);
+        if (!registered) {
+          sendJson(res, 400, { error: `未找到可用的验证器：${verifierId}` });
+          return;
+        }
+        requireIdleRoom();
+        startProtocol(res, () => room.runVerification(verifierId));
         return;
       }
 
       if (method === 'POST' && pathname === '/api/summarize') {
-        const body = await readJsonBody(req);
+        const body = await readBody();
         requireIdleRoom();
         const agentId = typeof body.agentId === 'string' ? body.agentId : undefined;
-        startProtocol(res, () => controller.currentRoom.summarize(agentId));
+        startProtocol(res, () => room.summarize(agentId));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/compact') {
+        const body = await readBody();
+        requireIdleRoom();
+        const agentId = typeof body.agentId === 'string' ? body.agentId : undefined;
+        startProtocol(res, () => room.compactSession(agentId));
+        return;
+      }
+
+      const checkpointDiffMatch = method === 'GET' ? /^\/api\/checkpoints\/([^/]+)\/diff$/.exec(pathname) : null;
+      if (checkpointDiffMatch?.[1]) {
+        const turnId = decodeURIComponent(checkpointDiffMatch[1]);
+        const report = room.getCheckpointDiff(turnId);
+        if (!report) {
+          sendJson(res, 404, { error: `未找到回合 ${turnId} 的文件变更快照` });
+          return;
+        }
+        sendJson(res, 200, report);
+        return;
+      }
+
+      const checkpointRollbackMatch =
+        method === 'POST' ? /^\/api\/checkpoints\/([^/]+)\/rollback$/.exec(pathname) : null;
+      if (checkpointRollbackMatch?.[1]) {
+        const body = await readBody();
+        if (controller.anyBusy || controller.git.isWriteBusy) {
+          throw new RequestError(409, '仍有会话或 Git 写入操作在运行，暂时无法回滚工作区。');
+        }
+        const force = body.force === true;
+        const turnId = decodeURIComponent(checkpointRollbackMatch[1]);
+        const result = room.rollbackCheckpoint(turnId, force);
+        if (!result.ok) {
+          sendJson(res, result.status, {
+            error: result.error,
+            ...(result.conflicts ? { conflicts: result.conflicts } : {}),
+          });
+          return;
+        }
+        controller.broadcastStateSync();
+        sendJson(res, 200, result);
         return;
       }
 
       if (method === 'POST' && pathname === '/api/stop') {
-        const body = await readJsonBody(req);
+        const body = await readBody();
         const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
         const turnId = typeof body.turnId === 'string' && body.turnId.trim() ? body.turnId.trim() : undefined;
-        const aborted = controller.currentRoom.abortCurrentWave(agentId || turnId ? { agentId, turnId } : undefined);
+        const aborted = controller.stop(room, agentId || turnId ? { agentId, turnId } : undefined);
         sendJson(res, 200, { aborted, ...(agentId ? { agentId } : {}), ...(turnId ? { turnId } : {}) });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/continue') {
-        const body = await readJsonBody(req);
+        const body = await readBody();
         requireIdleRoom();
         const agentIds = Array.isArray(body.agentIds)
           ? body.agentIds.map((x) => String(x).trim()).filter(Boolean)
           : undefined;
-        controller.currentRoom.validateContinue(agentIds,
+        room.validateContinue(agentIds,
           typeof body.replyToSeq === 'number' ? body.replyToSeq : undefined,
           typeof body.messageId === 'string' ? body.messageId : undefined);
-        startProtocol(res, () => controller.currentRoom.continuePendingTargets(agentIds));
+        startProtocol(res, () => room.continuePendingTargets(agentIds));
         return;
       }
 
       // ── Agent & Config Mutation ───────────────────────────────────────────
       if (method === 'POST' && pathname === '/api/agents/test') {
-        const body = await readJsonBody(req);
+        const body = await readBody();
         const health = await controller.testAgentConnection(body);
         sendJson(res, 200, { health });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/agents') {
-        const body = await readJsonBody(req);
+        const body = await readBody();
         try {
-          const created = controller.createAgent(body);
+          const created = controller.createAgent(body, room);
           sendJson(res, 201, { agent: sanitizeAgentForClient(created) });
         } catch (err) {
           sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
@@ -1003,7 +1323,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
       const toggleMatch = method === 'POST' ? /^\/api\/agents\/([^/]+)\/toggle$/.exec(pathname) : null;
       if (toggleMatch?.[1]) {
-        const updated = controller.currentRoom.toggleAgent(decodeURIComponent(toggleMatch[1]));
+        const updated = room.toggleAgent(decodeURIComponent(toggleMatch[1]));
         if (!updated) {
           sendJson(res, 404, { error: '未找到指定 Agent' });
           return;
@@ -1016,13 +1336,13 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
       const effortMatch = method === 'PATCH' ? /^\/api\/agents\/([^/]+)\/effort$/.exec(pathname) : null;
       if (effortMatch?.[1]) {
-        const body = await readJsonBody(req);
+        const body = await readBody();
         const effort = normalizeEffort(body.reasoningEffort);
         if (!effort) {
           sendJson(res, 400, { error: '无效的思考强度档位' });
           return;
         }
-        const updated = controller.currentRoom.setAgentEffort(decodeURIComponent(effortMatch[1]), effort);
+        const updated = room.setAgentEffort(decodeURIComponent(effortMatch[1]), effort);
         if (!updated) {
           sendJson(res, 404, { error: '未找到指定 Agent' });
           return;
@@ -1035,7 +1355,10 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
       const agentItemMatch = /^\/api\/agents\/([^/]+)$/.exec(pathname);
       if (method === 'PATCH' && agentItemMatch?.[1]) {
-        const body = await readJsonBody(req);
+        const body = await readBody();
+        if (controller.anyBusy && ['command', 'extraArgs', 'apiKey', 'apiBaseUrl'].some(key => body[key] !== undefined)) {
+          throw new RequestError(409, '仍有会话在运行，暂时无法更改模型连接。');
+        }
         const updated = controller.updateAgent(decodeURIComponent(agentItemMatch[1]), body);
         if (!updated) {
           sendJson(res, 404, { error: '未找到指定 Agent' });
@@ -1046,7 +1369,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
 
       if (method === 'DELETE' && agentItemMatch?.[1]) {
-        if (controller.currentRoom.isBusy) {
+        if (controller.anyBusy) {
           sendJson(res, 409, { error: '当前有模型正在运行，请先等待完成或中止后再删除节点。' });
           return;
         }
@@ -1060,8 +1383,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
 
       if (method === 'PATCH' && pathname === '/api/config') {
-        const body = await readJsonBody(req);
-        const room = controller.currentRoom;
+        const body = await readBody();
         const cfg = room.getConfig();
 
         // Work out the whole patch up front so a rejected request changes nothing.
@@ -1105,8 +1427,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
               ? 'edit'
               : 'read-only'
             : undefined;
-        if (permissionMode !== undefined && room.isBusy) {
-          sendJson(res, 409, { error: '当前有模型正在运行，请先等待完成或点击中止后再切换权限。' });
+        if (permissionMode !== undefined && (controller.anyBusy || controller.git.isWriteBusy)) {
+          sendJson(res, 409, { error: '当前有模型或 Git 写入正在运行，请先等待完成或点击中止后再切换权限。' });
           return;
         }
 
@@ -1136,7 +1458,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           edited.push('turnTimeoutMs');
         }
         if (permissionMode !== undefined) {
-          room.setPermissionMode(permissionMode);
+          if (room.setPermissionMode(permissionMode)) controller.resetBindings(room);
+          controller.git.invalidate('permission_change');
           edited.push('permissionMode', 'allowEdit');
         }
         // Session-scoped: the brief lives in the session journal, presets only reword roles in memory.
@@ -1156,32 +1479,82 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
       // ── Sessions ──────────────────────────────────────────────────────────
       if (method === 'POST' && pathname === '/api/sessions/new') {
-        await controller.replaceRoom(undefined);
-        sendJson(res, 200, { state: controller.getSnapshot() });
+        const body = await readBody();
+        let initialMemberIds: string[] | undefined;
+        if (body.memberIds !== undefined) {
+          if (!Array.isArray(body.memberIds) || body.memberIds.some((item) => typeof item !== 'string')) {
+            sendJson(res, 400, { error: 'memberIds 必须是字符串数组' });
+            return;
+          }
+          initialMemberIds = body.memberIds.map((item) => item.trim()).filter(Boolean);
+        }
+        const nextRoom = controller.createNewSession(view, initialMemberIds);
+        sendJson(res, 200, { state: controller.getSnapshot(nextRoom) });
+        return;
+      }
+
+      const membersMatch = method === 'PUT' ? /^\/api\/sessions\/([^/]+)\/members$/.exec(pathname) : null;
+      if (membersMatch?.[1]) {
+        const body = await readBody();
+        if (!Array.isArray(body.memberIds) || body.memberIds.some((item) => typeof item !== 'string')) {
+          sendJson(res, 400, { error: 'memberIds 必须是字符串数组' });
+          return;
+        }
+        const memberIds = body.memberIds.map((item) => item.trim()).filter(Boolean);
+        const updatedRoom = controller.updateSessionMembers(decodeURIComponent(membersMatch[1]), memberIds);
+        if (!updatedRoom) {
+          sendJson(res, 404, { error: '会话不存在' });
+          return;
+        }
+        sendJson(res, 200, {
+          memberIds: updatedRoom.getRoomMemberIds(),
+          state: controller.getSnapshot(updatedRoom),
+        });
         return;
       }
 
       const loadMatch = method === 'POST' ? /^\/api\/sessions\/([^/]+)\/load$/.exec(pathname) : null;
       if (loadMatch?.[1]) {
-        const ok = await controller.loadSessionById(decodeURIComponent(loadMatch[1]));
+        const ok = controller.loadSessionById(view, decodeURIComponent(loadMatch[1]));
         if (!ok) {
           sendJson(res, 404, { error: '会话不存在' });
           return;
         }
-        sendJson(res, 200, { state: controller.getSnapshot() });
+        sendJson(res, 200, { state: controller.getSnapshot(controller.roomFor(view)) });
+        return;
+      }
+
+      const forkMatch = method === 'POST' ? /^\/api\/sessions\/([^/]+)\/fork$/.exec(pathname) : null;
+      if (forkMatch?.[1]) {
+        const body = await readBody();
+        const upToSeq = typeof body.upToSeq === 'number' && Number.isInteger(body.upToSeq) && body.upToSeq >= 1
+          ? body.upToSeq
+          : undefined;
+        if (!upToSeq) {
+          sendJson(res, 400, { error: 'upToSeq 必须是大于等于 1 的整数' });
+          return;
+        }
+        const title = typeof body.title === 'string' ? body.title : undefined;
+        const switchTo = body.switchTo !== false;
+        const forked = controller.forkSessionById(view, decodeURIComponent(forkMatch[1]), upToSeq, title, switchTo);
+        if (!forked) {
+          sendJson(res, 404, { error: '未找到源会话或指定消息序号无效' });
+          return;
+        }
+        sendJson(res, 200, { forkedSessionId: forked.meta.id, state: controller.getSnapshot(controller.roomFor(view)) });
         return;
       }
 
       const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
       if (method === 'PATCH' && sessionMatch?.[1]) {
-        const body = await readJsonBody(req);
+        const body = await readBody();
         const title = typeof body.title === 'string' ? body.title : '';
         const ok = controller.renameSessionById(decodeURIComponent(sessionMatch[1]), title);
         if (!ok) {
           sendJson(res, 404, { error: '会话不存在' });
           return;
         }
-        sendJson(res, 200, { state: controller.getSnapshot() });
+        sendJson(res, 200, { state: controller.getSnapshot(controller.roomFor(view)) });
         return;
       }
 
@@ -1191,7 +1564,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 404, { error: '会话不存在' });
           return;
         }
-        sendJson(res, 200, { state: controller.getSnapshot() });
+        sendJson(res, 200, { state: controller.getSnapshot(controller.roomFor(view)) });
         return;
       }
 
@@ -1246,10 +1619,10 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     host,
     async close() {
       clearInterval(heartbeatTimer);
-      controller.dispose();
-      await new Promise<void>((resolveClose) => {
-        server.close(() => resolveClose());
-      });
+      await Promise.all([
+        controller.dispose(),
+        new Promise<void>(resolveClose => server.close(() => resolveClose())),
+      ]);
     },
   };
 }

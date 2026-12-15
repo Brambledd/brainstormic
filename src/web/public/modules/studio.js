@@ -1,16 +1,16 @@
 import {
   API_QUICK_PRESETS,
   apiFetch,
-  AVATAR_PRESETS,
   EFFORT_LABELS,
   el,
   escapeAttr,
   getNodeColor,
+  isAgentInRoom,
   state,
   SWATCH_COLORS,
   toast,
 } from './state.js';
-import { findColorConflictAgent, pickNextAvailableColor, resolveAgentVisual } from './visuals.js';
+import { displayColor, findColorConflictAgent, pickNextAvailableColor, resolveAgentVisual } from './visuals.js';
 
 let hooks = {
   closeAllPopovers: () => {},
@@ -31,10 +31,10 @@ function renderColorConflictHint() {
   const conflict = findColorConflictAgent(state.studioColor, agents, state.studioEditingId);
   const visual = state.studioEditingId ? resolveAgentVisual(state.studioEditingId) : null;
   if (conflict) {
-    el.fColorHint.textContent = `⚠ 与「${conflict.name}」配置同色，展示时将自动避让区分`;
+    el.fColorHint.textContent = `与「${conflict.name}」配置同色，展示时将自动避让区分`;
     el.fColorHint.classList.remove('hidden');
   } else if (visual?.colorAutoShifted) {
-    el.fColorHint.textContent = `ℹ 自动避让生效中：原配置与「${visual.conflictWithName}」同色，当前展示为 ${visual.color}`;
+    el.fColorHint.textContent = `自动避让生效中：原配置与「${visual.conflictWithName}」同色，当前展示为 ${visual.color}`;
     el.fColorHint.classList.remove('hidden');
   } else {
     el.fColorHint.classList.add('hidden');
@@ -44,10 +44,12 @@ function renderColorConflictHint() {
 
 function renderColorSwatches() {
   el.fColors.innerHTML = '';
-  for (const hex of SWATCH_COLORS) {
+  const selected = displayColor(state.studioColor);
+  const colors = SWATCH_COLORS.includes(selected) ? SWATCH_COLORS : [selected, ...SWATCH_COLORS];
+  for (const hex of colors) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = `swatch ${state.studioColor.toLowerCase() === hex.toLowerCase() ? 'selected' : ''}`;
+    btn.className = `swatch ${selected === hex ? 'selected' : ''}`;
     btn.style.background = hex;
     btn.title = hex;
     btn.addEventListener('click', () => {
@@ -57,22 +59,6 @@ function renderColorSwatches() {
     el.fColors.appendChild(btn);
   }
   renderColorConflictHint();
-}
-
-function renderAvatarGrid() {
-  el.fAvatarGrid.innerHTML = '';
-  const cur = el.fAvatar.value.trim();
-  for (const av of AVATAR_PRESETS) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `avatar-opt ${cur === av ? 'selected' : ''}`;
-    btn.textContent = av;
-    btn.addEventListener('click', () => {
-      el.fAvatar.value = av;
-      renderAvatarGrid();
-    });
-    el.fAvatarGrid.appendChild(btn);
-  }
 }
 
 function renderEffortBar(adapterKind) {
@@ -162,25 +148,31 @@ export function renderStudioNodeList() {
     const isSelected = state.studioView === 'form' && state.studioEditingId === agent.id;
     const doctor = state.doctorById.get(agent.id);
     const kindBadge = isApiAdapter(agent.adapter) ? 'API' : 'CLI';
-    const row = document.createElement('div');
+    const inRoom = isAgentInRoom(agent.id);
+    const row = document.createElement('button');
+    row.type = 'button';
     row.className = `studio-node-row ${isSelected ? 'active' : ''}`;
     row.style.setProperty('--node-color', color);
     row.innerHTML = `
       <div class="studio-node-row-top">
-        <span><span class="led ${!agent.enabled ? 'led-off' : doctor && !doctor.ok ? 'led-red' : 'led-green'}" style="margin-right:6px"></span>${agent.avatar ? `${escapeAttr(agent.avatar)} ` : ''}${escapeAttr(agent.name)}</span>
-        <span style="font-size:9.5px;color:var(--text-muted)">${kindBadge}</span>
+        <span><span class="led ${!agent.enabled ? 'led-off' : doctor && !doctor.ok ? 'led-red' : 'led-green'}" style="margin-right:6px"></span>${escapeAttr(agent.name)}</span>
+        <span style="font-size:9.5px;color:var(--text-muted)">${inRoom ? '本室 · ' : ''}${kindBadge}</span>
       </div>
       <div class="studio-node-row-sub">
         <span>${escapeAttr(agent.aliases?.[0] || `@${agent.id}`)}</span>
         <span>${escapeAttr(agent.model || agent.adapter)}</span>
       </div>
     `;
-    row.addEventListener('click', () => openStudioEditorForAgent(agent));
+    row.addEventListener('click', () => {
+      openStudioEditorForAgent(agent);
+      el.fName.focus({ preventScroll: true });
+    });
     el.studioNodeList.appendChild(row);
   }
 }
 
 function renderTemplateGallery() {
+  el.studioMain.scrollTop = 0;
   state.studioView = 'gallery';
   state.studioEditingId = null;
   el.studioGallery.classList.remove('hidden');
@@ -188,7 +180,9 @@ function renderTemplateGallery() {
   renderStudioNodeList();
 
   document.querySelectorAll('[data-gal-tab]').forEach((tab) => {
-    tab.classList.toggle('active', tab.getAttribute('data-gal-tab') === state.studioTab);
+    const selected = tab.dataset.galTab === state.studioTab;
+    tab.classList.toggle('active', selected);
+    tab.setAttribute('aria-pressed', String(selected));
   });
 
   const list = (state.providersCatalog || []).filter((p) => p.category === state.studioTab);
@@ -203,19 +197,19 @@ function renderTemplateGallery() {
     const card = document.createElement('button');
     card.type = 'button';
     card.className = 'tpl-card';
-    card.style.setProperty('--tpl-color', tpl.defaultColor);
+    card.style.setProperty('--tpl-color', displayColor(tpl.defaultColor));
 
     const det = tpl.detected;
     const statusText = det
       ? det.ok
-        ? `✔ ${det.version || '已安装'}`
+        ? `${det.version || '已安装'}`
         : '未检测到'
       : tpl.badge;
     const statusCls = det?.ok ? 'ok' : '';
 
     card.innerHTML = `
       <div class="tpl-card-head">
-        <span class="tpl-name">${tpl.defaultAvatar ? `${escapeAttr(tpl.defaultAvatar)} ` : ''}${escapeAttr(tpl.label)}</span>
+        <span class="tpl-name">${escapeAttr(tpl.label)}</span>
         <span class="tpl-status ${statusCls}">${escapeAttr(statusText)}</span>
       </div>
       <div class="tpl-desc">${escapeAttr(tpl.description)}</div>
@@ -226,9 +220,10 @@ function renderTemplateGallery() {
 }
 
 function openStudioFormFromTemplate(tpl) {
+  el.studioMain.scrollTop = 0;
   state.studioView = 'form';
   state.studioEditingId = null;
-  state.studioColor = pickNextAvailableColor(tpl.defaultColor || '#22d3ee', state.config?.agents || [], null);
+  state.studioColor = pickNextAvailableColor(tpl.defaultColor || SWATCH_COLORS[0], state.config?.agents || [], null);
   state.studioEffort = 'auto';
   hideTestBanner();
 
@@ -239,9 +234,9 @@ function openStudioFormFromTemplate(tpl) {
   el.btnDeleteNode.classList.add('hidden');
   el.lockedIdentity.classList.add('hidden');
   el.providerModelFields.classList.remove('hidden');
-  el.formBannerTitle.textContent = `新建助手 · ${tpl.label}`;
+  el.btnSaveNode.textContent = '添加智能体';
+  el.formBannerTitle.textContent = `新建智能体 · ${tpl.label}`;
 
-  el.fAvatar.value = tpl.defaultAvatar || '🐱';
   el.fName.value = tpl.suggestedName || '';
   el.fAliases.value = (tpl.suggestedAliases || []).join(' ');
   el.fAdapter.value = tpl.adapter;
@@ -257,14 +252,16 @@ function openStudioFormFromTemplate(tpl) {
   el.fRole.value = tpl.suggestedRole || '';
   el.fEnabled.checked = true;
 
-  renderAvatarGrid();
   renderColorSwatches();
   syncFormAdapterSections();
   renderStudioNodeList();
   el.fName.focus();
 }
 
+let originalFields;
+
 function openStudioEditorForAgent(agent) {
+  el.studioMain.scrollTop = 0;
   state.studioView = 'form';
   state.studioEditingId = agent.id;
   state.studioColor = agent.color || getNodeColor(agent.id);
@@ -280,10 +277,10 @@ function openStudioEditorForAgent(agent) {
   el.providerModelFields.classList.add('hidden');
   el.lockedProviderVal.textContent = `提供方：${agent.adapter.toUpperCase()}`;
   el.lockedModelVal.textContent = `模型：${agent.model || 'CLI 默认模型'}`;
-  el.formBannerTitle.textContent = `编辑助手 · ${agent.avatar ? `${agent.avatar} ` : ''}${agent.name}`;
+  el.btnSaveNode.textContent = '保存更改';
+  el.formBannerTitle.textContent = `编辑智能体 · ${agent.name}`;
 
   const api = isApiAdapter(agent.adapter);
-  el.fAvatar.value = agent.avatar || '🐱';
   el.fName.value = agent.name || '';
   el.fAliases.value = (agent.aliases || []).join(' ');
   el.fAdapter.value = agent.adapter;
@@ -297,17 +294,17 @@ function openStudioEditorForAgent(agent) {
   el.fRole.value = agent.role || '';
   el.fEnabled.checked = agent.enabled !== false;
 
-  renderAvatarGrid();
   renderColorSwatches();
   syncFormAdapterSections();
   renderStudioNodeList();
+  // A role edit must not resubmit CLI flags, masked secrets or the model binding.
+  originalFields = collectStudioPayload();
 }
 
 function collectStudioPayload() {
   const adapter = el.fAdapter.value;
   const api = isApiAdapter(adapter);
   return {
-    avatar: el.fAvatar.value.trim(),
     name: el.fName.value.trim(),
     aliases: el.fAliases.value.trim(),
     adapter,
@@ -323,7 +320,10 @@ function collectStudioPayload() {
   };
 }
 
-export async function openNodeStudio(editAgentId = null) {
+let returnFocus;
+export async function openNodeStudio(editAgentId = null, focusRole = false) {
+  returnFocus = document.activeElement;
+  document.querySelector('.chassis').inert = true;
   hooks.closeAllPopovers();
   state.studioOpen = true;
   el.studioBackdrop.classList.remove('hidden');
@@ -339,6 +339,9 @@ export async function openNodeStudio(editAgentId = null) {
     renderTemplateGallery();
   }
 
+  if (focusRole && state.studioEditingId) el.fRole.focus();
+  else el.btnCloseStudio.focus();
+
   try {
     const data = await apiFetch('/api/providers');
     state.providersCatalog = data.providers || [];
@@ -353,11 +356,17 @@ export async function openNodeStudio(editAgentId = null) {
 export function closeNodeStudio() {
   state.studioOpen = false;
   el.studioBackdrop.classList.add('hidden');
+  document.querySelector('.chassis').inert = false;
+  const canFocusReturn =
+    returnFocus?.isConnected &&
+    returnFocus !== document.body &&
+    returnFocus.offsetParent !== null;
+  const target = canFocusReturn ? returnFocus : el.btnOpenStudio;
+  target.focus({ preventScroll: true });
 }
 
 export function bindStudioEvents() {
-  el.btnOpenStudio?.addEventListener('click', () => void openNodeStudio(null));
-  el.btnInspStudio?.addEventListener('click', () => void openNodeStudio(null));
+  el.btnManageAgents?.addEventListener('click', () => void openNodeStudio(null));
   el.btnCloseStudio?.addEventListener('click', closeNodeStudio);
   el.studioBackdrop?.addEventListener('click', (e) => {
     if (e.target === el.studioBackdrop) closeNodeStudio();
@@ -404,24 +413,28 @@ export function bindStudioEvents() {
     e.preventDefault();
     const payload = collectStudioPayload();
     if (!payload.name) {
-      toast('请填写节点显示名称', 'error');
+      toast('请填写智能体显示名称', 'error');
       return;
     }
 
     try {
       if (state.studioEditingId) {
+        const changes = Object.fromEntries(
+          Object.entries(payload).filter(([key, value]) => value !== originalFields[key]),
+        );
+        if (!Object.keys(changes).length) return closeNodeStudio();
         await apiFetch(`/api/agents/${encodeURIComponent(state.studioEditingId)}`, {
           method: 'PATCH',
-          body: JSON.stringify(payload),
+          body: JSON.stringify(changes),
         });
-        toast(`已更新节点「${payload.name}」并持久化配置`);
+        toast(`已保存「${payload.name}」的更改`);
       } else {
         const created = await apiFetch('/api/agents', {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...payload, addToCurrentRoom: true }),
         });
         state.studioEditingId = created.agent?.id || null;
-        toast(`已接入新节点「${payload.name}」，可直接在讨论室 @ 使用`);
+        toast(`已接入新智能体「${payload.name}」${payload.enabled !== false ? '并加入当前讨论室' : ''}`);
       }
       void hooks.runDoctorCheck(true);
       closeNodeStudio();
@@ -439,23 +452,24 @@ export function bindStudioEvents() {
     el.providerModelFields.classList.remove('hidden');
     el.fName.value = `${srcName} 2`;
     el.fAliases.value = '';
-    el.formBannerTitle.textContent = `克隆为新助手 · ${srcName}`;
+    el.btnSaveNode.textContent = '添加智能体';
+    el.formBannerTitle.textContent = `克隆为新智能体 · ${srcName}`;
     el.btnCloneNode.classList.add('hidden');
     el.btnDeleteNode.classList.add('hidden');
     renderColorSwatches();
     syncFormAdapterSections();
     el.fName.focus();
-    toast('已解锁提供方与模型，修改后保存即可创建新助手');
+    toast('已解锁提供方与模型，修改后保存即可创建新智能体');
   });
 
-  el.fAvatar?.addEventListener('input', renderAvatarGrid);
 
   el.btnDeleteNode?.addEventListener('click', async () => {
     if (!state.studioEditingId) return;
     const targetId = state.studioEditingId;
+    if (!window.confirm(`从全局配置中永久删除智能体「${el.fName.value}」？所有讨论室的历史消息会保留，但该智能体将不能再参与讨论。`)) return;
     try {
       await apiFetch(`/api/agents/${encodeURIComponent(targetId)}`, { method: 'DELETE' });
-      toast(`已移除节点 ${targetId}`);
+      toast(`已移除智能体 ${targetId}`);
       renderTemplateGallery();
     } catch (err) {
       toast(err.message, 'error');

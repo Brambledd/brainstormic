@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   appendFileSync,
   closeSync,
@@ -17,6 +18,7 @@ import type {
   DecisionLedger,
   Message,
   ModelTokenBreakdown,
+  SessionCompaction,
   SessionMeta,
   SessionRecord,
   SessionSummary,
@@ -100,7 +102,9 @@ type JournalEntry =
   | { readonly type: 'message'; readonly message: Message }
   | { readonly type: 'agent_state'; readonly agentId: string; readonly state: AgentRuntimeState }
   | { readonly type: 'turn'; readonly turn: TurnRecord }
-  | { readonly type: 'ledger'; readonly ledger: DecisionLedger | null };
+  | { readonly type: 'ledger'; readonly ledger: DecisionLedger | null }
+  | { readonly type: 'compaction'; readonly compaction: SessionCompaction }
+  | { readonly type: 'verify_stale'; readonly messageIds: readonly string[]; readonly reason?: string };
 
 /**
  * Session ids double as file names, so only plain identifiers are accepted: anything
@@ -421,6 +425,15 @@ export class SessionStore {
     this.append(id, { type: 'ledger', ledger });
   }
 
+  appendVerifyStale(id: string, messageIds: readonly string[], reason?: string): void {
+    if (messageIds.length === 0) return;
+    this.append(id, { type: 'verify_stale', messageIds, ...(reason ? { reason } : {}) });
+  }
+
+  appendCompaction(id: string, compaction: SessionCompaction): void {
+    this.append(id, { type: 'compaction', compaction });
+  }
+
   version(id: string): string | undefined {
     if (!isSafeSessionId(id)) return;
     const st = statSync(this.getSessionPath(id), { bigint: true, throwIfNoEntry: false });
@@ -440,6 +453,7 @@ export class SessionStore {
     const turns: TurnRecord[] = [];
     const turnIndex = new Map<string, number>();
     let decisionLedger: DecisionLedger | undefined;
+    let compaction: SessionCompaction | undefined;
 
     for (const line of lines) {
       const trimmed = line.trim();
@@ -462,6 +476,27 @@ export class SessionStore {
           }
         } else if (entry.type === 'ledger') {
           decisionLedger = entry.ledger ?? undefined;
+        } else if (entry.type === 'compaction') {
+          compaction = entry.compaction;
+        } else if (entry.type === 'verify_stale') {
+          const idSet = new Set(entry.messageIds);
+          for (let i = 0; i < messages.length; i += 1) {
+            const msg = messages[i];
+            if (!msg || !idSet.has(msg.id) || msg.phase !== 'verify:report') continue;
+            const prevReport = msg.meta?.verification as Record<string, unknown> | undefined;
+            if (!prevReport) continue;
+            messages[i] = {
+              ...msg,
+              meta: {
+                ...(msg.meta ?? {}),
+                verification: {
+                  ...prevReport,
+                  stale: true,
+                  ...(entry.reason ? { staleReason: entry.reason } : {}),
+                },
+              },
+            };
+          }
         }
       } catch {
         // Skip malformed trailing line after abrupt termination
@@ -476,6 +511,7 @@ export class SessionStore {
       agentStates,
       turns,
       ...(decisionLedger ? { decisionLedger } : {}),
+      ...(compaction ? { compaction } : {}),
     };
   }
 
@@ -552,6 +588,85 @@ export class SessionStore {
     };
     this.appendMeta(updatedMeta);
     return updatedMeta;
+  }
+
+  /**
+   * Fork a session at `upToSeq` into a new standalone session.
+   * Native CLI bindings (`agentStates`) are intentionally left empty so every
+   * member rebuilds clean history up to `upToSeq` via `full-window` instead of
+   * leaking future context from the parent branch's native `--resume` thread.
+   */
+  forkSession(
+    sourceSessionId: string,
+    upToSeq: number,
+    options?: { readonly title?: string; readonly sourceRecord?: SessionRecord },
+  ): SessionRecord | null {
+    if (!isSafeSessionId(sourceSessionId)) return null;
+    const source = options?.sourceRecord ?? this.loadSession(sourceSessionId);
+    if (!source) return null;
+
+    const messages = source.messages.filter((m) => m.seq <= upToSeq);
+    if (messages.length === 0) return null;
+
+    const msgIdSet = new Set(messages.map((m) => m.id));
+    const turns = (source.turns ?? []).filter(
+      (t) => t.status !== 'running' && (!t.messageId || msgIdSet.has(t.messageId)) && (t.replyToSeq === undefined || t.replyToSeq <= upToSeq),
+    );
+    const decisionLedger =
+      source.decisionLedger && (!source.decisionLedger.sourceMessageId || msgIdSet.has(source.decisionLedger.sourceMessageId))
+        ? source.decisionLedger
+        : undefined;
+    const compaction =
+      source.compaction && source.compaction.upToSeq <= upToSeq
+        ? source.compaction
+        : undefined;
+
+    const now = Date.now();
+    const newId = `bs-${new Date(now).toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
+    const sourceTitle =
+      source.meta.title?.trim() || deriveTitleFromMessages(source.messages, source.meta.pinnedBrief);
+    const branchTitle =
+      options?.title?.trim() || `${sourceTitle} · 分支 #${String(upToSeq).padStart(3, '0')}`;
+
+    const meta: SessionMeta = {
+      id: newId,
+      createdAt: now,
+      updatedAt: now,
+      cwd: source.meta.cwd,
+      title: branchTitle,
+      titlePinned: true,
+      ...(source.meta.memberIds !== undefined ? { memberIds: [...source.meta.memberIds] } : {}),
+      ...(source.meta.pinnedBrief ? { pinnedBrief: source.meta.pinnedBrief } : {}),
+      ...(source.meta.disableProjectMemory ? { disableProjectMemory: true } : {}),
+      forkedFrom: {
+        sessionId: source.meta.id,
+        seq: upToSeq,
+        title: sourceTitle,
+      },
+    };
+
+    this.createSession(meta);
+    for (const msg of messages) {
+      this.appendMessage(newId, msg);
+    }
+    for (const turn of turns) {
+      this.appendTurn(newId, turn);
+    }
+    if (decisionLedger) {
+      this.appendLedger(newId, decisionLedger);
+    }
+    if (compaction) {
+      this.appendCompaction(newId, compaction);
+    }
+
+    return {
+      meta,
+      messages,
+      agentStates: {},
+      turns,
+      ...(decisionLedger ? { decisionLedger } : {}),
+      ...(compaction ? { compaction } : {}),
+    };
   }
 
   deleteSession(sessionId: string): boolean {

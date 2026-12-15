@@ -2,10 +2,11 @@
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>登录 Brainstormic</title>
 <style>
-body{background:#10151c;color:#eff6ff;font:16px system-ui;display:grid;min-height:90vh;place-items:center}
-form{max-width:24rem;display:grid;gap:1rem;padding:2rem}
-input,button{font:inherit;padding:.8rem;border:0;border-radius:.4rem}
-button{background:#6ae6cc;cursor:pointer}output{color:#ffb38d}
+body{margin:0;background:#f5f5f4;color:#222529;font:15px system-ui;display:grid;min-height:100dvh;place-items:center}
+form{width:min(22rem,78vw);display:grid;gap:1rem;padding:2rem;background:white;border:1px solid #e7e8e9;border-radius:20px;box-shadow:0 10px 36px #20232a09}
+h1{font-size:24px;letter-spacing:-.04em;margin:0 0 .5rem}
+input,button{min-width:0;font:inherit;padding:.8rem;border:1px solid #d8dade;border-radius:10px}
+button{background:#242629;color:white;cursor:pointer}output{color:#ab4242}
 </style>
 <form><h1>Brainstormic</h1><label for="code">输入启动终端中的一次性登录码</label>
 <input id="code" type="password" autocomplete="off" required autofocus>

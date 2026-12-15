@@ -47,6 +47,30 @@ export interface AgentConfig {
   env?: Record<string, string>;
 }
 
+export interface VerifierConfig {
+  readonly id: string;
+  readonly name: string;
+  readonly command: string;
+  readonly timeoutMs?: number;
+  readonly readOnly?: boolean;
+  readonly autoInRoundtable?: boolean;
+}
+
+export interface VerificationReport {
+  readonly id: string;
+  readonly verifierId: string;
+  readonly name: string;
+  readonly command: string;
+  readonly ok: boolean;
+  readonly exitCode: number | null;
+  readonly timedOut?: boolean;
+  readonly durationMs: number;
+  readonly executedAt: number;
+  readonly summary: string;
+  readonly outputExcerpt: string;
+  stale?: boolean;
+}
+
 export interface BrainstormConfig {
   readonly version: number;
   defaultMode: RoomMode;
@@ -65,6 +89,7 @@ export interface BrainstormConfig {
   maxWaveTokens?: number;
   /** Max wall-clock duration in ms for a single wave (0 = unlimited). */
   maxWaveDurationMs?: number;
+  verifiers?: VerifierConfig[];
   agents: AgentConfig[];
 }
 
@@ -474,6 +499,9 @@ export type RoomEvent =
   | { readonly type: 'phase_change'; readonly strictBlind?: boolean; readonly mode: RoomMode; readonly phase: string; readonly detail: string }
   | { readonly type: 'protocol_state'; readonly protocol: ActiveProtocol | null }
   | { readonly type: 'vote_result'; readonly result: VoteResult }
+  | { readonly type: 'verify_result'; readonly report: VerificationReport }
+  | { readonly type: 'verify_stale'; readonly messageIds: readonly string[]; readonly reason?: string }
+  | { readonly type: 'session_compacted'; readonly compaction: SessionCompaction }
   | { readonly type: 'ledger_update'; readonly ledger: DecisionLedger | null }
   | {
       readonly type: 'inbox_queued';
@@ -533,6 +561,12 @@ export interface AgentRuntimeState extends AgentSessionSlot {
   observerSession?: AgentSessionSlot;
 }
 
+export interface SessionForkOrigin {
+  readonly sessionId: string;
+  readonly seq: number;
+  readonly title?: string;
+}
+
 export interface SessionMeta {
   readonly id: string;
   readonly createdAt: number;
@@ -542,6 +576,12 @@ export interface SessionMeta {
   /** True when explicitly renamed by the user so auto-titling never overwrites it. */
   titlePinned?: boolean;
   pinnedBrief?: string;
+  /** Explicit member agent IDs scoped to this room. `undefined` keeps legacy all-agents behavior. */
+  memberIds?: string[];
+  /** Provenance when this session was forked from an earlier message sequence. */
+  readonly forkedFrom?: SessionForkOrigin;
+  /** Disable cross-session `.brainstormic/memory.md` injection for this session. */
+  disableProjectMemory?: boolean;
 }
 
 export interface SessionSummary extends SessionMeta {
@@ -551,6 +591,27 @@ export interface SessionSummary extends SessionMeta {
   readonly participants: readonly string[];
 }
 
+export interface TurnWorkspaceChangeSummary {
+  readonly checkpointId: string;
+  readonly changedFiles: number;
+  readonly added: readonly string[];
+  readonly modified: readonly string[];
+  readonly deleted: readonly string[];
+  readonly insertions: number;
+  readonly deletions: number;
+  readonly skippedLargeOrBinary?: readonly string[];
+  readonly skippedReason?: string;
+}
+
+export interface SessionCompaction {
+  readonly id: string;
+  readonly upToSeq: number;
+  readonly createdAt: number;
+  readonly summary: string;
+  readonly coveredMessageCount: number;
+  readonly sourceAgentId?: string;
+}
+
 export interface SessionRecord {
   readonly meta: SessionMeta;
   readonly messages: Message[];
@@ -558,4 +619,5 @@ export interface SessionRecord {
   /** Latest state of every recorded turn, in start order. Absent for records built without a journal. */
   readonly turns?: TurnRecord[];
   readonly decisionLedger?: DecisionLedger;
+  readonly compaction?: SessionCompaction;
 }

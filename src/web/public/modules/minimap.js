@@ -254,8 +254,7 @@ class TimelineMinimap {
           seq: null,
           senderId: 'system',
           senderName: '阶段标记',
-          avatar: '',
-          color: '#22d3ee',
+          color: '#476e60',
           time: '',
           snippet: node.textContent.replace(/^▸\s*/, '').trim().slice(0, 80),
           isFailed: false,
@@ -273,8 +272,7 @@ class TimelineMinimap {
           seq: null,
           senderId: 'system',
           senderName: '投票结果',
-          avatar: '🗳',
-          color: '#f59e0b',
+          color: '#755e44',
           time: '',
           snippet: node.querySelector('.vote-title')?.textContent?.trim().slice(0, 80) || '投票结果',
           isFailed: false,
@@ -291,7 +289,6 @@ class TimelineMinimap {
       const senderId = msg?.senderId || (role === 'user' ? 'user' : role === 'system' ? 'system' : '');
       const visual = resolveAgentVisual(senderId, {
         senderName: msg?.senderName,
-        avatar: msg?.meta?.avatar,
       });
       const isVoteMsg = msg?.phase === 'vote:result' || node.classList.contains('vote-card');
       const isFailed = msg?.meta?.status === 'failed' || msg?.meta?.status === 'canceled';
@@ -316,8 +313,7 @@ class TimelineMinimap {
         seq: Number.isFinite(seq) ? seq : null,
         senderId,
         senderName: visual.name,
-        avatar: visual.avatar,
-        color: isVoteMsg ? '#f59e0b' : visual.color,
+        color: isVoteMsg ? '#755e44' : visual.color,
         time: msg?.timestamp ? formatTime(msg.timestamp) : '',
         snippet: rawText.slice(0, 80) || (isVoteMsg ? '投票结果' : ''),
         isFailed,
@@ -465,11 +461,11 @@ class TimelineMinimap {
       ctx.globalAlpha = alpha;
 
       if (item.kind === 'phase') {
-        ctx.fillStyle = '#22d3ee';
+        ctx.fillStyle = '#476e60';
         ctx.fillRect(1, item.visTop + h * 0.35, cssW - 4, Math.max(1.5, Math.min(2.5, h * 0.35)));
         ctx.fillRect(1, item.visTop, 4, Math.max(2, h));
       } else if (item.kind === 'vote') {
-        ctx.fillStyle = '#f59e0b';
+        ctx.fillStyle = '#755e44';
         ctx.fillRect(1, item.visTop, cssW - 4, Math.max(2, h));
       } else if (item.kind === 'user') {
         ctx.fillStyle = item.color;
@@ -479,14 +475,14 @@ class TimelineMinimap {
         ctx.fillStyle = item.color;
         ctx.fillRect(6, item.visTop, cssW - 9, h);
         if (item.isFailed) {
-          ctx.fillStyle = '#ef4444';
+          ctx.fillStyle = '#aa4746';
           ctx.fillRect(4, item.visTop, 2, Math.max(2, h));
         }
       }
 
       if (isSearchHit) {
         ctx.globalAlpha = 1;
-        ctx.fillStyle = isActiveSearch ? '#ffffff' : '#fbbf24';
+        ctx.fillStyle = isActiveSearch ? '#202328' : '#966649';
         ctx.fillRect(cssW - 4, item.visTop, 3, Math.max(3, h));
       }
 
@@ -571,7 +567,6 @@ class TimelineMinimap {
         <div class="mm-tip-head">
           <span class="mm-tip-who">
             <span class="mm-tip-dot" style="background:${exact.color}"></span>
-            ${exact.avatar ? `<span>${escapeAttr(exact.avatar)}</span>` : ''}
             <strong>${escapeAttr(exact.senderName)}</strong>
           </span>
           <span class="mm-tip-meta">${escapeAttr(meta)}</span>
