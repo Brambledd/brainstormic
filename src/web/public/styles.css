@@ -2239,7 +2239,16 @@ button:disabled { cursor: default; }
 }
 .git-review-list .git-file-row { border-radius: 0; border-bottom: 1px solid var(--border-dim); }
 .git-review-list .git-file-row:last-child { border-bottom: none; }
-.git-commit-label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 6px; }
+.git-commit-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0 6px;
+}
+.git-commit-label { display: block; font-size: 13px; font-weight: 600; margin: 0; }
+.git-commit-draft-badge { font-size: 11.5px; color: #386e54; }
 .git-commit-textarea {
   width: 100%;
   min-height: 88px;

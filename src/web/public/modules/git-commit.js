@@ -1,4 +1,4 @@
-import { apiFetch, el, escapeAttr, state, toast } from './state.js';
+import { apiFetch, clipUtf16Safe, el, escapeAttr, state, toast } from './state.js';
 
 let hooks = {
   openPlanFileDiff: () => {},
@@ -16,6 +16,10 @@ function splitDirAndName(relPath) {
   return { dir: relPath.slice(0, idx), name: relPath.slice(idx + 1) };
 }
 
+function normalizePath(relPath) {
+  return String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
 function generateLocalCommitDraft(files) {
   const list = files || [];
   if (list.length === 0) return '';
@@ -31,15 +35,173 @@ function generateLocalCommitDraft(files) {
   return `${verb} ${names.join('、')}${suffix}`;
 }
 
+const GENERIC_HEADING_RE = /^(?:验证结果|核心改动|核心交付|实测截图|边界与限制|说明|总结|结论|概览|注意)$/;
+
+function cleanMarkdownLine(rawLine) {
+  let s = String(rawLine || '').trim();
+  if (!s) return '';
+  if (/^[-*_]{3,}$/.test(s)) return '';
+  if (/^>?\s*\[![A-Z]+\]/i.test(s)) return '';
+  s = s.replace(/^#{1,6}\s+/, '');
+  s = s.replace(/^>\s*/, '');
+  s = s.replace(/^(?:[-*+•]|\d+[.)])\s+/, '');
+  // Convert markdown links [label](url) -> label
+  s = s.replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1');
+  // Strip inline formatting markers
+  s = s.replace(/[*_`~]/g, '');
+  // Strip leading @mentions
+  s = s.replace(/^(?:@[a-zA-Z0-9_\u4e00-\u9fff-]+\s+)+/, '');
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s || GENERIC_HEADING_RE.test(s)) return '';
+  return s;
+}
+
+function extractCleanSentence(rawText, maxLen = 72) {
+  const withoutCode = String(rawText || '').replace(/```[\s\S]*?```/g, '\n');
+  const lines = withoutCode.split(/\r?\n/);
+  let chosen = '';
+  for (const line of lines) {
+    const cleaned = cleanMarkdownLine(line);
+    if (cleaned.length >= 4) {
+      chosen = cleaned;
+      break;
+    }
+  }
+  if (!chosen) return '';
+
+  // Prefer the first concise sentence so Git subject lines stay readable
+  const sentMatch = /^(.{6,}?)(?:[。！？]|(?:\.|!|\?)(?:\s|$))/.exec(chosen);
+  let sentence = (sentMatch ? sentMatch[1] : chosen).trim();
+  sentence = sentence.replace(/[。.;；:：,，]+$/, '').trim();
+  if (!sentence) return '';
+  if (sentence.length > maxLen) {
+    return `${clipUtf16Safe(sentence, maxLen - 1).trimEnd()}…`;
+  }
+  return sentence;
+}
+
+function getTurnTouchedFiles(msg) {
+  const ws = msg?.meta?.workspaceChanges;
+  if (!ws || !(ws.changedFiles > 0)) return [];
+  const files = [...(ws.added || []), ...(ws.modified || []), ...(ws.deleted || [])].map(normalizePath).filter(Boolean);
+  return [...new Set(files)];
+}
+
+function findTriggeringUserPrompt(messages, turnIndex) {
+  for (let i = turnIndex - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m?.role === 'user' && typeof m.content === 'string' && m.content.trim()) {
+      return extractCleanSentence(m.content, 68);
+    }
+  }
+  return '';
+}
+
+function collectEditingTurnSummaries(messages, sinceTs = 0) {
+  const list = Array.isArray(messages) ? messages : [];
+  const entries = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const m = list[i];
+    if (!m || m.role === 'user') continue;
+    const ws = m.meta?.workspaceChanges;
+    if (!ws || !(ws.changedFiles > 0)) continue;
+    if (sinceTs > 0 && typeof m.timestamp === 'number' && m.timestamp <= sinceTs) continue;
+    let summary = extractCleanSentence(m.content, 68);
+    if (summary.length < 6) {
+      summary = findTriggeringUserPrompt(list, i) || summary;
+    }
+    if (!summary) continue;
+    entries.push({
+      msg: m,
+      files: new Set(getTurnTouchedFiles(m)),
+      summary,
+    });
+  }
+  return entries;
+}
+
+function composeCommitMessageFromTurns(matchedTurns) {
+  if (!matchedTurns.length) return '';
+  const latest = matchedTurns[matchedTurns.length - 1];
+  const uniqueDetails = [];
+  const seen = new Set([latest.summary]);
+  for (let i = matchedTurns.length - 2; i >= 0 && uniqueDetails.length < 3; i -= 1) {
+    const text = matchedTurns[i].summary;
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    uniqueDetails.push(`- ${text}`);
+  }
+  if (uniqueDetails.length === 0) return latest.summary;
+  return `${latest.summary}\n\n${uniqueDetails.reverse().join('\n')}`;
+}
+
+export function buildSessionCommitSummary(planFiles = [], sessionId = state.sessionId) {
+  const sinceTs = sessionId ? state.git.lastCommitAtBySession.get(sessionId) || 0 : 0;
+  const turns = collectEditingTurnSummaries(state.messages, sinceTs);
+  const stagedPaths = new Set((planFiles || []).map((f) => normalizePath(f.path)).filter(Boolean));
+
+  if (turns.length > 0) {
+    let matched = turns;
+    if (stagedPaths.size > 0) {
+      matched = turns.filter((t) => {
+        if (t.files.size === 0) return true;
+        for (const p of t.files) {
+          if (stagedPaths.has(p)) return true;
+        }
+        return false;
+      });
+    }
+    if (matched.length > 0) {
+      const text = composeCommitMessageFromTurns(matched);
+      if (text) {
+        return { text, fromSession: true };
+      }
+    }
+  }
+
+  const fallback = generateLocalCommitDraft(planFiles);
+  if (fallback) {
+    return { text: fallback, fromSession: false };
+  }
+
+  const titleFallback = extractCleanSentence(state.sessionTitle || '', 68);
+  return { text: titleFallback, fromSession: Boolean(titleFallback) };
+}
+
 export function getCommitDraft(sessionId = state.sessionId) {
   if (!sessionId) return '';
   return state.git.commitDraftBySession.get(sessionId) || '';
 }
 
-export function setCommitDraft(text, sessionId = state.sessionId) {
+export function getCommitDraftSource(sessionId = state.sessionId) {
+  if (!sessionId) return null;
+  return state.git.commitDraftSourceBySession.get(sessionId) || null;
+}
+
+export function setCommitDraft(text, sessionId = state.sessionId, source = 'user') {
   if (!sessionId) return;
-  if (!text) state.git.commitDraftBySession.delete(sessionId);
-  else state.git.commitDraftBySession.set(sessionId, text);
+  if (!text) {
+    state.git.commitDraftBySession.delete(sessionId);
+    state.git.commitDraftSourceBySession.delete(sessionId);
+  } else {
+    state.git.commitDraftBySession.set(sessionId, text);
+    state.git.commitDraftSourceBySession.set(sessionId, source);
+  }
+}
+
+export function primeCommitDraftFromTurn(msg, sessionId = state.sessionId) {
+  if (!sessionId || !msg || msg.role === 'user') return;
+  if (!(msg.meta?.workspaceChanges?.changedFiles > 0)) return;
+  if (getCommitDraftSource(sessionId) === 'user' && getCommitDraft(sessionId).trim()) return;
+  const sinceTs = state.git.lastCommitAtBySession.get(sessionId) || 0;
+  const turns = collectEditingTurnSummaries(state.messages, sinceTs);
+  let text = composeCommitMessageFromTurns(turns);
+  if (!text) {
+    text = extractCleanSentence(msg.content, 68);
+  }
+  if (text) {
+    setCommitDraft(text, sessionId, 'auto');
+  }
 }
 
 export function invalidateCommitPlan() {
@@ -110,17 +272,38 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   }
   wrap.appendChild(list);
 
+  const labelRow = document.createElement('div');
+  labelRow.className = 'git-commit-label-row';
   const label = document.createElement('label');
   label.className = 'git-commit-label';
   label.htmlFor = 'git-commit-message';
-  label.textContent = '提交说明（必填）';
-  wrap.appendChild(label);
+  label.textContent = '提交说明 / Commit Message（必填）';
+  const draftBadge = document.createElement('span');
+  draftBadge.className = 'git-commit-draft-badge';
+  labelRow.append(label, draftBadge);
+  wrap.appendChild(labelRow);
 
   const textarea = document.createElement('textarea');
   textarea.id = 'git-commit-message';
   textarea.className = 'git-commit-textarea';
-  textarea.placeholder = '概括本次本地提交的目的，不会自动推送到远端';
-  textarea.value = getCommitDraft();
+  textarea.placeholder = '概括本次本地提交的目的（如：新增 Git 推送确认弹窗）';
+
+  const existingDraft = getCommitDraft();
+  const existingSource = getCommitDraftSource();
+  let autoHintText = '';
+  if (existingSource === 'user' && existingDraft.trim()) {
+    textarea.value = existingDraft;
+  } else {
+    const suggested = buildSessionCommitSummary(plan.files, state.sessionId);
+    if (suggested.text) {
+      textarea.value = suggested.text;
+      setCommitDraft(suggested.text, state.sessionId, 'auto');
+      autoHintText = suggested.fromSession ? '已按本会话编辑自动预填' : '已按待提交文件自动预填';
+    } else {
+      textarea.value = existingDraft;
+    }
+  }
+  draftBadge.textContent = autoHintText;
   wrap.appendChild(textarea);
 
   const tools = document.createElement('div');
@@ -128,9 +311,14 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   const draftBtn = document.createElement('button');
   draftBtn.type = 'button';
   draftBtn.className = 'git-btn-outline';
-  draftBtn.textContent = '生成说明草稿';
-  draftBtn.title = '基于当前已暂存文件名在本地生成建议说明（不会覆盖已有内容）';
-  tools.appendChild(draftBtn);
+  draftBtn.textContent = '重新生成总结';
+  draftBtn.title = '结合当前会话的编辑总结与已暂存文件重新填充提交说明';
+  const clearBtn = document.createElement('button');
+  clearBtn.type = 'button';
+  clearBtn.className = 'git-btn-outline';
+  clearBtn.textContent = '清空';
+  clearBtn.title = '清空提交说明以便手动填写';
+  tools.append(draftBtn, clearBtn);
   wrap.appendChild(tools);
 
   el.gitDialogBody.innerHTML = '';
@@ -165,18 +353,31 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   const syncControls = () => {
     const hasText = Boolean(textarea.value.trim());
     confirmBtn.disabled = isStale || !hasText || state.git.busyOp;
-    draftBtn.disabled = isStale || hasText || state.git.busyOp;
+    draftBtn.disabled = isStale || state.git.busyOp;
+    clearBtn.disabled = isStale || !hasText || state.git.busyOp;
   };
 
   textarea.addEventListener('input', () => {
-    setCommitDraft(textarea.value);
+    const trimmed = textarea.value.trim();
+    setCommitDraft(textarea.value, state.sessionId, trimmed ? 'user' : 'auto');
+    draftBadge.textContent = '';
     syncControls();
   });
 
   draftBtn.addEventListener('click', () => {
-    if (textarea.value.trim()) return;
-    textarea.value = generateLocalCommitDraft(plan.files);
-    setCommitDraft(textarea.value);
+    const suggested = buildSessionCommitSummary(plan.files, state.sessionId);
+    if (!suggested.text) return;
+    textarea.value = suggested.text;
+    setCommitDraft(suggested.text, state.sessionId, 'auto');
+    draftBadge.textContent = suggested.fromSession ? '已按本会话编辑自动预填' : '已按待提交文件自动预填';
+    syncControls();
+    textarea.focus();
+  });
+
+  clearBtn.addEventListener('click', () => {
+    textarea.value = '';
+    setCommitDraft('', state.sessionId, 'user');
+    draftBadge.textContent = '';
     syncControls();
     textarea.focus();
   });
@@ -201,6 +402,7 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
       });
       if (state.sessionId === capturedSession) {
         setCommitDraft('', capturedSession);
+        state.git.lastCommitAtBySession.set(capturedSession, Date.now());
         state.git.activePlan = null;
         state.git.staleNotice = null;
         state.git.lastPushSuccess = null;
@@ -225,6 +427,7 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
         await hooks.refreshStatus(true);
         if (op?.status === 'succeeded' && op.result) {
           setCommitDraft('', capturedSession);
+          state.git.lastCommitAtBySession.set(capturedSession, Date.now());
           state.git.activePlan = null;
           state.git.lastCommitSuccess = {
             oid: op.result.commitOid,

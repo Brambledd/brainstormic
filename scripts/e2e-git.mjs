@@ -135,10 +135,13 @@ async function verify(url) {
     await page.getByRole('button', { name: '暂存此文件' }).click();
     await page.locator('#git-dialog').waitFor({ state: 'hidden' });
 
-    // Open commit review dialog -> shows both README.md and nested .ts file
+    // Open commit review dialog -> shows both README.md and nested .ts file, with auto-prefilled session edit summary
     await page.locator('#btn-git-primary').getByText('核对提交 · 2 个文件').click();
     await page.locator('#git-dialog[open]').waitFor();
     await page.locator('.git-review-list .git-file-row', { hasText: 'README.md' }).waitFor();
+    const autoPrefilled = await page.locator('#git-commit-message').inputValue();
+    assert.match(autoPrefilled, /已更新目标模块的状态字段/);
+    assert.equal(await page.locator('#git-dialog .git-btn-primary').isDisabled(), false);
     await page.locator('#git-commit-message').fill('更新组件状态并保留测试说明');
     await page.screenshot({ path: join(shotsDir, 'commit-review.png') });
 

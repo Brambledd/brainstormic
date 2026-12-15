@@ -137,6 +137,8 @@ export const state = {
     activePlan: null,
     activePushPlan: null,
     commitDraftBySession: new Map(),
+    commitDraftSourceBySession: new Map(),
+    lastCommitAtBySession: new Map(),
     busyOp: false,
   },
 };

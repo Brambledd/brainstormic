@@ -10,6 +10,7 @@ import {
 } from './inspector.js';
 import { minimap } from './minimap.js';
 import { fetchGitStatus, onSessionChangedForGit, renderGitPanel, renderGitTopbarButton } from './git-panel.js';
+import { primeCommitDraftFromTurn } from './git-commit.js';
 import { scrollController } from './scroll-controller.js';
 import { el, pushTelemetry, state, toast, viewParams } from './state.js';
 import { renderStudioNodeList } from './studio.js';
@@ -164,6 +165,9 @@ export function handleWireEvent(ev) {
         renderHeaderAndConsole();
       }
       appendMessageCard(ev.message, true);
+      if (ev.message?.role !== 'user' && ev.message?.meta?.workspaceChanges?.changedFiles > 0) {
+        primeCommitDraftFromTurn(ev.message);
+      }
       renderContextRibbon();
       refreshSearchAgentOptions();
       if (state.searchOpen) applyTimelineSearch({ jump: false });
