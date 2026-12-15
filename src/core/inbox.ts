@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { detectCodexHookReadiness } from '../adapters/codex-capabilities.js';
+import { buildClaudeHookSettingsJson, detectAgyHookReadiness, resolveHookScriptPath } from './hooks.js';
 import type {
   AdapterInboxConfig,
   AdapterKind,
@@ -40,53 +40,6 @@ export interface TurnInboxCounts {
 }
 
 const MAX_INBOX_ITEMS_PER_TURN = 8;
-
-function resolveHookScriptPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    resolve(here, '..', '..', 'scripts', 'inbox-hook.mjs'),
-    resolve(here, '..', '..', '..', 'scripts', 'inbox-hook.mjs'),
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) return p;
-  }
-  return candidates[0]!;
-}
-
-function buildClaudeHookSettingsJson(hookScriptPath: string): string {
-  const quoted = hookScriptPath.replace(/\\/g, '/').replace(/"/g, '\\"');
-  const makeEntry = (eventName: string) => ({
-    matcher: '',
-    hooks: [
-      {
-        type: 'command',
-        command: `node "${quoted}" ${eventName}`,
-        timeout: 5,
-      },
-    ],
-  });
-  return JSON.stringify(
-    {
-      hooks: {
-        PreToolUse: [makeEntry('PreToolUse')],
-        PostToolUse: [makeEntry('PostToolUse')],
-        Stop: [
-          {
-            hooks: [
-              {
-                type: 'command',
-                command: `node "${quoted}" Stop`,
-                timeout: 5,
-              },
-            ],
-          },
-        ],
-      },
-    },
-    null,
-    2,
-  );
-}
 
 function writeFileAtomic(filePath: string, content: string): void {
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -154,13 +107,14 @@ export class TurnInboxManager {
         writeFileSync(claudeSettingsPath, buildClaudeHookSettingsJson(this.hookScriptPath), 'utf-8');
         hookSupported = true;
       } else if (adapter === 'agy') {
-        hookSupported = existsSync(join(this.cwd, '.agents', 'hooks.json'));
+        const mergedEnv = agentEnv ? { ...process.env, ...agentEnv } : process.env;
+        hookSupported = detectAgyHookReadiness(this.cwd, mergedEnv).hookUsable;
       } else if (adapter === 'codex') {
         const mergedEnv = agentEnv ? { ...process.env, ...agentEnv } : process.env;
         const readiness = detectCodexHookReadiness(this.cwd, mergedEnv, verifiedHookRuntime);
         hookStatus = readiness.hookStatus;
         if (readiness.hookUsable) {
-          codexBypassHookTrust = true;
+          codexBypassHookTrust = readiness.projectHooksFileExists;
           hookSupported = true;
         }
       }

@@ -37,7 +37,11 @@ export {
   type GitOperationRecord,
   type GitOperationStatus,
   type GitPermissionsView,
+  type GitPushCommitSummary,
+  type GitPushPlanResponse,
+  type GitPushResult,
   type GitServiceOptions,
+  type GitStageBatchResult,
   type GitStageResult,
   type GitStatusResponse,
 } from './workflow.js';

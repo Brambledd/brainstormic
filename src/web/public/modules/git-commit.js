@@ -46,6 +46,10 @@ export function invalidateCommitPlan() {
   state.git.activePlan = null;
 }
 
+export function invalidatePushPlan() {
+  state.git.activePushPlan = null;
+}
+
 function buildPlanFileRow(f) {
   const { dir, name } = splitDirAndName(f.path);
   const opCls = f.kind === 'added' ? 'op-A' : f.kind === 'deleted' ? 'op-D' : f.kind === 'renamed' ? 'op-R' : '';
@@ -199,6 +203,7 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
         setCommitDraft('', capturedSession);
         state.git.activePlan = null;
         state.git.staleNotice = null;
+        state.git.lastPushSuccess = null;
         state.git.lastCommitSuccess = {
           oid: result.commitOid,
           branch: result.branch,
@@ -276,6 +281,195 @@ export async function openCommitReviewDialog(refreshFirst = false) {
     state.git.busyOp = false;
     state.git.staleNotice = null;
     renderCommitReviewDialog(plan);
+  } catch (err) {
+    if (err.status === 409) {
+      state.git.staleNotice = err.message;
+      await hooks.refreshStatus(true);
+    }
+    toast(err.message, 'error');
+  } finally {
+    state.git.busyOp = false;
+    hooks.renderPanel();
+  }
+}
+
+export function renderPushReviewDialog(plan, errorBanner = '', isStale = false) {
+  if (!el.gitDialog || !plan) return;
+  state.git.activePushPlan = isStale ? null : plan;
+
+  const repoShort = (state.cwd || '').split(/[\\/]/).filter(Boolean).pop() || state.cwd || '工作区';
+  el.gitDialogTitle.textContent = plan.setUpstream ? '核对首次推送分支' : '核对推送至远端';
+  el.gitDialogContext.textContent = `${repoShort} · ${plan.branch} → ${plan.remote}/${plan.remoteBranch} @ ${plan.headOid.slice(0, 7)}`;
+
+  const wrap = document.createElement('div');
+  wrap.className = 'git-review-body';
+
+  if (errorBanner) {
+    const errNote = document.createElement('p');
+    errNote.className = 'git-note err';
+    errNote.textContent = errorBanner;
+    wrap.appendChild(errNote);
+  }
+
+  for (const w of plan.warnings || []) {
+    const note = document.createElement('p');
+    note.className = 'git-note warn';
+    note.textContent = w;
+    wrap.appendChild(note);
+  }
+
+  const secHead = document.createElement('div');
+  secHead.className = 'git-section-head';
+  secHead.innerHTML = `<h3>待推送的提交记录</h3><span>${plan.ahead} 个提交${plan.commits.length < plan.ahead ? `（展示最近 ${plan.commits.length} 条）` : ''}</span>`;
+  wrap.appendChild(secHead);
+
+  const list = document.createElement('div');
+  list.className = 'git-push-commit-list';
+  for (const c of plan.commits || []) {
+    const row = document.createElement('div');
+    row.className = 'git-push-commit-row';
+    row.innerHTML = `
+      <span class="git-push-sha">${escapeAttr(c.shortOid)}</span>
+      <span class="git-push-subject" title="${escapeAttr(c.subject)}">${escapeAttr(c.subject)}</span>
+      <span class="git-push-meta">${escapeAttr(c.relativeDate || c.author || '')}</span>
+    `;
+    list.appendChild(row);
+  }
+  wrap.appendChild(list);
+
+  el.gitDialogBody.innerHTML = '';
+  el.gitDialogBody.appendChild(wrap);
+
+  el.gitDialogFoot.innerHTML = '';
+  const metaSpan = document.createElement('span');
+  metaSpan.className = 'git-dialog-foot-meta';
+  metaSpan.textContent = plan.setUpstream
+    ? `将执行常规推送并设置上游 ${plan.remote}/${plan.remoteBranch}（绝不强制推送）`
+    : `常规推送至 ${plan.remote}/${plan.remoteBranch}（绝不强制推送）`;
+  el.gitDialogFoot.appendChild(metaSpan);
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'git-btn-outline';
+  cancelBtn.textContent = '取消';
+  cancelBtn.addEventListener('click', () => el.gitDialog.close());
+  el.gitDialogFoot.appendChild(cancelBtn);
+
+  const reprepareBtn = document.createElement('button');
+  reprepareBtn.type = 'button';
+  reprepareBtn.className = isStale ? 'git-btn-outline' : 'git-btn-outline hidden';
+  reprepareBtn.textContent = '重新核对';
+  reprepareBtn.addEventListener('click', () => void openPushReviewDialog(true));
+  el.gitDialogFoot.appendChild(reprepareBtn);
+
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
+  confirmBtn.className = 'git-btn-primary';
+  confirmBtn.textContent = plan.setUpstream ? '确认推送并绑定上游' : `确认推送 (${plan.ahead})`;
+  confirmBtn.disabled = isStale || state.git.busyOp;
+  el.gitDialogFoot.appendChild(confirmBtn);
+
+  confirmBtn.addEventListener('click', async () => {
+    if (state.git.busyOp) return;
+    const requestId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const capturedSession = state.sessionId;
+    state.git.busyOp = true;
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = '正在推送至远端…';
+
+    try {
+      const result = await apiFetch('/api/git/push', {
+        method: 'POST',
+        body: JSON.stringify({
+          planId: plan.planId,
+          requestId,
+        }),
+      });
+      if (state.sessionId === capturedSession) {
+        state.git.activePushPlan = null;
+        state.git.staleNotice = null;
+        state.git.lastCommitSuccess = null;
+        state.git.lastPushSuccess = {
+          remote: result.remote,
+          branch: result.branch,
+          remoteBranch: result.remoteBranch,
+          headOid: result.headOid,
+          pushedCount: result.pushedCount,
+          setUpstream: Boolean(result.setUpstream),
+        };
+      }
+      el.gitDialog.close();
+      await hooks.refreshStatus(true);
+      toast(`已推送至 ${result.remote}/${result.remoteBranch}`);
+    } catch (err) {
+      if (err.data?.outcome === 'unknown' || err.status === 504) {
+        let op = null;
+        try {
+          op = await apiFetch(`/api/git/operations/${encodeURIComponent(requestId)}`);
+        } catch {
+          // ignore
+        }
+        await hooks.refreshStatus(true);
+        if (op?.status === 'succeeded' && op.result) {
+          state.git.activePushPlan = null;
+          state.git.lastCommitSuccess = null;
+          state.git.lastPushSuccess = {
+            remote: op.result.remote,
+            branch: op.result.branch,
+            remoteBranch: op.result.remoteBranch,
+            headOid: op.result.headOid,
+            pushedCount: op.result.pushedCount,
+            setUpstream: Boolean(op.result.setUpstream),
+          };
+          el.gitDialog.close();
+          toast(`已推送至 ${op.result.remote}/${op.result.remoteBranch}`);
+          return;
+        }
+        state.git.activePushPlan = null;
+        state.git.staleNotice = err.message || '推送结果未明，已刷新仓库状态，请核对远端分支。';
+        state.git.busyOp = false;
+        renderPushReviewDialog(plan, state.git.staleNotice, true);
+        return;
+      }
+
+      await hooks.refreshStatus(true);
+      const msg = err.message || '推送失败';
+      if (err.status === 409) {
+        state.git.staleNotice = msg;
+      }
+      state.git.busyOp = false;
+      renderPushReviewDialog(plan, msg, true);
+      toast(msg, 'error');
+    } finally {
+      state.git.busyOp = false;
+      hooks.renderPanel();
+    }
+  });
+
+  if (!el.gitDialog.open) el.gitDialog.showModal();
+  requestAnimationFrame(() => confirmBtn.focus());
+}
+
+export async function openPushReviewDialog(refreshFirst = false) {
+  const status = refreshFirst ? (await hooks.refreshStatus(true)) || state.git.status : state.git.status;
+  if (!status || status.availability !== 'ready') return;
+  if (!status.permissions?.canWrite) {
+    toast(status.permissions?.writeDisabledReason || '当前仅支持只读审查', 'error');
+    return;
+  }
+
+  const capturedSession = state.sessionId;
+  state.git.busyOp = true;
+  hooks.renderPanel();
+  try {
+    const plan = await apiFetch('/api/git/prepare-push', {
+      method: 'POST',
+      body: JSON.stringify({ revision: status.revision }),
+    });
+    if (state.sessionId !== capturedSession) return;
+    state.git.busyOp = false;
+    state.git.staleNotice = null;
+    renderPushReviewDialog(plan);
   } catch (err) {
     if (err.status === 409) {
       state.git.staleNotice = err.message;

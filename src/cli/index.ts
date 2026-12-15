@@ -2,7 +2,9 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createDefaultAdapters, runDoctor } from '../adapters/registry.js';
+import { detectCodexHookReadiness } from '../adapters/codex-capabilities.js';
 import { loadConfig } from '../core/config.js';
+import { detectAgyHookReadiness, ensureAdapterHooks, type HookInstallScope } from '../core/hooks.js';
 import { BrainstormRoom } from '../core/room.js';
 import { exportSessionMarkdown, SessionStore } from '../core/store.js';
 import type { BrainstormConfig, FallbackTargetPolicy, PermissionMode } from '../core/types.js';
@@ -22,6 +24,8 @@ interface CliArgs {
   hops?: number;
   port?: number;
   host?: string;
+  hookAgent?: 'codex' | 'agy' | 'all';
+  hookScope?: HookInstallScope;
   help: boolean;
 }
 
@@ -60,8 +64,18 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       result.port = Number(argv[++i]);
     } else if (arg === '--host' && argv[i + 1]) {
       result.host = argv[++i];
+    } else if (arg === '--agent' && argv[i + 1]) {
+      const a = argv[++i];
+      if (a === 'codex' || a === 'agy' || a === 'all') {
+        result.hookAgent = a;
+      }
+    } else if (arg === '--scope' && argv[i + 1]) {
+      const s = argv[++i];
+      if (s === 'workspace' || s === 'global') {
+        result.hookScope = s;
+      }
     } else if (!arg.startsWith('-')) {
-      if (!result.subcommand && ['doctor', 'init', 'sessions', 'resume', 'export', 'web'].includes(arg)) {
+      if (!result.subcommand && ['doctor', 'init', 'hooks', 'sessions', 'resume', 'export', 'web'].includes(arg)) {
         result.subcommand = arg;
       } else {
         result.positionals.push(arg);
@@ -80,7 +94,8 @@ ${ansi.bold('用法：')}
   brainstormic [options]                  启动新的交互式多模型脑暴讨论室
   brainstormic web [--port 3737]          启动工业科技风本地 Web 控制台（HTTP + SSE）
   brainstormic doctor                     探测本机已安装的 Agent CLI（claude / codex / gemini / agy）
-  brainstormic init                       根据本机可用 CLI 自动生成 brainstormic.config.json
+  brainstormic init                       根据本机可用 CLI 生成配置并自动挂载可用步间 Hook
+  brainstormic hooks [status|install]     查看或安装步间实时插话 Hook（支持 --agent / --scope）
   brainstormic sessions                   列出历史讨论会话
   brainstormic resume [sessionId]         恢复最近一次或指定 ID 的讨论会话
   brainstormic export [sessionId] [out]   将历史会话导出为 Markdown 纪要
@@ -164,6 +179,59 @@ async function main(): Promise<void> {
     const enabledNames = reports.filter((r) => r.agent.enabled).map((r) => r.agent.name);
     console.log(ansi.green(`✔ 已生成配置文件：${outPath}`));
     console.log(ansi.dim(`自动启用已检测到的 CLI：${enabledNames.join(', ') || '无（请手动编辑）'}`));
+
+    const hookAdapters = new Set(
+      reports
+        .filter((r) => r.agent.enabled && (r.agent.adapter === 'codex' || r.agent.adapter === 'agy'))
+        .map((r) => r.agent.adapter),
+    );
+    for (const adapterKind of hookAdapters) {
+      const res = ensureAdapterHooks({ adapter: adapterKind, cwd: cli.cwd });
+      if (res.ok) {
+        console.log(ansi.green(`✔ ${res.message}`));
+        if (res.warning) console.log(ansi.yellow(`  ! ${res.warning}`));
+      } else {
+        console.log(ansi.yellow(`! ${res.message}${res.error ? `（${res.error}）` : ''}`));
+      }
+    }
+    return;
+  }
+
+  if (cli.subcommand === 'hooks') {
+    const action = cli.positionals[0] ?? 'status';
+    if (action === 'install') {
+      const targets: ('codex' | 'agy')[] =
+        cli.hookAgent === 'codex' ? ['codex'] : cli.hookAgent === 'agy' ? ['agy'] : ['codex', 'agy'];
+      let hasError = false;
+      for (const target of targets) {
+        const res = ensureAdapterHooks({
+          adapter: target,
+          cwd: cli.cwd,
+          ...(cli.hookScope ? { scope: cli.hookScope } : {}),
+        });
+        if (res.ok) {
+          console.log(ansi.green(`✔ [${target}] ${res.message}`));
+          if (res.warning) console.log(ansi.yellow(`  ! ${res.warning}`));
+        } else {
+          hasError = true;
+          console.log(ansi.red(`✖ [${target}] ${res.message}${res.error ? `（${res.error}）` : ''}`));
+        }
+      }
+      if (hasError) process.exitCode = 1;
+      return;
+    }
+
+    const codexReadiness = detectCodexHookReadiness(cli.cwd);
+    const agyReadiness = detectAgyHookReadiness(cli.cwd);
+    console.log(`\n${ansi.bold('Brainstormic 步间实时插话 Hook 状态')}`);
+    console.log(`  ${ansi.cyan('claude')} : 运行时自动注入临时 --settings（无需配置）`);
+    console.log(
+      `  ${ansi.cyan('codex')}  : ${codexReadiness.hookUsable ? ansi.green('可用') : ansi.yellow('未就绪')} — ${codexReadiness.inboxModeLabel}`,
+    );
+    console.log(
+      `  ${ansi.cyan('agy')}    : ${agyReadiness.hookUsable ? ansi.green('可用') : ansi.yellow('未就绪')} — ${agyReadiness.inboxModeLabel}`,
+    );
+    console.log(ansi.dim('\n提示：运行 brainstormic hooks install 可自动安装或修复 Codex / AGY Hook。\n'));
     return;
   }
 

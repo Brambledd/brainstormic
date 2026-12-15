@@ -1913,10 +1913,49 @@ button:disabled { cursor: default; }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 12px 6px 5px;
 }
 .git-section-head h3 { font-size: 12.5px; font-weight: 600; margin: 0; color: var(--text-primary); }
 .git-section-head span { font-size: 11.5px; color: var(--text-muted); }
+.git-section-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.git-file-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.git-file-item > .git-file-row {
+  flex: 1;
+  width: auto;
+}
+.git-row-stage-btn {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border-dim);
+  border-radius: 7px;
+  background: #ffffff;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 14px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.git-row-stage-btn:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border-bright);
+  color: var(--text-primary);
+}
+.git-row-stage-btn:disabled { opacity: 0.4; cursor: default; }
 
 .git-file-row {
   display: flex;
@@ -1988,19 +2027,97 @@ button:disabled { cursor: default; }
   gap: 8px;
 }
 .git-foot-hint { margin: 0; font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+.git-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 .git-primary-btn {
-  width: 100%;
+  flex: 1 1 0;
+  min-width: 0;
   border: none;
   border-radius: 9px;
   background: var(--text-primary);
   color: white;
   font-size: 13px;
   font-weight: 550;
-  padding: 9px 14px;
+  padding: 9px 12px;
   cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .git-primary-btn:hover:not(:disabled) { opacity: 0.9; }
 .git-primary-btn:disabled { opacity: 0.45; cursor: default; }
+.git-secondary-btn {
+  flex: 0 1 auto;
+  min-width: 82px;
+  max-width: 48%;
+  border: 1px solid var(--border-mid);
+  border-radius: 9px;
+  background: #ffffff;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 550;
+  padding: 8px 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.git-secondary-btn:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border-bright);
+}
+.git-secondary-btn.is-emphasized {
+  background: var(--text-primary);
+  border-color: var(--text-primary);
+  color: #ffffff;
+}
+.git-secondary-btn.is-emphasized:hover:not(:disabled) { opacity: 0.9; background: var(--text-primary); }
+.git-secondary-btn:disabled { opacity: 0.45; cursor: default; }
+.git-push-commit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border-dim);
+  border-radius: 10px;
+  padding: 6px;
+  background: #fafbfc;
+}
+.git-push-commit-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  min-width: 0;
+}
+.git-push-commit-row:hover { background: var(--bg-elevated); }
+.git-push-sha {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #486783;
+}
+.git-push-subject {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.git-push-meta {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
 
 /* ── Turn Delta Card in Timeline ─────────────────────────────────────────── */
 .turn-delta-card {
@@ -2747,6 +2864,22 @@ button:disabled { cursor: default; }
   padding: 10px 12px;
   background: #f7f8f9;
   border: 1px solid var(--border-dim);
+}
+.hook-setup-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-dim);
+}
+.hook-setup-box.hidden,
+.morph-check.hidden {
+  display: none;
+}
+.hook-setup-note {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
 }
 .field {
   display: flex;

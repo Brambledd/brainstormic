@@ -239,4 +239,153 @@ describe('Git workflow: partial staging, consistency checks & idempotency', () =
     expect((caught as GitServiceError).status).toBe(422);
     expect(gitSync(repo, ['rev-list', '--count', 'HEAD'])).toBe(countBefore);
   }, 30_000);
+
+  it('supports batch stage/unstage skipping protected paths and rejecting explicit protected path', async () => {
+    const repo = initTempRepo();
+    const svc = makeService(repo);
+
+    writeFileSync(join(repo, 'app.ts'), 'export const v = "BATCH";\n', 'utf-8');
+    writeFileSync(join(repo, 'notes.txt'), 'hello batch\n', 'utf-8');
+    writeFileSync(join(repo, '.env'), 'API_KEY=secret\n', 'utf-8');
+
+    const stDirty = await svc.getStatus(true);
+    const envEntry = stDirty.files.find((f) => f.path === '.env')!;
+    await expect(
+      svc.mutateStageBatch({
+        action: 'stage',
+        fileIds: [envEntry.fileId],
+        revision: stDirty.revision,
+        requestId: 'req-batch-env',
+        view: 'v1',
+        sessionId: 's1',
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'PROTECTED_PATH' });
+
+    const stagedAll = await svc.mutateStageBatch({
+      action: 'stage',
+      all: true,
+      revision: stDirty.revision,
+      requestId: 'req-batch-all',
+      view: 'v1',
+      sessionId: 's1',
+    });
+    expect(stagedAll.affectedCount).toBe(2);
+    expect(stagedAll.skippedPaths).toEqual(['.env']);
+    expect(stagedAll.status.counts.staged).toBe(2);
+    expect(stagedAll.status.counts.protectedStaged).toBe(0);
+
+    const notesStaged = stagedAll.status.files.find((f) => f.layer === 'staged' && f.path === 'notes.txt')!;
+    const afterUnstage = await svc.mutateStageBatch({
+      action: 'unstage',
+      fileIds: [notesStaged.fileId],
+      revision: stagedAll.revision,
+      requestId: 'req-unstage-notes',
+      view: 'v1',
+      sessionId: 's1',
+    });
+    expect(afterUnstage.status.counts.staged).toBe(1);
+    expect(readFileSync(join(repo, 'notes.txt'), 'utf-8')).toBe('hello batch\n');
+  }, 45_000);
+
+  it('supports safe push with upstream setup, idempotency, stale HEAD check, and non-ff rejection', async () => {
+    const bareRemote = newDir('bs-git-bare-');
+    gitSync(bareRemote, ['init', '--bare', '-b', 'master']);
+
+    const repo = initTempRepo();
+    const svc = makeService(repo);
+
+    // Without remote -> preparePush fails cleanly with 409 NO_REMOTE
+    const stNoRemote = await svc.getStatus(true);
+    expect(stNoRemote.remotes).toEqual([]);
+    await expect(svc.preparePush({ revision: stNoRemote.revision, view: 'v1', sessionId: 's1' })).rejects.toMatchObject({
+      status: 409,
+      code: 'NO_REMOTE',
+    });
+
+    // Attach bare remote (no upstream yet) -> first push publishes branch & binds upstream
+    gitSync(repo, ['remote', 'add', 'origin', bareRemote]);
+    const stWithRemote = await svc.getStatus(true);
+    expect(stWithRemote.remotes).toEqual(['origin']);
+    expect(stWithRemote.upstream).toBeNull();
+
+    const firstPushPlan = await svc.preparePush({ revision: stWithRemote.revision, view: 'v1', sessionId: 's1' });
+    expect(firstPushPlan.setUpstream).toBe(true);
+    expect(firstPushPlan.remote).toBe('origin');
+    expect(firstPushPlan.remoteBranch).toBe('master');
+    expect(firstPushPlan.commits.length).toBeGreaterThanOrEqual(1);
+
+    const firstPushRes = await svc.push({
+      planId: firstPushPlan.planId,
+      requestId: 'req-push-1',
+      view: 'v1',
+      sessionId: 's1',
+    });
+    expect(firstPushRes.ok).toBe(true);
+    expect(firstPushRes.setUpstream).toBe(true);
+    expect(firstPushRes.status.upstream).toBe('origin/master');
+    expect(firstPushRes.status.ahead).toBe(0);
+    expect(gitSync(bareRemote, ['rev-parse', 'refs/heads/master'])).toBe(gitSync(repo, ['rev-parse', 'HEAD']));
+
+    // Idempotent replay & synced check
+    const replayedPush = await svc.push({
+      planId: firstPushPlan.planId,
+      requestId: 'req-push-1',
+      view: 'v1',
+      sessionId: 's1',
+    });
+    expect(replayedPush.headOid).toBe(firstPushRes.headOid);
+    await expect(
+      svc.preparePush({ revision: firstPushRes.revision, view: 'v1', sessionId: 's1' }),
+    ).rejects.toMatchObject({ status: 409, code: 'NOTHING_TO_PUSH' });
+
+    // Local commit -> preparePush -> move HEAD -> push rejects STALE_PLAN
+    writeFileSync(join(repo, 'app.ts'), 'export const v = "PUSH1";\n', 'utf-8');
+    gitSync(repo, ['add', 'app.ts']);
+    gitSync(repo, ['commit', '-m', 'push commit 1']);
+    const stAhead1 = await svc.getStatus(true);
+    const pushPlanStale = await svc.preparePush({ revision: stAhead1.revision, view: 'v1', sessionId: 's1' });
+    expect(pushPlanStale.setUpstream).toBe(false);
+    expect(pushPlanStale.ahead).toBe(1);
+    expect(pushPlanStale.commits[0]?.subject).toBe('push commit 1');
+
+    writeFileSync(join(repo, 'app.ts'), 'export const v = "PUSH2";\n', 'utf-8');
+    gitSync(repo, ['add', 'app.ts']);
+    gitSync(repo, ['commit', '-m', 'external move head']);
+    await expect(
+      svc.push({ planId: pushPlanStale.planId, requestId: 'req-push-stale', view: 'v1', sessionId: 's1' }),
+    ).rejects.toMatchObject({ status: 409, code: 'STALE_PLAN' });
+
+    // Re-prepare & push both commits
+    const stAhead2 = await svc.getStatus(true);
+    const pushPlan2 = await svc.preparePush({ revision: stAhead2.revision, view: 'v1', sessionId: 's1' });
+    expect(pushPlan2.ahead).toBe(2);
+    const pushRes2 = await svc.push({
+      planId: pushPlan2.planId,
+      requestId: 'req-push-2',
+      view: 'v1',
+      sessionId: 's1',
+    });
+    expect(pushRes2.status.ahead).toBe(0);
+    expect(gitSync(bareRemote, ['rev-parse', 'refs/heads/master'])).toBe(gitSync(repo, ['rev-parse', 'HEAD']));
+
+    // Non-fast-forward remote divergence -> push MUST reject (no force push)
+    const peer = newDir('bs-git-peer-');
+    gitSync(peer, ['clone', bareRemote, '.']);
+    gitSync(peer, ['config', 'user.name', 'Peer']);
+    gitSync(peer, ['config', 'user.email', 'peer@example.com']);
+    writeFileSync(join(peer, 'peer.txt'), 'remote ahead\n', 'utf-8');
+    gitSync(peer, ['add', 'peer.txt']);
+    gitSync(peer, ['commit', '-m', 'peer commit']);
+    gitSync(peer, ['push', 'origin', 'master']);
+
+    writeFileSync(join(repo, 'local.txt'), 'local diverged\n', 'utf-8');
+    gitSync(repo, ['add', 'local.txt']);
+    gitSync(repo, ['commit', '-m', 'local diverged commit']);
+
+    const stDiv = await svc.getStatus(true);
+    const pushPlanDiv = await svc.preparePush({ revision: stDiv.revision, view: 'v1', sessionId: 's1' });
+    await expect(
+      svc.push({ planId: pushPlanDiv.planId, requestId: 'req-push-nonff', view: 'v1', sessionId: 's1' }),
+    ).rejects.toMatchObject({ status: 409, code: 'PUSH_REJECTED' });
+  }, 45_000);
 });

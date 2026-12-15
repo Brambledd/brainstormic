@@ -8,5 +8,6 @@ export * from './memory.js';
 export * from './checkpoint.js';
 export * from './verifier.js';
 export * from './config.js';
+export * from './hooks.js';
 export * from './presets.js';
 export * from './room.js';

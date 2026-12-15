@@ -1,4 +1,5 @@
-import type { AdapterHealth, AdapterInvokeRequest, AgentAdapter, AgentEvent, TokenUsage } from '../core/types.js';
+import type { AdapterHealth, AdapterInvokeRequest, AgentAdapter, AgentConfig, AgentEvent, TokenUsage } from '../core/types.js';
+import { buildAgyCapabilitiesSummary } from '../core/hooks.js';
 import { formatAdapterTimeoutError, probeCliVersionAsync, spawnNdjsonCli } from './process.js';
 
 function parseAgyUsage(raw: unknown): TokenUsage | undefined {
@@ -216,8 +217,15 @@ export class AgyAdapter implements AgentAdapter {
     supportsNativeResume: true,
   } as const;
 
-  async checkAvailable(command = 'agy'): Promise<AdapterHealth> {
-    return probeCliVersionAsync(command);
+  async checkAvailable(command = 'agy', agent?: Partial<AgentConfig>, cwd = process.cwd()): Promise<AdapterHealth> {
+    const base = await probeCliVersionAsync(command);
+    const mergedEnv = agent?.env ? { ...process.env, ...agent.env } : process.env;
+    const agyCapabilities = buildAgyCapabilitiesSummary(base.ok, cwd, mergedEnv);
+    return {
+      ...base,
+      ...(base.ok ? { detail: `实时信箱: ${agyCapabilities.inboxModeLabel}` } : {}),
+      agyCapabilities,
+    };
   }
 
   async *invoke(req: AdapterInvokeRequest): AsyncIterable<AgentEvent> {

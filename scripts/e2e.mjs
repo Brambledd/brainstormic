@@ -546,6 +546,15 @@ async function verify(url) {
     await page.locator('#btn-members-manage').click();
     await page.locator('[data-gal-tab="cli"]').click();
     await page.locator('.tpl-card').filter({ hasText: '自定义本地 CLI' }).click();
+    assert.equal(await page.locator('#f-hook-box').isVisible(), false);
+    await page.locator('#f-adapter').selectOption('codex');
+    assert.equal(await page.locator('#f-hook-box').isVisible(), true);
+    assert.equal(await page.locator('#f-install-hooks').isChecked(), true);
+    await page.locator('#f-adapter').selectOption('claude');
+    assert.equal(await page.locator('#f-hook-box').isVisible(), true);
+    assert.equal(await page.locator('#f-install-hooks-wrap').isVisible(), false);
+    await page.locator('#f-adapter').selectOption('custom-cli');
+    assert.equal(await page.locator('#f-hook-box').isVisible(), false);
     await page.locator('#f-name').fill('预览助手');
     await page.locator('#f-aliases').fill('@preview');
     await page.locator('#btn-save-node').click();

@@ -58,6 +58,7 @@ export interface GitStatusSnapshot {
   readonly unborn: boolean;
   readonly detached: boolean;
   readonly upstream: string | null;
+  readonly remotes: readonly string[];
   readonly ahead: number | null;
   readonly behind: number | null;
   readonly operation: GitOperationKind;
@@ -640,6 +641,7 @@ export async function readRepositoryStatus(driver: GitDriver, cwd: string): Prom
       unborn: false,
       detached: false,
       upstream: null,
+      remotes: [],
       ahead: null,
       behind: null,
       operation: probe.operation,
@@ -661,10 +663,11 @@ export async function readRepositoryStatus(driver: GitDriver, cwd: string): Prom
   }
 
   const repoRoot = probe.repoRoot;
-  const [statusRes, cachedStatRes, unstagedStatRes] = await Promise.all([
+  const [statusRes, cachedStatRes, unstagedStatRes, remoteRes] = await Promise.all([
     driver.run({ cwd: repoRoot, args: ['status', '--porcelain=v2', '--branch', '-z', '-uall'] }),
     driver.run({ cwd: repoRoot, args: ['diff', '--cached', '--numstat', '-z'] }),
     driver.run({ cwd: repoRoot, args: ['diff', '--numstat', '-z'] }),
+    driver.run({ cwd: repoRoot, args: ['remote'] }),
   ]);
 
   if (statusRes.exitCode !== 0) {
@@ -678,6 +681,7 @@ export async function readRepositoryStatus(driver: GitDriver, cwd: string): Prom
       unborn: false,
       detached: false,
       upstream: null,
+      remotes: [],
       ahead: null,
       behind: null,
       operation: probe.operation,
@@ -697,6 +701,11 @@ export async function readRepositoryStatus(driver: GitDriver, cwd: string): Prom
       fetchedAt,
     };
   }
+
+  const remotes =
+    remoteRes.exitCode === 0
+      ? [...new Set(remoteRes.stdout.toString('utf-8').split(/\r?\n/).map((r) => r.trim()).filter(Boolean))]
+      : [];
 
   const stagedStats = cachedStatRes.exitCode === 0 ? parseNumstatZ(cachedStatRes.stdout) : undefined;
   const unstagedStats = unstagedStatRes.exitCode === 0 ? parseNumstatZ(unstagedStatRes.stdout) : undefined;
@@ -729,6 +738,7 @@ export async function readRepositoryStatus(driver: GitDriver, cwd: string): Prom
         unborn: parsed.unborn,
         detached: parsed.detached,
         upstream: parsed.upstream,
+        remotes,
         ahead: parsed.ahead,
         behind: parsed.behind,
         operation: probe.operation,
@@ -756,6 +766,7 @@ export async function readRepositoryStatus(driver: GitDriver, cwd: string): Prom
     unborn: parsed.unborn,
     detached: parsed.detached,
     upstream: parsed.upstream,
+    remotes,
     ahead: parsed.ahead,
     behind: parsed.behind,
     operation: probe.operation,

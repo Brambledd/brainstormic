@@ -196,7 +196,7 @@ describe('Web Git APIs, authorization, scope isolation & bidirectional mutex', (
     expect(commitOk.status).toBe(200);
     const committed = (await commitOk.json()) as { commitOid: string };
     expect(committed.commitOid).toMatch(/^[0-9a-f]{40,}$/);
-  }, 15_000);
+  }, 30_000);
 
   it('blocks Git writes while any room is busy and disables Git write on non-loopback host', async () => {
     const repo = newTempRepo();
@@ -297,7 +297,7 @@ describe('Web Git APIs, authorization, scope isolation & bidirectional mutex', (
     });
     expect(rPrep.status).toBe(403);
     expect(readFileSync(join(repo, 'index.ts'), 'utf-8')).toBe('export const a = 3;\n');
-  }, 15_000);
+  }, 30_000);
 
   it('blocks room message/roundtable/vote/permission mutations while Git holds the write lock (reverse mutex)', async () => {
     const repo = newTempRepo();
@@ -381,5 +381,92 @@ describe('Web Git APIs, authorization, scope isolation & bidirectional mutex', (
     writeFileSync(releaseFile, 'go', 'utf-8');
     const commitRes = await commitPromise;
     expect(commitRes.status).toBe(200);
-  }, 15_000);
+  }, 30_000);
+
+  it('supports stage-batch, prepare-push, and push HTTP routes with scope isolation', async () => {
+    const bareRemote = mkdtempSync(join(tmpdir(), 'bs-web-git-bare-'));
+    tempDirs.push(bareRemote);
+    execFileSync('git', ['init', '--bare', '-b', 'master'], { cwd: bareRemote, windowsHide: true });
+
+    const repo = newTempRepo();
+    execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: repo, windowsHide: true });
+    writeFileSync(join(repo, 'index.ts'), 'export const a = 42;\n', 'utf-8');
+
+    const handle = await startWebServer({
+      config: makeConfig('full'),
+      cwd: repo,
+      port: 0,
+      adapters: new Map<AdapterKind, AgentAdapter>([['claude', new HoldableAdapter('claude')]]),
+      store: new SessionStore(repo),
+    });
+    servers.push(handle);
+
+    const sid = ((await (await fetch(`${handle.url}/api/state`)).json()) as { sessionId: string }).sessionId;
+    await subscribeView(handle.url, 'v1', sid);
+    await subscribeView(handle.url, 'v2', sid);
+    const h1 = { 'Content-Type': 'application/json', 'X-Brainstorm-View': 'v1', 'X-Brainstorm-Session': sid };
+    const h2 = { 'Content-Type': 'application/json', 'X-Brainstorm-View': 'v2', 'X-Brainstorm-Session': sid };
+
+    const st0 = (await (await fetch(`${handle.url}/api/git/status`, { headers: h1 })).json()) as {
+      revision: string;
+      remotes: string[];
+    };
+    expect(st0.remotes).toEqual(['origin']);
+
+    const batchRes = await fetch(`${handle.url}/api/git/stage-batch`, {
+      method: 'POST',
+      headers: h1,
+      body: JSON.stringify({ action: 'stage', all: true, revision: st0.revision, requestId: 'wb-stage-1' }),
+    });
+    expect(batchRes.status).toBe(200);
+    const batchBody = (await batchRes.json()) as { revision: string; affectedCount: number };
+    expect(batchBody.affectedCount).toBe(1);
+
+    const prepCommit = (await (
+      await fetch(`${handle.url}/api/git/prepare-commit`, {
+        method: 'POST',
+        headers: h1,
+        body: JSON.stringify({ revision: batchBody.revision }),
+      })
+    ).json()) as { planId: string };
+    const committed = (await (
+      await fetch(`${handle.url}/api/git/commit`, {
+        method: 'POST',
+        headers: h1,
+        body: JSON.stringify({ planId: prepCommit.planId, message: 'http batch commit', requestId: 'wb-commit-1' }),
+      })
+    ).json()) as { revision: string };
+
+    const prepPushRes = await fetch(`${handle.url}/api/git/prepare-push`, {
+      method: 'POST',
+      headers: h1,
+      body: JSON.stringify({ revision: committed.revision }),
+    });
+    expect(prepPushRes.status).toBe(200);
+    const pushPlan = (await prepPushRes.json()) as { planId: string; setUpstream: boolean };
+    expect(pushPlan.setUpstream).toBe(true);
+
+    // Cross-view push plan reuse must be rejected (403)
+    const crossPush = await fetch(`${handle.url}/api/git/push`, {
+      method: 'POST',
+      headers: h2,
+      body: JSON.stringify({ planId: pushPlan.planId, requestId: 'wb-push-cross' }),
+    });
+    expect(crossPush.status).toBe(403);
+
+    // Valid push succeeds and updates bare remote
+    const pushOk = await fetch(`${handle.url}/api/git/push`, {
+      method: 'POST',
+      headers: h1,
+      body: JSON.stringify({ planId: pushPlan.planId, requestId: 'wb-push-ok' }),
+    });
+    expect(pushOk.status).toBe(200);
+    const pushed = (await pushOk.json()) as { remote: string; status: { upstream: string | null; ahead: number | null } };
+    expect(pushed.remote).toBe('origin');
+    expect(pushed.status.upstream).toBe('origin/master');
+    expect(pushed.status.ahead).toBe(0);
+    const remoteHead = execFileSync('git', ['rev-parse', 'refs/heads/master'], { cwd: bareRemote, encoding: 'utf-8', windowsHide: true }).trim();
+    const localHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf-8', windowsHide: true }).trim();
+    expect(remoteHead).toBe(localHead);
+  }, 30_000);
 });

@@ -232,6 +232,22 @@ export type CodexHookStatus =
   | 'verified'
   | 'degraded';
 
+export type AgyHookStatus =
+  | 'not-installed'
+  | 'not-configured'
+  | 'disabled'
+  | 'configured';
+
+export interface AgyCapabilities {
+  readonly cliAvailable: boolean;
+  readonly hookStatus: AgyHookStatus;
+  readonly hookSource?: 'workspace' | 'global-plugin' | 'global';
+  readonly hookPath?: string;
+  readonly hasBrainstormicHook: boolean;
+  readonly hasPreToolUse: boolean;
+  readonly inboxModeLabel: string;
+}
+
 export interface CodexCapabilities {
   readonly cliAvailable: boolean;
   readonly version?: string;
@@ -245,6 +261,8 @@ export interface CodexCapabilities {
   readonly supportsNativeResume: boolean;
   readonly hooksFeatureEnabled: boolean | 'unknown';
   readonly projectHooksFileExists: boolean;
+  readonly globalHooksConfigured?: boolean;
+  readonly hasBrainstormicHook?: boolean;
   readonly projectTrustState: 'trusted' | 'untrusted' | 'unknown';
   readonly hookStatus: CodexHookStatus;
   readonly inboxModeLabel: string;
@@ -296,6 +314,7 @@ export interface AdapterHealth {
   readonly latencyMs?: number;
   readonly error?: string;
   readonly codexCapabilities?: CodexCapabilities;
+  readonly agyCapabilities?: AgyCapabilities;
 }
 
 export interface AdapterCapabilities {

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const cwd = await mkdtemp(join(tmpdir(), 'brainstormic-e2e-git-'));
+const bareRemote = await mkdtemp(join(tmpdir(), 'brainstormic-e2e-remote-'));
 const shotsDir = join(process.cwd(), '.brainstormic', 'git-deliverable');
 mkdirSync(shotsDir, { recursive: true });
 
@@ -28,7 +29,8 @@ function gitSync(args, dir = cwd) {
   }).trim();
 }
 
-// Initialize temporary Git repo with pre-staged README, nested long filename, and untracked file
+// Initialize bare remote + temporary Git repo with pre-staged README, nested long filename, and untracked file
+gitSync(['init', '--bare', '-b', 'master'], bareRemote);
 gitSync(['init', '-b', 'master']);
 gitSync(['config', 'user.name', 'E2E User']);
 gitSync(['config', 'user.email', 'e2e@example.com']);
@@ -39,6 +41,8 @@ writeFileSync(join(cwd, 'README.md'), '# Demo Project\n', 'utf-8');
 writeFileSync(join(cwd, nestedRel), 'export const status = "initial";\n', 'utf-8');
 gitSync(['add', '.gitignore', 'README.md', nestedRel]);
 gitSync(['commit', '-m', 'initial commit']);
+gitSync(['remote', 'add', 'origin', bareRemote]);
+gitSync(['push', '-u', 'origin', 'master']);
 
 // Create pre-staged README change + unstaged nested change + untracked keep.txt
 writeFileSync(join(cwd, 'README.md'), '# Demo Project\n\nPre-staged docs update.\n', 'utf-8');
@@ -154,6 +158,25 @@ async function verify(url) {
     assert.equal(gitSync(['show', `HEAD:${nestedRel}`]), 'export const status = "updated-by-agent";');
     assert.ok(gitSync(['status', '--porcelain']).includes('?? keep.txt'));
 
+    // 3b. Push button -> Push review dialog -> Real push to bare remote
+    await page.locator('#btn-git-push').getByText('推送 ↑1').waitFor();
+    await page.locator('#btn-git-push').click();
+    await page.locator('#git-dialog[open]').waitFor();
+    await page.locator('.git-push-commit-row', { hasText: '更新组件状态并保留测试说明' }).waitFor();
+    await page.screenshot({ path: join(shotsDir, 'push-review.png') });
+    await page.locator('#git-dialog .git-btn-primary').click();
+    await page.locator('#git-dialog').waitFor({ state: 'hidden' });
+    await page.locator('#btn-git-push').getByText('已同步').waitFor();
+    assert.equal(gitSync(['rev-parse', 'refs/heads/master'], bareRemote), gitSync(['rev-parse', 'HEAD']));
+
+    // 3c. Inline quick stage (+) & unstage (−) on untracked keep.txt
+    const keepRow = page.locator('#git-files-list .git-file-item', { hasText: 'keep.txt' }).first();
+    await keepRow.locator('.git-row-stage-btn').click();
+    await page.locator('#btn-git-primary').getByText('核对提交 · 1 个文件').waitFor();
+    const keepStagedRow = page.locator('#git-files-list .git-file-item', { hasText: 'keep.txt' }).first();
+    await keepStagedRow.locator('.git-row-stage-btn').click();
+    await page.locator('#btn-git-primary').getByText('暂存并提交 · 1').waitFor();
+
     // 4. Conflict state & screenshot
     gitSync(['checkout', '-b', 'branch-b']);
     writeFileSync(join(cwd, 'README.md'), 'Branch B version\n', 'utf-8');
@@ -173,6 +196,7 @@ async function verify(url) {
     // 5. Mobile viewports (390px and 320px): zero horizontal overflow
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: 844 });
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
       if (!(await page.locator('#git-rail').isVisible())) {
         await page.locator('#btn-toggle-git').click();
       }
@@ -237,4 +261,5 @@ try {
     clearTimeout(timer);
   }
   await rm(cwd, { recursive: true, force: true, maxRetries: 4 });
+  await rm(bareRemote, { recursive: true, force: true, maxRetries: 4 });
 }

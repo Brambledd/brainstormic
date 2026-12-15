@@ -241,23 +241,40 @@ export async function probeHelpAsync(command: string) {
   }
 }
 
+function hasBrainstormicHookScript(hooksPath: string): boolean {
+  if (!existsSync(hooksPath)) return false;
+  try {
+    const raw = readFileSync(hooksPath, 'utf-8');
+    const parsed = JSON.parse(raw) as unknown;
+    return typeof parsed === 'object' && parsed !== null && /inbox-hook\.mjs/i.test(JSON.stringify(parsed));
+  } catch {
+    return false;
+  }
+}
+
 export function resolveCodexHookStatus(params: {
   readonly cliAvailable: boolean;
   readonly projectHooksFileExists: boolean;
+  readonly globalHooksConfigured?: boolean;
   readonly hooksFeatureEnabled: boolean | 'unknown';
   readonly projectTrustState: 'trusted' | 'untrusted' | 'unknown';
   readonly verifiedHookRuntime?: boolean;
 }): { readonly hookStatus: CodexHookStatus; readonly inboxModeLabel: string } {
-  const { cliAvailable, projectHooksFileExists, hooksFeatureEnabled, projectTrustState, verifiedHookRuntime } = params;
+  const { cliAvailable, projectHooksFileExists, globalHooksConfigured, hooksFeatureEnabled, projectTrustState, verifiedHookRuntime } = params;
 
   if (!cliAvailable) {
     return { hookStatus: 'not-installed', inboxModeLabel: 'Codex CLI 未安装' };
   }
-  if (!projectHooksFileExists) {
-    return { hookStatus: 'not-configured', inboxModeLabel: '未发现 .codex/hooks.json · 收尾自动接力' };
-  }
   if (hooksFeatureEnabled === false) {
     return { hookStatus: 'unsupported', inboxModeLabel: 'Codex hooks 特性已禁用 · 收尾自动接力' };
+  }
+  if (!projectHooksFileExists) {
+    if (globalHooksConfigured) {
+      return verifiedHookRuntime
+        ? { hookStatus: 'verified', inboxModeLabel: '支持工具步间投递（全局 Hook 已实测验证）' }
+        : { hookStatus: 'configured', inboxModeLabel: '全局 ~/.codex/hooks.json 已配置' };
+    }
+    return { hookStatus: 'not-configured', inboxModeLabel: '未发现 .codex/hooks.json · 收尾自动接力' };
   }
   if (projectTrustState !== 'trusted') {
     const label =
@@ -282,24 +299,34 @@ export function detectCodexHookReadiness(
   verifiedHookRuntime = false,
 ): {
   readonly projectHooksFileExists: boolean;
+  readonly globalHooksConfigured: boolean;
+  readonly hasBrainstormicHook: boolean;
   readonly hooksFeatureEnabled: boolean | 'unknown';
   readonly projectTrustState: 'trusted' | 'untrusted' | 'unknown';
   readonly hookStatus: CodexHookStatus;
   readonly inboxModeLabel: string;
   readonly hookUsable: boolean;
 } {
-  const projectHooksFileExists = existsSync(join(cwd, '.codex', 'hooks.json'));
-  const userCfg = readCodexUserConfig(resolveCodexHome(env));
+  const codexHome = resolveCodexHome(env);
+  const projectHooksPath = join(cwd, '.codex', 'hooks.json');
+  const globalHooksPath = join(codexHome, 'hooks.json');
+  const projectHooksFileExists = existsSync(projectHooksPath);
+  const projectHasHook = projectHooksFileExists && hasBrainstormicHookScript(projectHooksPath);
+  const globalHooksConfigured = hasBrainstormicHookScript(globalHooksPath);
+  const userCfg = readCodexUserConfig(codexHome);
   const projectTrustState = checkCodexProjectTrust(cwd, userCfg.projectTrustMap);
   const { hookStatus, inboxModeLabel } = resolveCodexHookStatus({
     cliAvailable: true,
     projectHooksFileExists,
+    globalHooksConfigured,
     hooksFeatureEnabled: userCfg.hooksFeatureEnabled,
     projectTrustState,
     verifiedHookRuntime,
   });
   return {
     projectHooksFileExists,
+    globalHooksConfigured,
+    hasBrainstormicHook: projectHasHook || globalHooksConfigured,
     hooksFeatureEnabled: userCfg.hooksFeatureEnabled,
     projectTrustState,
     hookStatus,
@@ -352,8 +379,12 @@ export function probeCodexDoctorHealth(options: {
   const env = options.env ?? process.env;
 
   const isGitRepo = isInsideGitRepository(cwd);
-  const projectHooksFileExists = existsSync(join(cwd, '.codex', 'hooks.json'));
-  const userCfg = readCodexUserConfig(resolveCodexHome(env));
+  const projectHooksPath = join(cwd, '.codex', 'hooks.json');
+  const codexHome = resolveCodexHome(env);
+  const projectHooksFileExists = existsSync(projectHooksPath);
+  const projectHasHook = projectHooksFileExists && hasBrainstormicHookScript(projectHooksPath);
+  const globalHooksConfigured = hasBrainstormicHookScript(join(codexHome, 'hooks.json'));
+  const userCfg = readCodexUserConfig(codexHome);
   const projectTrustState = checkCodexProjectTrust(cwd, userCfg.projectTrustMap);
 
   const cliHealth = probed?.health ?? (options.skipSpawnProbe ? { ok: true, version: 'mock', path: command } : probeCliVersion(command));
@@ -363,6 +394,7 @@ export function probeCodexDoctorHealth(options: {
   const { hookStatus, inboxModeLabel } = resolveCodexHookStatus({
     cliAvailable: cliHealth.ok,
     projectHooksFileExists,
+    globalHooksConfigured,
     hooksFeatureEnabled: userCfg.hooksFeatureEnabled,
     projectTrustState,
     verifiedHookRuntime: options.verifiedHookRuntime,
@@ -381,6 +413,8 @@ export function probeCodexDoctorHealth(options: {
     supportsNativeResume: execFlags.supportsNativeResume,
     hooksFeatureEnabled: userCfg.hooksFeatureEnabled,
     projectHooksFileExists,
+    globalHooksConfigured,
+    hasBrainstormicHook: projectHasHook || globalHooksConfigured,
     projectTrustState,
     hookStatus,
     inboxModeLabel,

@@ -428,7 +428,10 @@
 
           <div class="git-rail-foot" id="git-rail-foot">
             <p class="git-foot-hint" id="git-foot-hint" aria-live="polite"></p>
-            <button type="button" class="git-primary-btn" id="btn-git-primary">查看改动</button>
+            <div class="git-foot-actions" id="git-foot-actions">
+              <button type="button" class="git-primary-btn" id="btn-git-primary">提交</button>
+              <button type="button" class="git-secondary-btn" id="btn-git-push">推送</button>
+            </div>
           </div>
         </aside>
       </div>
@@ -558,6 +561,13 @@
                     <span>附加命令行参数（可选）</span>
                     <input id="f-extra-args" class="ctrl-input" type="text" placeholder="例：run --model deepseek-r1（支持 {prompt}）" />
                   </label>
+                </div>
+                <div class="hook-setup-box hidden" id="f-hook-box">
+                  <label class="morph-check" id="f-install-hooks-wrap">
+                    <input id="f-install-hooks" type="checkbox" checked />
+                    <span id="f-install-hooks-label">自动配置步间实时插话 Hook（支持中途插话与紧急打断）</span>
+                  </label>
+                  <div class="hook-setup-note" id="f-hook-note"></div>
                 </div>
               </div>
 

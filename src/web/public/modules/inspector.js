@@ -344,17 +344,66 @@ export function renderNodesAndInspector() {
       const status = !doctor ? '未检查' : doctor.ok ? '可用' : '异常';
       const detail = doctor && !doctor.ok ? doctor.error || doctor.detail : '';
       const codexCaps = doctor?.codexCapabilities;
+      const agyCaps = doctor?.agyCapabilities;
       const showTrustGuide = codexCaps?.hookStatus === 'untrusted' && codexCaps?.projectTrustState !== 'untrusted';
-      const trustHintHtml = showTrustGuide
-        ? `<div class="insp-trust-hint"><span>已改为回合结束后接力</span><button type="button" class="insp-trust-btn" title="复制一次性授权命令到剪贴板">复制授权命令</button></div>`
-        : '';
+      const needCodexHookInstall =
+        agent.adapter === 'codex' &&
+        codexCaps?.cliAvailable &&
+        (codexCaps.hookStatus === 'not-configured' ||
+          (codexCaps.hookStatus === 'configured' && codexCaps.hasBrainstormicHook === false));
+      const needAgyHookInstall =
+        agent.adapter === 'agy' &&
+        agyCaps?.cliAvailable &&
+        (agyCaps.hookStatus === 'not-configured' ||
+          (agyCaps.hookStatus === 'configured' && (!agyCaps.hasBrainstormicHook || !agyCaps.hasPreToolUse)));
+      const showAgyDisabledHint = agent.adapter === 'agy' && agyCaps?.hookStatus === 'disabled';
+
+      let hookHintHtml = '';
+      if (needCodexHookInstall) {
+        hookHintHtml = `<div class="insp-trust-hint"><span>${codexCaps.hookStatus === 'not-configured' ? '未配置步间 Hook · 收尾接力' : '未包含 Brainstormic 信箱脚本'}</span><button type="button" class="insp-trust-btn insp-hook-install-btn">一键配置 Hook</button></div>`;
+      } else if (needAgyHookInstall) {
+        hookHintHtml = `<div class="insp-trust-hint"><span>${agyCaps.hookStatus === 'not-configured' ? '未配置步间 Hook · 收尾接力' : 'AGY Hook 需更新以启用紧急拦截'}</span><button type="button" class="insp-trust-btn insp-hook-install-btn">一键配置 Hook</button></div>`;
+      } else if (showAgyDisabledHint) {
+        hookHintHtml = `<div class="insp-trust-hint"><span>全局插件 brainstormic-inbox 已禁用</span><button type="button" class="insp-trust-btn insp-agy-enable-btn" title="复制启用命令到剪贴板">复制启用命令</button></div>`;
+      } else if (showTrustGuide) {
+        hookHintHtml = `<div class="insp-trust-hint"><span>已改为回合结束后接力</span><button type="button" class="insp-trust-btn insp-codex-trust-btn" title="复制一次性授权命令到剪贴板">复制授权命令</button></div>`;
+      }
+
       check.innerHTML = `<div><span>${escapeAttr(agent.name)}</span><span class="health ${doctor && !doctor.ok ? 'error' : ''}">${status}</span></div>
-        ${detail ? `<p class="insp-help">${escapeAttr(detail)}</p>` : ''}${trustHintHtml}`;
+        ${detail ? `<p class="insp-help">${escapeAttr(detail)}</p>` : ''}${hookHintHtml}`;
       el.doctorResults.appendChild(check);
-      check.querySelector('.insp-trust-btn')?.addEventListener('click', (e) => {
+      check.querySelector('.insp-codex-trust-btn')?.addEventListener('click', (e) => {
         e.stopPropagation();
         const cmd = `codex exec --trust --skip-git-repo-check "ok"`;
         void copyToClipboard(cmd, '已复制授权命令，请在当前工作区终端运行一次后点「重新检查」刷新');
+      });
+      check.querySelector('.insp-agy-enable-btn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void copyToClipboard('agy plugin enable brainstormic-inbox', '已复制启用命令，请在终端运行后点「重新检查」刷新');
+      });
+      check.querySelector('.insp-hook-install-btn')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const data = await apiFetch('/api/hooks/install', {
+            method: 'POST',
+            body: JSON.stringify({ agentId: agent.id }),
+          });
+          if (Array.isArray(data.reports)) {
+            for (const r of data.reports) {
+              if (r?.agent?.id && r?.health) state.doctorById.set(r.agent.id, r.health);
+            }
+            renderNodesAndInspector();
+          } else {
+            void runDoctorCheck(true);
+          }
+          if (data.result?.warning) toast(data.result.warning, 'info');
+          else toast(data.result?.message || '已配置步间实时插话 Hook');
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message, 'error');
+        }
       });
     }
   }

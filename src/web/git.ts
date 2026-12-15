@@ -80,6 +80,33 @@ export async function handleGitRoute(git: GitService, ctx: GitHttpContext, res: 
       return true;
     }
 
+    if (method === 'POST' && pathname === '/api/git/stage-batch') {
+      requireViewAndSession(view, sessionId);
+      const body = await readBody();
+      checkRoom();
+      const action = body.action === 'stage' || body.action === 'unstage' ? body.action : null;
+      const revision = typeof body.revision === 'string' ? body.revision.trim() : '';
+      const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+      const all = Boolean(body.all);
+      const fileIds = Array.isArray(body.fileIds)
+        ? body.fileIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        : undefined;
+      if (!action || !revision || !requestId || requestId.length > 128 || (!all && (!fileIds || fileIds.length === 0))) {
+        throw new GitServiceError(400, 'INVALID_PARAMS', '缺少有效的 action、revision、requestId 或目标文件。');
+      }
+      const result = await git.mutateStageBatch({
+        action,
+        ...(fileIds ? { fileIds } : {}),
+        all,
+        revision,
+        requestId,
+        view,
+        sessionId,
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+
     if (method === 'POST' && pathname === '/api/git/prepare-commit') {
       requireViewAndSession(view, sessionId);
       const body = await readBody();
@@ -104,6 +131,33 @@ export async function handleGitRoute(git: GitService, ctx: GitHttpContext, res: 
         throw new GitServiceError(400, 'INVALID_PARAMS', '缺少有效的 planId 或 requestId。');
       }
       const result = await git.commit({ planId, message, requestId, view, sessionId });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/git/prepare-push') {
+      requireViewAndSession(view, sessionId);
+      const body = await readBody();
+      checkRoom();
+      const revision = typeof body.revision === 'string' ? body.revision.trim() : '';
+      if (!revision) {
+        throw new GitServiceError(400, 'INVALID_PARAMS', '缺少当前仓库状态 revision。');
+      }
+      const plan = await git.preparePush({ revision, view, sessionId });
+      sendJson(res, 200, plan);
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/git/push') {
+      requireViewAndSession(view, sessionId);
+      const body = await readBody();
+      checkRoom();
+      const planId = typeof body.planId === 'string' ? body.planId.trim() : '';
+      const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+      if (!planId || !requestId || requestId.length > 128) {
+        throw new GitServiceError(400, 'INVALID_PARAMS', '缺少有效的 planId 或 requestId。');
+      }
+      const result = await git.push({ planId, requestId, view, sessionId });
       sendJson(res, 200, result);
       return true;
     }

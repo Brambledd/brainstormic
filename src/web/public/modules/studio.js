@@ -119,6 +119,67 @@ function renderApiPresetsBar() {
   }
 }
 
+function isHookConfiguredForEdit(agentId, adapterKind) {
+  if (!agentId) return false;
+  const doctor = state.doctorById.get(agentId);
+  if (!doctor) return false;
+  if (adapterKind === 'codex') {
+    return doctor.codexCapabilities?.hasBrainstormicHook === true;
+  }
+  if (adapterKind === 'agy') {
+    const caps = doctor.agyCapabilities;
+    return caps?.hookStatus === 'configured' && caps?.hasBrainstormicHook === true && caps?.hasPreToolUse === true;
+  }
+  return false;
+}
+
+function syncHookSetupBox(adapterKind) {
+  if (!el.fHookBox) return;
+  if (adapterKind === 'claude') {
+    el.fHookBox.classList.remove('hidden');
+    el.fInstallHooksWrap?.classList.add('hidden');
+    if (el.fInstallHooks) el.fInstallHooks.checked = false;
+    if (el.fHookNote) {
+      el.fHookNote.textContent = 'Claude Code 会在每次对话时自动动态注入临时 Hook，无需额外配置。';
+    }
+    return;
+  }
+  if (adapterKind !== 'codex' && adapterKind !== 'agy') {
+    el.fHookBox.classList.add('hidden');
+    if (el.fInstallHooks) el.fInstallHooks.checked = false;
+    return;
+  }
+
+  el.fHookBox.classList.remove('hidden');
+  el.fInstallHooksWrap?.classList.remove('hidden');
+
+  const alreadyConfigured = isHookConfiguredForEdit(state.studioEditingId, adapterKind);
+  if (el.fInstallHooks) {
+    el.fInstallHooks.checked = !alreadyConfigured;
+  }
+  if (el.fInstallHooksLabel) {
+    el.fInstallHooksLabel.textContent = alreadyConfigured
+      ? '重新同步步间实时插话 Hook（当前已就绪）'
+      : '自动配置步间实时插话 Hook（支持中途插话与紧急打断）';
+  }
+  if (el.fHookNote) {
+    if (adapterKind === 'agy') {
+      el.fHookNote.textContent = alreadyConfigured
+        ? '已检测到 AGY 步间 Hook（包含 PreToolUse 紧急拦截）。'
+        : '将安装独立全局插件 ~/.gemini/config/plugins/brainstormic-inbox/（零仓库侵入，所有项目通用）。';
+    } else {
+      const doctor = state.studioEditingId ? state.doctorById.get(state.studioEditingId) : null;
+      const trustHint =
+        doctor?.codexCapabilities?.hookStatus === 'untrusted'
+          ? ' 当前目录尚未被 Codex 信任，请在终端运行一次 codex exec --trust --skip-git-repo-check "ok"。'
+          : '';
+      el.fHookNote.textContent = alreadyConfigured
+        ? `已检测到 Codex 步间 Hook。${trustHint}`.trim()
+        : '将无损合并到当前工作区 .codex/hooks.json，并自动写入 .git/info/exclude（不污染 Git 状态）。';
+    }
+  }
+}
+
 function syncFormAdapterSections() {
   const adapterKind = el.fAdapter.value;
   const api = isApiAdapter(adapterKind);
@@ -127,6 +188,7 @@ function syncFormAdapterSections() {
   if (api) renderApiPresetsBar();
   syncModelOptionsDatalist(adapterKind);
   renderEffortBar(adapterKind);
+  syncHookSetupBox(adapterKind);
 }
 
 function showTestBanner(kind, text) {
@@ -417,24 +479,45 @@ export function bindStudioEvents() {
       return;
     }
 
+    const wantInstallHooks =
+      !isApiAdapter(payload.adapter) &&
+      (payload.adapter === 'codex' || payload.adapter === 'agy') &&
+      Boolean(el.fInstallHooks?.checked);
+
     try {
+      let hookInstall = null;
       if (state.studioEditingId) {
         const changes = Object.fromEntries(
           Object.entries(payload).filter(([key, value]) => value !== originalFields[key]),
         );
-        if (!Object.keys(changes).length) return closeNodeStudio();
-        await apiFetch(`/api/agents/${encodeURIComponent(state.studioEditingId)}`, {
+        if (!Object.keys(changes).length && !wantInstallHooks) return closeNodeStudio();
+        const updated = await apiFetch(`/api/agents/${encodeURIComponent(state.studioEditingId)}`, {
           method: 'PATCH',
-          body: JSON.stringify(changes),
+          body: JSON.stringify({ ...changes, ...(wantInstallHooks ? { installHooks: true } : {}) }),
         });
+        hookInstall = updated.hookInstall || null;
         toast(`已保存「${payload.name}」的更改`);
       } else {
         const created = await apiFetch('/api/agents', {
           method: 'POST',
-          body: JSON.stringify({ ...payload, addToCurrentRoom: true }),
+          body: JSON.stringify({
+            ...payload,
+            addToCurrentRoom: true,
+            ...(wantInstallHooks ? { installHooks: true } : {}),
+          }),
         });
         state.studioEditingId = created.agent?.id || null;
+        hookInstall = created.hookInstall || null;
         toast(`已接入新智能体「${payload.name}」${payload.enabled !== false ? '并加入当前讨论室' : ''}`);
+      }
+      if (hookInstall) {
+        if (!hookInstall.ok) {
+          toast(hookInstall.error || hookInstall.message, 'error');
+        } else if (hookInstall.warning) {
+          toast(hookInstall.warning, 'info');
+        } else {
+          toast(hookInstall.message);
+        }
       }
       void hooks.runDoctorCheck(true);
       closeNodeStudio();

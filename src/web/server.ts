@@ -6,6 +6,7 @@ import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDefaultAdapters, EFFORT_OPTIONS_BY_ADAPTER, PROVIDER_TEMPLATES, runDoctor } from '../adapters/registry.js';
 import { loadConfig, sanitizeAgentForClient, saveConfig } from '../core/config.js';
+import { ensureAdapterHooks, type EnsureAdapterHooksResult, type HookInstallScope } from '../core/hooks.js';
 import { GitService, type GitChangedEvent } from '../core/git/index.js';
 import { loadProjectMemory, saveProjectMemory } from '../core/memory.js';
 import { TEAM_PRESETS } from '../core/presets.js';
@@ -842,6 +843,41 @@ class WebController {
     return runDoctor(this.config, this.adapters, this.cwd);
   }
 
+  getAgentById(id: string): AgentConfig | undefined {
+    return this.config.agents.find((a) => a.id === id);
+  }
+
+  get isRemoteListener(): boolean {
+    return this.isRemote;
+  }
+
+  installAgentHooks(
+    adapter: AdapterKind,
+    scope?: HookInstallScope,
+    agentEnv?: Record<string, string>,
+  ): EnsureAdapterHooksResult {
+    if (this.isRemote) {
+      return {
+        ok: false,
+        adapter,
+        mode: adapter === 'agy' ? 'global-plugin' : 'workspace',
+        writtenPaths: [],
+        message: '远程监听模式下禁止写入本机 Hook 配置。',
+        error: 'REMOTE_FORBIDDEN',
+      };
+    }
+    const res = ensureAdapterHooks({
+      adapter,
+      cwd: this.cwd,
+      ...(agentEnv ? { env: agentEnv } : {}),
+      ...(scope ? { scope } : {}),
+    });
+    if (res.ok && res.writtenPaths.some((p) => p.startsWith(this.cwd))) {
+      this.git.invalidate('hook_install');
+    }
+    return res;
+  }
+
   async dispose(): Promise<void> {
     // No queued steer may start a wave while the server is going away.
     this.disposed = true;
@@ -1314,10 +1350,56 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const body = await readBody();
         try {
           const created = controller.createAgent(body, room);
-          sendJson(res, 201, { agent: sanitizeAgentForClient(created) });
+          const hookScope = body.hookScope === 'workspace' || body.hookScope === 'global' ? body.hookScope : undefined;
+          const hookInstall =
+            body.installHooks === true && (created.adapter === 'codex' || created.adapter === 'agy')
+              ? controller.installAgentHooks(created.adapter, hookScope, created.env)
+              : undefined;
+          sendJson(res, 201, {
+            agent: sanitizeAgentForClient(created),
+            ...(hookInstall ? { hookInstall } : {}),
+          });
         } catch (err) {
           sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
         }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/hooks/install') {
+        if (controller.isRemoteListener) {
+          sendJson(res, 403, { error: '远程监听模式下禁止写入本机 Hook 配置。' });
+          return;
+        }
+        const body = await readBody();
+        const scope = body.scope === 'workspace' || body.scope === 'global' ? body.scope : undefined;
+        let agent: AgentConfig | undefined;
+        const rawAgentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+        if (rawAgentId) {
+          agent = controller.getAgentById(rawAgentId);
+          if (!agent) {
+            sendJson(res, 404, { error: '未找到指定智能体' });
+            return;
+          }
+        }
+        const adapter =
+          agent?.adapter ??
+          (typeof body.adapter === 'string' && VALID_ADAPTER_KINDS.has(body.adapter as AdapterKind)
+            ? (body.adapter as AdapterKind)
+            : null);
+        if (!adapter) {
+          sendJson(res, 400, { error: '请提供有效的 agentId 或 adapter 参数' });
+          return;
+        }
+        const result = controller.installAgentHooks(adapter, scope, agent?.env);
+        if (!result.ok) {
+          sendJson(res, result.error === 'REMOTE_FORBIDDEN' ? 403 : 400, {
+            error: result.error || result.message,
+            result,
+          });
+          return;
+        }
+        const reports = await controller.runDoctor();
+        sendJson(res, 200, { ok: true, result, reports });
         return;
       }
 
@@ -1364,7 +1446,15 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 404, { error: '未找到指定 Agent' });
           return;
         }
-        sendJson(res, 200, { agent: sanitizeAgentForClient(updated) });
+        const hookScope = body.hookScope === 'workspace' || body.hookScope === 'global' ? body.hookScope : undefined;
+        const hookInstall =
+          body.installHooks === true && (updated.adapter === 'codex' || updated.adapter === 'agy')
+            ? controller.installAgentHooks(updated.adapter, hookScope, updated.env)
+            : undefined;
+        sendJson(res, 200, {
+          agent: sanitizeAgentForClient(updated),
+          ...(hookInstall ? { hookInstall } : {}),
+        });
         return;
       }
 
