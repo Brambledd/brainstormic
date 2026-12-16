@@ -52,8 +52,14 @@ export const state = {
   removedWorkspace: null,
   epoch: 0,
   workspacesEnabled: false,
+  worktreesEnabled: false,
   registryRevision: 0,
   workspaces: [],
+  executionRootId: 'primary',
+  executionAvailable: true,
+  executionUnavailableReason: '',
+  worktree: null,
+  worktrees: [],
   sessionsByWorkspace: new Map(),
   sessionId: '',
   sessionTitle: '新讨论室',
@@ -61,6 +67,12 @@ export const state = {
   isBusy: false,
   backgroundSessions: false,
   waitingForWorkspace: false,
+  waitingInfo: null,
+  workspaceConcurrency: 'shared',
+  workspaceConcurrencyExplicit: true,
+  concurrency: null,
+  concurrencyExpanded: false,
+  concurrencyPromptDismissed: false,
   activeProtocol: null,
   pinnedBrief: '',
   verifiers: [],
@@ -71,6 +83,7 @@ export const state = {
   totalTokens: 0,
   tokenBreakdown: [],
   tokenPopoverOpen: false,
+  nativeSessions: {},
   presets: [],
   config: null,
   roomMemberIds: null,
@@ -201,6 +214,7 @@ export const el = {
   sessionList: document.getElementById('session-list'),
   btnAddWorkspace: document.getElementById('btn-add-workspace'),
   wsRecoveryBanner: document.getElementById('ws-recovery-banner'),
+  concurrencyStrip: document.getElementById('concurrency-strip'),
   wsDialog: document.getElementById('ws-dialog'),
   wsDialogTitle: document.getElementById('ws-dialog-title'),
   wsDialogContext: document.getElementById('ws-dialog-context'),
@@ -345,6 +359,9 @@ export const el = {
   cfgFallback: document.getElementById('cfg-fallback'),
   cfgHops: document.getElementById('cfg-hops'),
   cfgHopsVal: document.getElementById('cfg-hops-val'),
+  cfgConcurrency: document.getElementById('cfg-concurrency'),
+  concurrencyLegacyHint: document.getElementById('concurrency-legacy-hint'),
+  btnEnableSharedRules: document.getElementById('btn-enable-shared-rules'),
   telemetryLog: document.getElementById('telemetry-log'),
   btnClearLog: document.getElementById('btn-clear-log'),
   toastStack: document.getElementById('toast-stack'),
@@ -475,6 +492,7 @@ export async function apiFetch(url, options = {}) {
     throw err;
   }
   const ct = res.headers.get('content-type') || '';
+  if (ct === 'application/octet-stream') return res.blob();
   return ct.includes('application/json') ? res.json() : res.text();
 }
 
@@ -524,4 +542,20 @@ export function isAgentInRoom(agentId) {
 export function computePendingAgents() {
   const agents = getRoomAgents();
   return state.pendingTargets.map(id => agents.find(a => a.id === id)).filter(Boolean);
+}
+
+export async function resetAgentNativeContext(agentId, displayName = agentId) {
+  const res = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/reset-context`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  if (res?.state?.nativeSessions) {
+    state.nativeSessions = res.state.nativeSessions;
+  } else if (state.nativeSessions && agentId in state.nativeSessions) {
+    const next = { ...state.nativeSessions };
+    delete next[agentId];
+    state.nativeSessions = next;
+  }
+  toast(`已重置「${displayName}」原生上下文，下轮将开启新线程`);
+  return res;
 }

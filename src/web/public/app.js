@@ -75,6 +75,7 @@ initTimeline({
   openMembersPopover,
   ensureAgentInRoom,
   openTurnSnapshot,
+  openGitPanel: () => openGitPanel('repo'),
 });
 
 initInspector({

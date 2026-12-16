@@ -13,16 +13,49 @@ function escapeHtml(raw) {
     .replace(/'/g, '&#39;');
 }
 
-function renderInline(text) {
-  let out = escapeHtml(text);
+// Plain prose needs a stronger signal than an explicit Markdown destination.
+const fileName = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|css|scss|less|jsonl?|json5|ya?ml|toml|xml|sql|graphql|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|bat|ps1|mdx?|txt|log|diff|patch|csv|tsv|pdf|docx?|xlsx?|pptx?|zip|tar|gz|7z|png|jpe?g|gif|webp|bmp|svg|avif|ico|mp[34]|wav|webm|lock|ini|conf)$/i;
+const locationSuffix = /(?:#L(\d+)(?:C\d+)?(?:-L?(\d+))?|:(\d+)(?::\d+)?)$/i;
 
-  // Extract inline code first so formatting inside backticks isn't touched
-  const inlineCodes = [];
-  out = out.replace(/`([^`\n]+)`/g, (_m, code) => {
-    const idx = inlineCodes.length;
-    inlineCodes.push(`<code class="inline-code">${code}</code>`);
-    return `\u0000CODE${idx}\u0000`;
-  });
+function fileButton(raw, label, explicit = false) {
+  const suffix = locationSuffix.exec(raw);
+  const path = suffix ? raw.slice(0, suffix.index) : raw;
+  if (!path || /^(?:[\\/]{2}|#)|[\x00-\x1f<>"|?*]/.test(path) ||
+      (/^[a-z][\w+.-]*:/i.test(path) && !/^(?:file:\/\/\/|[a-z]:[\\/])/i.test(path))) return null;
+  if (!explicit && (/^(?:\.\w+|node\.js)$/i.test(path) && path !== '.gitignore' ||
+      /^(?:node|pnpm|npm|yarn|git|python3?|cat|cd|type|bash|sh|Get-Content)\s/i.test(path) ||
+      /^(?:~|\$\w+)[\\/]/.test(path))) return null;
+  if (!explicit && !fileName.test(path) && !/^(?:Dockerfile|Makefile|LICENSE|\.gitignore)$/i.test(path) &&
+      !/[\\/][^\\/]+\.[a-z0-9]{1,12}$/i.test(path)) return null;
+  const line = suffix?.[1] || suffix?.[3] || '';
+  const end = suffix?.[2] || line;
+  const safe = escapeHtml(path);
+  return `<button type="button" class="file-ref" data-file-ref="${safe}" data-line="${line}" data-end="${end}" title="在侧边栏打开 ${escapeHtml(raw)}" aria-controls="panel-files">${escapeHtml(label || raw)}</button>`;
+}
+
+function renderInline(text, files) {
+  // Keep generated markup out of the emphasis and mention passes.
+  const parts = [];
+  const hold = html => `\u0000CODE${parts.push(html) - 1}\u0000`;
+  let out = text.replace(/\0/g, '').replace(/!?\[([^[\]\n]*)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)|`([^`\n]+)`/g,
+    (match, label, target, code) => {
+      if (code !== undefined) {
+        const content = files && fileButton(code, code);
+        return hold(`<code class="inline-code">${content || escapeHtml(code)}</code>`);
+      }
+      if (!files) return match;
+      const path = target.trim().replace(/^<(.+)>$/, '$1');
+      return hold(fileButton(path, label.replace(/^`(.+)`$/, '$1'), true) || escapeHtml(match));
+    });
+  if (files) {
+    out = out.replace(/(^|[\s(（【「，。、：；"'*])([^\s\x00`<>"'()（）【】「」，。、：；！？*]+)/gu,
+      (match, prefix, word) => {
+        const raw = word.replace(/[.,;!?]+$/, '');
+        const link = fileButton(raw, raw);
+        return link ? prefix + hold(link) + word.slice(raw.length) : match;
+      });
+  }
+  out = escapeHtml(out);
 
   // Bold & italic
   out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
@@ -32,12 +65,13 @@ function renderInline(text) {
   out = out.replace(/(^|[\s(>])(@[^\s,.:;!?()[\]{}<>，。！？、：；（）【】《》「」『』〈〉]+)/gu, '$1<span class="md-mention">$2</span>');
 
   // Restore inline code
-  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => inlineCodes[Number(i)] ?? '');
+  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => parts[Number(i)] ?? '');
   return out;
 }
 
-export function renderMarkdown(markdown) {
+export function renderMarkdown(markdown, { files = false } = {}) {
   if (!markdown) return '';
+  const inline = text => renderInline(text, files);
   const src = String(markdown).replace(/\r\n/g, '\n');
 
   // 1. Pull out fenced code blocks
@@ -77,7 +111,7 @@ export function renderMarkdown(markdown) {
     const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      html.push(`<h${level}>${renderInline(headingMatch[2])}</h${level}>`);
+      html.push(`<h${level}>${inline(headingMatch[2])}</h${level}>`);
       i += 1;
       continue;
     }
@@ -105,9 +139,9 @@ export function renderMarkdown(markdown) {
         bodyRows.push(parseRow(lines[i] ?? ''));
         i += 1;
       }
-      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInline(h)}</th>`).join('')}</tr></thead>`;
+      const thead = `<thead><tr>${headers.map((h) => `<th>${inline(h)}</th>`).join('')}</tr></thead>`;
       const tbody = `<tbody>${bodyRows
-        .map((row) => `<tr>${row.map((c) => `<td>${renderInline(c)}</td>`).join('')}</tr>`)
+        .map((row) => `<tr>${row.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`)
         .join('')}</tbody>`;
       html.push(`<div class="md-table-wrap"><table>${thead}${tbody}</table></div>`);
       continue;
@@ -120,7 +154,7 @@ export function renderMarkdown(markdown) {
         quoteLines.push((lines[i] ?? '').trim().replace(/^>\s?/, ''));
         i += 1;
       }
-      html.push(`<blockquote>${quoteLines.map((l) => renderInline(l)).join('<br />')}</blockquote>`);
+      html.push(`<blockquote>${quoteLines.map(inline).join('<br />')}</blockquote>`);
       continue;
     }
 
@@ -128,7 +162,7 @@ export function renderMarkdown(markdown) {
     if (/^[-*+]\s+/.test(trimmed)) {
       const items = [];
       while (i < lines.length && /^[-*+]\s+/.test((lines[i] ?? '').trim())) {
-        items.push(`<li>${renderInline((lines[i] ?? '').trim().replace(/^[-*+]\s+/, ''))}</li>`);
+        items.push(`<li>${inline((lines[i] ?? '').trim().replace(/^[-*+]\s+/, ''))}</li>`);
         i += 1;
       }
       html.push(`<ul>${items.join('')}</ul>`);
@@ -139,7 +173,7 @@ export function renderMarkdown(markdown) {
     if (/^\d+[.)]\s+/.test(trimmed)) {
       const items = [];
       while (i < lines.length && /^\d+[.)]\s+/.test((lines[i] ?? '').trim())) {
-        items.push(`<li>${renderInline((lines[i] ?? '').trim().replace(/^\d+[.)]\s+/, ''))}</li>`);
+        items.push(`<li>${inline((lines[i] ?? '').trim().replace(/^\d+[.)]\s+/, ''))}</li>`);
         i += 1;
       }
       html.push(`<ol>${items.join('')}</ol>`);
@@ -155,7 +189,7 @@ export function renderMarkdown(markdown) {
         paraLines.length > 0 &&
         /^(?:#{1,4}\s+\S|[-*+]\s+|\d+[.)]\s+|>|(?:-{3,}|\*{3,})$|\u0000BLOCK\d+\u0000$)/.test(cur);
       if (isBlockBoundary) break;
-      paraLines.push(renderInline(lines[i] ?? ''));
+      paraLines.push(inline(lines[i] ?? ''));
       i += 1;
     }
     if (paraLines.length > 0) {

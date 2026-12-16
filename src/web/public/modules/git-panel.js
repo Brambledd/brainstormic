@@ -14,6 +14,7 @@ import {
   openPushReviewDialog,
   renderCommitReviewDialog,
 } from './git-commit.js';
+import { openMergeWorktreeDialog, openRemoveWorktreeDialog } from './worktrees.js';
 
 let hooks = {
   setRightPanelMode: () => {},
@@ -121,16 +122,17 @@ export function renderGitTopbarButton() {
   }
 }
 
-export async function fetchGitStatus(force = false, { forceRemote = false } = {}) {
+export async function fetchGitStatus(force = false, { forceRemote = false, permissionChanged = false } = {}) {
   renderGitTopbarButton();
-  if (!state.git.supported) {
+  if (!state.git.supported || state.removedWorkspace || (state.executionRootId !== 'primary' && state.executionAvailable === false)) {
     state.git.status = null;
+    state.git.loading = false;
     renderGitPanel();
     return null;
   }
 
   // Coalesce concurrent requests: reuse a matching/stronger in-flight fetch; only force supersedes non-force.
-  if (activeStatusPromise && (!force || activeStatusForce)) {
+  if (!permissionChanged && activeStatusPromise && (!force || activeStatusForce)) {
     if (forceRemote) {
       return activeStatusPromise.then((res) => {
         if (res) void refreshRemote(true);
@@ -388,6 +390,38 @@ function renderRepoTab(s) {
     return;
   }
 
+  if (state.worktree) {
+    const wt = state.worktree;
+    if (!wt.available || state.executionAvailable === false) {
+      hidePush();
+      appendNote(
+        el.gitBannerArea,
+        `${wt.unavailableReason || state.executionUnavailableReason || '独立工作树已清理或不可访问'}（分支 ${wt.branch}；讨论历史与快照仍可查看，主工作区未受影响）。`,
+        'warn',
+      );
+      el.gitFootHint.textContent = '已停止对该工作树的 Git 读取与写入。';
+      el.btnGitPrimary.textContent = '不可操作';
+      el.btnGitPrimary.disabled = true;
+      el.btnGitPrimary.onclick = null;
+      return;
+    }
+    const wtCard = document.createElement('div');
+    wtCard.className = 'git-wt-card';
+    wtCard.innerHTML = `
+      <div class="git-wt-info">
+        <strong>独立工作树</strong>
+        <span>${escapeAttr(wt.branch)} · 基于 ${escapeAttr(wt.baseBranch || 'HEAD')}</span>
+      </div>
+      ${state.worktreesEnabled ? `<div class="git-wt-actions">
+        <button type="button" class="btn-util-act" id="btn-wt-merge">合入主分支</button>
+        <button type="button" class="btn-util-act" id="btn-wt-remove">清理工作树</button>
+      </div>` : ''}
+    `;
+    wtCard.querySelector('#btn-wt-merge')?.addEventListener('click', () => void openMergeWorktreeDialog(wt));
+    wtCard.querySelector('#btn-wt-remove')?.addEventListener('click', () => void openRemoveWorktreeDialog(wt));
+    el.gitBannerArea.appendChild(wtCard);
+  }
+
   if (state.git.error) {
     appendNote(el.gitBannerArea, state.git.error, 'err');
   }
@@ -457,6 +491,12 @@ function renderRepoTab(s) {
 
   if (state.git.staleNotice) {
     appendNote(el.gitBannerArea, state.git.staleNotice, 'warn');
+  }
+
+  const peerWriters = (state.concurrency?.activeWriters || []).filter((w) => w.sessionId !== state.sessionId);
+  if (peerWriters.length > 0) {
+    const names = peerWriters.map((w) => `${w.sessionTitle || '其他讨论室'} (${w.agentName})`).join('、');
+    appendNote(el.gitBannerArea, `当前目录另有并行可写任务（${names}），下方展示共享目录实时变更。`, 'warn');
   }
 
   if (!s) {

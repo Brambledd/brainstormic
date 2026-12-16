@@ -607,9 +607,14 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     await json(url+'/api/stop','POST',{});
   });
 
-  it('switching rooms with a steer pending never lets two write-mode turns overlap', async () => {
+  it('switching rooms with a steer pending never lets two write-mode turns overlap in serial mode', async () => {
     const claude = new SlowCliAdapter(180);
-    const config: BrainstormConfig = { ...testConfig(), permissionMode: 'full', allowEdit: true };
+    const config: BrainstormConfig = {
+      ...testConfig(),
+      permissionMode: 'full',
+      allowEdit: true,
+      workspaceConcurrency: 'serial',
+    };
     const { url } = await open(newDir(), config, testAdapters(claude));
     const post = (path: string, body?: unknown) => json(`${url}/api/${path}`, 'POST', body);
 
@@ -626,9 +631,14 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     expect(claude.peak).toBe(1);
   });
 
-  it('stops a waiting writer without interrupting the other session or starting it later', async () => {
+  it('stops a waiting writer in serial mode without interrupting the other session or starting it later', async () => {
     const claude = new StubbornAdapter();
-    const config: BrainstormConfig = { ...testConfig(), permissionMode: 'full', allowEdit: true };
+    const config: BrainstormConfig = {
+      ...testConfig(),
+      permissionMode: 'full',
+      allowEdit: true,
+      workspaceConcurrency: 'serial',
+    };
     const { url } = await open(newDir(), config, testAdapters(claude));
     const first = await currentSession(url);
     await json(url + '/api/message', 'POST', { text: '@claude first' });
@@ -649,6 +659,34 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     await json(url + '/api/sessions/' + first + '/load', 'POST');
     await waitIdle(url);
     expect(claude.invocations).toBe(1);
+  });
+
+  it('allows two rooms in shared mode to execute writable turns concurrently without waitingForWorkspace', async () => {
+    const claude = new SlowCliAdapter(260);
+    const config: BrainstormConfig = {
+      ...testConfig(),
+      permissionMode: 'full',
+      allowEdit: true,
+      workspaceConcurrency: 'shared',
+    };
+    const { url } = await open(newDir(), config, testAdapters(claude));
+    const first = await currentSession(url);
+    await json(url + '/api/message', 'POST', { text: '@claude first' });
+    await json(url + '/api/sessions/new', 'POST');
+    const second = await currentSession(url);
+    await json(url + '/api/message', 'POST', { text: '@claude second' });
+
+    const snapSecond = await (await fetch(url + '/api/state')).json();
+    expect(snapSecond).toMatchObject({
+      sessionId: second,
+      isBusy: true,
+      waitingForWorkspace: false,
+    });
+    await waitIdle(url);
+    await json(url + '/api/sessions/' + first + '/load', 'POST');
+    await waitIdle(url);
+    expect(claude.started.sort()).toEqual(['@claude first', '@claude second']);
+    expect(claude.peak).toBe(2);
   });
 
   it('deletes a live background session without redirecting the foreground or recreating the journal', async () => {

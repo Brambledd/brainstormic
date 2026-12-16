@@ -273,7 +273,7 @@ describe('Concurrent live collaboration: side-chat, live progress snapshot, writ
         },
       };
 
-      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true });
+      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true, workspaceConcurrency: 'serial' });
       cfg.agents = cfg.agents.filter((a) => a.id === 'claude' || a.id === 'codex');
 
       const room = new BrainstormRoom({
@@ -536,7 +536,7 @@ describe('Live 1.1: single-agent mutex, adapter read-only capability, and permis
         },
       };
 
-      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true });
+      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true, workspaceConcurrency: 'serial' });
       cfg.agents = cfg.agents.filter((a) => a.id === 'claude' || a.id === 'codex');
 
       const room = new BrainstormRoom({
@@ -688,7 +688,7 @@ describe('Live 1.1: single-agent mutex, adapter read-only capability, and permis
         },
       };
 
-      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true });
+      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true, workspaceConcurrency: 'serial' });
       cfg.agents = [
         cfg.agents.find((a) => a.id === 'claude')!,
         {
@@ -763,7 +763,7 @@ describe('Live 1.1: single-agent mutex, adapter read-only capability, and permis
         },
       };
 
-      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true });
+      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true, workspaceConcurrency: 'serial' });
       cfg.agents = cfg.agents.filter((a) => a.id === 'claude' || a.id === 'codex');
 
       const room = new BrainstormRoom({
@@ -877,7 +877,7 @@ describe('Live 1.1: single-agent mutex, adapter read-only capability, and permis
         },
       };
 
-      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true });
+      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true, workspaceConcurrency: 'serial' });
       cfg.agents = cfg.agents.filter((a) => a.id === 'claude' || a.id === 'codex');
 
       const room = new BrainstormRoom({
@@ -986,7 +986,7 @@ describe('Roundtable concurrent aside collaboration & inbox relay', () => {
         },
       };
 
-      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true });
+      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true, workspaceConcurrency: 'serial' });
       cfg.agents = cfg.agents.filter((a) => a.id === 'claude' || a.id === 'codex' || a.id === 'gemini');
 
       const room = new BrainstormRoom({
@@ -1116,7 +1116,7 @@ describe('Roundtable concurrent aside collaboration & inbox relay', () => {
         },
       };
 
-      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true });
+      const cfg = makeConfig({ permissionMode: 'full', allowEdit: true, workspaceConcurrency: 'serial' });
       cfg.agents = cfg.agents.filter((a) => a.id === 'claude' || a.id === 'codex');
       const room = new BrainstormRoom({
         config: cfg,

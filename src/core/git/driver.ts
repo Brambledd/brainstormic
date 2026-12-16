@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { killProcessTree, locateCommandPath } from '../../adapters/process.js';
 
 export interface GitRunOptions {
@@ -71,6 +72,7 @@ export class GitDriver {
   private readonly readTimeoutMs: number;
   private readonly writeTimeoutMs: number;
   private readonly gitExecutableOverride?: string;
+  private resolvedGit?: { key: string; path: string };
   private readonly baseEnv?: Readonly<Record<string, string>>;
   private readonly activeChildren = new Set<ChildProcess>();
   private readonly activePromises = new Set<Promise<void>>();
@@ -90,7 +92,12 @@ export class GitDriver {
 
   private resolveExecutable(): string | null {
     if (this.gitExecutableOverride) return this.gitExecutableOverride;
-    return locateCommandPath('git');
+    // where.exe/which is synchronous. Cache only a successful lookup, never Git state.
+    const key = [process.cwd(), process.env.PATH, process.env.PATHEXT].join('\0');
+    if (this.resolvedGit?.key === key && existsSync(this.resolvedGit.path)) return this.resolvedGit.path;
+    const path = locateCommandPath('git');
+    this.resolvedGit = path ? { key, path } : undefined;
+    return path;
   }
 
   async checkInstalled(): Promise<{ readonly installed: boolean; readonly version?: string; readonly error?: string }> {
@@ -266,6 +273,8 @@ export class GitDriver {
 
       child.once('error', (err) => {
         const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        // Invalidate for the next request. Never replay a possibly mutating operation.
+        if (this.resolvedGit?.path === executable) this.resolvedGit = undefined;
         if (code) spawnErrorCode = code;
         if (stderrLen === 0) {
           const msg = Buffer.from(err instanceof Error ? err.message : String(err), 'utf-8');

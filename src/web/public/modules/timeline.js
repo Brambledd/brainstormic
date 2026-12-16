@@ -1,4 +1,5 @@
 import { renderMarkdown } from '../markdown.js';
+import { registerFileReferences, resetFilePreview } from './file-preview.js';
 import { minimap } from './minimap.js';
 import { scrollController } from './scroll-controller.js';
 import {
@@ -15,10 +16,12 @@ import {
   getRoomAgents,
   isAgentInRoom,
   PERM_META,
+  resetAgentNativeContext,
   state,
   toast,
 } from './state.js';
 import { resolveAgentDisplayName, resolveAgentHandle, resolveAgentVisual } from './visuals.js';
+import { openForkFromWorktreeDialog } from './worktrees.js';
 
 let hooks = {
   setComposerMode: () => {},
@@ -29,7 +32,212 @@ let hooks = {
   openMembersPopover: () => {},
   ensureAgentInRoom: async () => false,
   openTurnSnapshot: () => {},
+  openGitPanel: () => {},
 };
+
+let concurrencyClock = null;
+let lastConcurrencyStripKey = '';
+
+function formatDurationCompact(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec} 秒`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? `${min} 分 ${rem} 秒` : `${min} 分`;
+}
+
+function syncConcurrencyClock() {
+  const needClock = Boolean(
+    state.waitingForWorkspace ||
+      (state.concurrency?.activeWriters || []).some((w) => w.sessionId !== state.sessionId),
+  );
+  if (needClock && concurrencyClock === null) {
+    concurrencyClock = setInterval(() => {
+      renderHeaderAndConsole();
+      el.concurrencyStrip?.querySelectorAll('[data-since-ts]').forEach((node) => {
+        const ts = Number(node.dataset.sinceTs);
+        if (Number.isFinite(ts) && ts > 0) {
+          node.textContent = formatDurationCompact(Date.now() - ts);
+        }
+      });
+    }, 1000);
+  } else if (!needClock && concurrencyClock !== null) {
+    clearInterval(concurrencyClock);
+    concurrencyClock = null;
+  }
+}
+
+export function renderConcurrencyStrip() {
+  if (!el.concurrencyStrip) return;
+  const activePeers = (state.concurrency?.activeWriters || []).filter((w) => w.sessionId !== state.sessionId);
+  const waiting = Boolean(state.waitingForWorkspace);
+  const wInfo = state.waitingInfo;
+
+  if (!waiting && activePeers.length === 0) {
+    state.concurrencyExpanded = false;
+    lastConcurrencyStripKey = '';
+    el.concurrencyStrip.classList.add('hidden');
+    el.concurrencyStrip.innerHTML = '';
+    syncConcurrencyClock();
+    return;
+  }
+
+  const showEnablePrompt = Boolean(
+    waiting &&
+      !state.workspaceConcurrencyExplicit &&
+      state.workspaceConcurrency === 'serial' &&
+      !state.concurrencyPromptDismissed,
+  );
+  const stripKey = JSON.stringify({
+    waiting,
+    blockerSessionId: wInfo?.blockerSessionId || '',
+    blockerAgentName: wInfo?.blockerAgentName || '',
+    blockerSessionTitle: wInfo?.blockerSessionTitle || '',
+    queuedAt: Number(wInfo?.queuedAt || 0),
+    showEnablePrompt,
+    expanded: Boolean(state.concurrencyExpanded),
+    peers: activePeers.map((w) => [w.sessionId, w.agentName, w.sessionTitle || '', w.startedAt]),
+  });
+  if (stripKey === lastConcurrencyStripKey && !el.concurrencyStrip.classList.contains('hidden')) {
+    el.concurrencyStrip.querySelectorAll('[data-since-ts]').forEach((node) => {
+      const ts = Number(node.dataset.sinceTs);
+      if (Number.isFinite(ts) && ts > 0) {
+        node.textContent = formatDurationCompact(Date.now() - ts);
+      }
+    });
+    syncConcurrencyClock();
+    return;
+  }
+  lastConcurrencyStripKey = stripKey;
+
+  const parts = [];
+  if (waiting) {
+    const blockerLabel = wInfo?.blockerAgentName || '其他讨论室';
+    const sinceTs = Number(wInfo?.queuedAt || 0);
+    const elapsedHtml = sinceTs > 0
+      ? ` · 已等待 <span data-since-ts="${sinceTs}">${formatDurationCompact(Date.now() - sinceTs)}</span>`
+      : '';
+    const jumpBtn =
+      wInfo?.blockerSessionId && wInfo.blockerSessionId !== state.sessionId
+        ? `<button type="button" class="btn-util-act" data-conc-jump="${escapeAttr(wInfo.blockerSessionId)}">查看持锁室</button>`
+        : '';
+    const enableSharedBtn =
+      !state.workspaceConcurrencyExplicit &&
+      state.workspaceConcurrency === 'serial' &&
+      !state.concurrencyPromptDismissed
+        ? `<button type="button" class="btn-util-act" data-conc-enable-shared="1">启用共享并行</button><button type="button" class="mini-link" data-conc-dismiss="1" title="暂不提示">×</button>`
+        : '';
+    parts.push(`
+      <div class="conc-row conc-row-waiting">
+        <span class="conc-msg">⏳ 等待 <strong>${escapeAttr(blockerLabel)}</strong>${wInfo?.blockerSessionTitle ? `（${escapeAttr(wInfo.blockerSessionTitle)}）` : ''} 释放写锁${elapsedHtml}</span>
+        <div class="conc-actions">
+          ${jumpBtn}
+          <button type="button" class="btn-util-act" data-conc-cancel-wait="1">取消等待</button>
+          ${enableSharedBtn}
+        </div>
+      </div>
+    `);
+  }
+
+  if (activePeers.length > 0) {
+    const distinctRooms = new Map();
+    for (const w of activePeers) {
+      if (!distinctRooms.has(w.sessionId)) {
+        distinctRooms.set(w.sessionId, []);
+      }
+      distinctRooms.get(w.sessionId).push(w);
+    }
+    const expanded = Boolean(state.concurrencyExpanded);
+    const listHtml = expanded
+      ? `<div class="conc-peer-list" role="region" aria-label="同目录并行讨论室">
+          ${[...distinctRooms.entries()]
+            .map(([sid, writers]) => {
+              const title = writers[0]?.sessionTitle || `讨论室 ${sid.slice(-6)}`;
+              const agentsLabel = writers.map((w) => w.agentName).join('、');
+              const sinceTs = writers[0]?.startedAt || 0;
+              return `
+                <div class="conc-peer-item">
+                  <span class="conc-peer-title">${escapeAttr(title)}</span>
+                  <span class="conc-peer-meta">${escapeAttr(agentsLabel)}${sinceTs ? ` · <span data-since-ts="${sinceTs}">${formatDurationCompact(Date.now() - sinceTs)}</span>` : ''}</span>
+                  <button type="button" class="btn-util-act" data-conc-jump="${escapeAttr(sid)}">前往</button>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>`
+      : '';
+    parts.push(`
+      <div class="conc-row conc-row-peers">
+        <span class="conc-msg">同目录另有 <strong>${distinctRooms.size}</strong> 室可写</span>
+        <div class="conc-actions">
+          <button type="button" class="btn-util-act" data-conc-toggle="1" aria-expanded="${expanded ? 'true' : 'false'}">${expanded ? '收起列表 ▴' : '查看并行室 ▾'}</button>
+        </div>
+      </div>
+      ${listHtml}
+    `);
+  }
+
+  el.concurrencyStrip.innerHTML = parts.join('');
+  el.concurrencyStrip.classList.remove('hidden');
+
+  el.concurrencyStrip.querySelector('[data-conc-toggle]')?.addEventListener('click', () => {
+    state.concurrencyExpanded = !state.concurrencyExpanded;
+    renderConcurrencyStrip();
+  });
+
+  el.concurrencyStrip.querySelectorAll('[data-conc-jump]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetSid = btn.getAttribute('data-conc-jump');
+      if (!targetSid) return;
+      try {
+        await apiFetch(`/api/sessions/${encodeURIComponent(targetSid)}/load`, {
+          method: 'POST',
+          body: JSON.stringify(state.workspaceId ? { workspaceId: state.workspaceId } : {}),
+        });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  el.concurrencyStrip.querySelector('[data-conc-cancel-wait]')?.addEventListener('click', async () => {
+    try {
+      await apiFetch('/api/stop', { method: 'POST', body: JSON.stringify({}) });
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  el.concurrencyStrip.querySelector('[data-conc-enable-shared]')?.addEventListener('click', async () => {
+    if (
+      !window.confirm(
+        '开启「共享并行」后，同一工作区下的不同讨论室可以同时执行并直接读写同一个目录，可能互相覆盖改动。\n\n并行重叠期间的回合将自动禁用单独回滚。确定要开启吗？',
+      )
+    ) {
+      return;
+    }
+    try {
+      await apiFetch('/api/config', {
+        method: 'PATCH',
+        body: JSON.stringify({ workspaceConcurrency: 'shared' }),
+      });
+      state.workspaceConcurrency = 'shared';
+      state.workspaceConcurrencyExplicit = true;
+      renderConcurrencyStrip();
+      hooks.renderNodesAndInspector();
+      toast('已开启共享并行');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  el.concurrencyStrip.querySelector('[data-conc-dismiss]')?.addEventListener('click', () => {
+    state.concurrencyPromptDismissed = true;
+    renderConcurrencyStrip();
+  });
+
+  syncConcurrencyClock();
+}
 
 export function initTimeline(callbacks) {
   hooks = { ...hooks, ...callbacks };
@@ -77,15 +285,29 @@ export function renderHeaderAndConsole() {
       el.btnCopySessionId.classList.add('hidden');
     }
   }
-  el.cwdDisplay.textContent = getActiveWorkspaceLabel(state.cwd);
-  el.cwdDisplay.title = state.cwd;
+  if (state.worktree) {
+    el.cwdDisplay.textContent = `${state.worktree.branch} (${state.worktree.available ? '独立工作树' : '已移除·只读'})`;
+    el.cwdDisplay.title = state.worktree.rootPath || state.cwd;
+  } else {
+    el.cwdDisplay.textContent = getActiveWorkspaceLabel(state.cwd);
+    el.cwdDisplay.title = state.cwd;
+  }
 
   const busy = state.isBusy || state.activeTurns.size > 0;
-  el.stateLabel.textContent = state.waitingForWorkspace ? '等待工作区写入' : busy
-    ? state.activeTurns.size > 1
-      ? `并行 ×${state.activeTurns.size}`
-      : '思考中'
-    : '就绪';
+  if (state.executionRootId !== 'primary' && state.executionAvailable === false) {
+    el.stateLabel.textContent = '工作树不可用 · 只读历史';
+  } else if (state.waitingForWorkspace) {
+    const blocker = state.waitingInfo?.blockerAgentName;
+    const queuedAt = Number(state.waitingInfo?.queuedAt || 0);
+    const elapsed = queuedAt > 0 ? ` · ${formatDurationCompact(Date.now() - queuedAt)}` : '';
+    el.stateLabel.textContent = blocker ? `等待 ${blocker} 释放写锁${elapsed}` : '等待工作区写入';
+  } else {
+    el.stateLabel.textContent = busy
+      ? state.activeTurns.size > 1
+        ? `并行 ×${state.activeTurns.size}`
+        : '思考中'
+      : '就绪';
+  }
 
   const tok = state.totalTokens || 0;
   el.tokenLabel.textContent = formatTokenCount(tok);
@@ -202,7 +424,10 @@ export async function triggerCheckpointRollback(turnId) {
       body: JSON.stringify({ force: false }),
     });
   } catch (err) {
-    if (err.status === 409 || err.message.includes('冲突') || err.message.includes('409')) {
+    const isFileConflict =
+      err.data?.code === 'CHECKPOINT_CONFLICT' ||
+      (Array.isArray(err.data?.conflicts) && err.data.conflicts.length > 0);
+    if (isFileConflict) {
       if (window.confirm(`${err.message}\n\n是否强制覆盖当前磁盘改动并执行回滚？（回滚前会自动生成保护快照）`)) {
         try {
           await apiFetch(`/api/checkpoints/${encodeURIComponent(turnId)}/rollback`, {
@@ -255,12 +480,13 @@ function renderDiffPanelHtml(report) {
 function buildVerifyCardElement(msg) {
   const report = msg.meta?.verification || {};
   const card = document.createElement('div');
-  card.className = `verify-card ${report.ok ? 'verify-ok' : 'verify-fail'}${report.stale ? ' verify-stale' : ''}`;
+  const hadConcurrent = Boolean(report.hadConcurrentWriters);
+  card.className = `verify-card ${report.ok ? 'verify-ok' : 'verify-fail'}${report.stale ? ' verify-stale' : ''}${hadConcurrent ? ' verify-concurrent' : ''}`;
   card.dataset.msgSeq = String(msg.seq);
   card.dataset.msgId = msg.id;
   card.dataset.senderId = 'system';
 
-  const statusTag = report.timedOut ? 'TIMEOUT' : report.ok ? 'PASS' : 'FAIL';
+  const statusTag = report.timedOut ? 'TIMEOUT' : report.ok ? (hadConcurrent ? 'PASS (并发)' : 'PASS') : 'FAIL';
   const durationLabel = typeof report.durationMs === 'number' ? `${(report.durationMs / 1000).toFixed(2)}s` : '';
   const exitLabel = report.exitCode === null || report.exitCode === undefined ? '' : `exit ${report.exitCode}`;
   const metaParts = [durationLabel, exitLabel, `#${String(msg.seq).padStart(3, '0')}`].filter(Boolean).join(' · ');
@@ -277,8 +503,11 @@ function buildVerifyCardElement(msg) {
       }
     }
   }
+  const fixTargetAttr = fixTargetMsg?.meta?.workspaceChanges?.attribution;
+  const fixTargetUnattributable = fixTargetAttr === 'shared' || fixTargetAttr === 'unknown';
   const canRollback =
     !report.ok &&
+    !fixTargetUnattributable &&
     fixTargetMsg?.meta?.turnId &&
     Number(fixTargetMsg?.meta?.workspaceChanges?.changedFiles || 0) > 0;
 
@@ -303,6 +532,7 @@ function buildVerifyCardElement(msg) {
         <span class="verify-status-pill">${statusTag}</span>
         <span class="verify-title">${escapeAttr(report.name || '客观验证')}</span>
         <code class="verify-cmd">${escapeAttr(report.command || '')}</code>
+        ${hadConcurrent ? '<span class="verify-concurrent-badge" title="验证期间工作目录存在其他并行可写任务，结果仅供参考">验证时目录有并行任务</span>' : ''}
         <span class="verify-stale-badge ${report.stale ? '' : 'hidden'}" data-verify-stale="1" title="${escapeAttr(report.staleReason || '后续发生了工作区改动')}">STALE · 已过期</span>
       </div>
       <div class="verify-meta">${escapeAttr(metaParts)}</div>
@@ -525,7 +755,8 @@ export function appendMessageCard(msg, scroll = true) {
       : '';
   const wsChanges = msg.meta?.workspaceChanges;
   const checkpointTurnId = msg.meta?.turnId || wsChanges?.checkpointId;
-  const hasWorkspaceDelta = Boolean(wsChanges && Number(wsChanges.changedFiles || 0) > 0 && checkpointTurnId);
+  const isUnattributable = Boolean(wsChanges && (wsChanges.attribution === 'shared' || wsChanges.attribution === 'unknown'));
+  const hasWorkspaceDelta = Boolean(wsChanges && Number(wsChanges.changedFiles || 0) > 0 && checkpointTurnId && !isUnattributable);
   const deltaCardHtml = hasWorkspaceDelta
     ? `<button type="button" class="turn-delta-card" data-turn-delta="1" title="查看本轮文件改动快照（新增 ${wsChanges.added?.length || 0} / 修改 ${wsChanges.modified?.length || 0} / 删除 ${wsChanges.deleted?.length || 0}）">
         <svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg>
@@ -533,7 +764,16 @@ export function appendMessageCard(msg, scroll = true) {
         <span class="turn-delta-counts"><span class="git-add">+${wsChanges.insertions || 0}</span><span class="git-del">−${wsChanges.deletions || 0}</span></span>
         <span class="turn-delta-go">查看差异 ›</span>
       </button>`
-    : '';
+    : isUnattributable
+      ? `<div class="turn-delta-unattributable" data-turn-unattributable="1">
+          <span class="turn-delta-unattr-text">${escapeAttr(
+            wsChanges.attribution === 'shared'
+              ? '执行期间有其他讨论室可写，无法单独回滚'
+              : '回合未正常收尾，改动归属未确认，无法单独回滚',
+          )}</span>
+          <button type="button" class="btn-util-act" data-open-workspace-git="1">查看工作区变更</button>
+        </div>`
+      : '';
 
   const durationMs = msg.meta?.durationMs;
   const usage = msg.meta?.usage;
@@ -615,8 +855,7 @@ export function appendMessageCard(msg, scroll = true) {
       ? `
         <div class="msg-hover-bar">
           ${isIncompleteTurn && senderExistsGlobally ? `<button type="button" class="hover-act hover-act-retry" data-hover="retry">▶ 让 ${escapeAttr(visual.name)} 继续 / 重试</button>` : ''}
-          <button type="button" class="hover-act" data-hover="challenge">让队友反驳</button>
-          <button type="button" class="hover-act" data-hover="followup">追问</button>
+          <button type="button" class="hover-act" data-hover="quote">引用</button>
           <button type="button" class="hover-act" data-hover="pin">钉为约束</button>
           ${forkBtnHtml}
           ${hasWorkspaceDelta ? '<button type="button" class="hover-act" data-hover="diff">Diff</button><button type="button" class="hover-act" data-hover="rollback" title="安全回滚此回合改动">↩ 回滚</button>' : ''}
@@ -647,12 +886,13 @@ export function appendMessageCard(msg, scroll = true) {
     </div>
     ${quoteHtml}
     ${processHtml}
-    <div class="md-body">${renderMarkdown(msg.content)}</div>
+    <div class="md-body">${renderMarkdown(msg.content, { files: msg.role === 'agent' })}</div>
     ${deltaCardHtml}
     ${isLongCard ? '<button type="button" class="msg-expand-footer hidden">展开完整内容 ▾</button>' : ''}
     ${hoverBarHtml}
   `;
 
+  if (msg.role === 'agent') registerFileReferences(card, msg.id);
   const collapseBtn = card.querySelector('.msg-collapse-btn');
   const expandFooter = card.querySelector('.msg-expand-footer');
   const toggleCollapse = () => {
@@ -682,6 +922,10 @@ export function appendMessageCard(msg, scroll = true) {
 
   card.querySelector('[data-hover="fork"]')?.addEventListener('click', async () => {
     if (!state.sessionId) return;
+    if (state.executionRootId && state.executionRootId !== 'primary' && state.worktreesEnabled) {
+      void openForkFromWorktreeDialog(msg.seq);
+      return;
+    }
     try {
       await apiFetch(`/api/sessions/${encodeURIComponent(state.sessionId)}/fork`, {
         method: 'POST',
@@ -696,83 +940,17 @@ export function appendMessageCard(msg, scroll = true) {
   const hoverBar = card.querySelector('.msg-hover-bar');
   if (msg.role === 'agent') {
     let tracePanel = null;
-    let challengeMenu = null;
 
-    const closeChallengeMenu = () => {
-      if (challengeMenu) {
-        challengeMenu.remove();
-        challengeMenu = null;
-        card.classList.remove('menu-open');
-      }
-    };
-
-    const buildQuotePayload = () => {
-      const v = resolveAgentVisual(msg.senderId, { senderName: msg.senderName });
-      const excerpt = msg.content.replace(/\s+/g, ' ').trim().slice(0, 120);
-      return {
+    hoverBar?.querySelector('[data-hover="quote"]')?.addEventListener('click', () => {
+      const sender = resolveAgentVisual(msg.senderId, { senderName: msg.senderName });
+      hooks.setComposerQuote({
         seq: msg.seq,
         senderId: msg.senderId,
-        senderName: v.name,
-        color: v.color,
-        excerpt,
-      };
-    };
-
-    hoverBar?.querySelector('[data-hover="challenge"]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (challengeMenu) {
-        closeChallengeMenu();
-        return;
-      }
-      const others = getRoomAgents().filter((a) => a.id !== msg.senderId);
-      if (others.length === 0) {
-        toast('当前讨论室没有其他成员可反驳', 'error');
-        return;
-      }
-      challengeMenu = document.createElement('div');
-      challengeMenu.className = 'challenge-menu';
-      for (const peer of others) {
-        const peerVisual = resolveAgentVisual(peer.id);
-        const handle = peer.aliases?.[0] || `@${peer.id}`;
-        const optBtn = document.createElement('button');
-        optBtn.type = 'button';
-        optBtn.className = 'challenge-opt';
-        optBtn.innerHTML = `<span class="led led-green" style="background:${peerVisual.color}"></span><span>请 ${escapeAttr(peerVisual.name)} (${escapeAttr(handle)}) 反驳</span>`;
-        optBtn.addEventListener('click', () => {
-          closeChallengeMenu();
-          hooks.setComposerMode('free');
-          hooks.setComposerQuote(buildQuotePayload());
-          if (!el.msgInput.value.trim()) {
-            hooks.insertIntoComposer(`${handle} 请针对以上观点提出反例、盲区或不同判断：`);
-          } else {
-            hooks.insertIntoComposer(handle);
-          }
-        });
-        challengeMenu.appendChild(optBtn);
-      }
-      hoverBar.appendChild(challengeMenu);
-      card.classList.add('menu-open');
-      const onceClose = () => {
-        closeChallengeMenu();
-        document.removeEventListener('click', onceClose);
-      };
-      setTimeout(() => document.addEventListener('click', onceClose), 0);
-    });
-
-    hoverBar?.querySelector('[data-hover="followup"]')?.addEventListener('click', async () => {
-      const targetAgent = (state.config?.agents || []).find((a) => a.id === msg.senderId);
-      if (!targetAgent) {
-        toast('该智能体已从全局配置中删除，无法继续追问', 'error');
-        return;
-      }
-      if (!isAgentInRoom(msg.senderId)) {
-        const added = await hooks.ensureAgentInRoom(msg.senderId);
-        if (!added) return;
-      }
-      const handle = targetAgent.aliases?.[0] || `@${msg.senderId}`;
+        senderName: sender.name,
+        color: sender.color,
+        excerpt: msg.content.replace(/\s+/g, ' ').trim().slice(0, 120),
+      });
       hooks.setComposerMode('free');
-      hooks.setComposerQuote(buildQuotePayload());
-      hooks.insertIntoComposer(handle);
     });
 
     hoverBar?.querySelector('[data-hover="pin"]')?.addEventListener('click', async () => {
@@ -835,8 +1013,10 @@ export function appendMessageCard(msg, scroll = true) {
         cfgPerm && cfgPerm !== effPerm
           ? `${effPerm} (room: ${cfgPerm} · 只读参谋)`
           : diag.hasWriteLease
-            ? `${effPerm} [写锁]`
-            : effPerm;
+            ? `${effPerm} [工作区写锁]`
+            : diag.writeScope === 'room'
+              ? `${effPerm} [${diag.attribution === 'shared' ? '并行共享·不可回滚' : diag.attribution === 'unknown' ? '归属未知·不可回滚' : '本室可写'}]`
+              : effPerm;
       const lines = [
         `CMD   : ${diag.command} ${(diag.args || []).join(' ')}`,
         `PERM  : ${permLabel} | EXIT: ${diag.exitCode ?? 'n/a'} | ${typeof diag.ttftMs === 'number' ? `TTFT: ${diag.ttftMs}ms | ` : ''}TIME: ${diag.durationMs}ms`,
@@ -846,15 +1026,16 @@ export function appendMessageCard(msg, scroll = true) {
               `进程  : 首次启动 ${ms(t.spawnMs)} · 首事件 ${ms(t.firstEventMs)} · 首次活动 ${ms(t.firstActivityMs)}`,
               `进度  : 首工具 ${ms(t.firstToolMs)} · 首正文 ${ms(t.firstTextMs)} · 最长无活动 ${ms(t.longestGapMs)}`,
               `工具  : ${t.toolCount} 次 · 已配对 ${t.timedTools} 次 · 已知区间去重耗时 ${ms(t.toolWallMs)}`,
+              ...(t.tools || []).map(g => `  ${g.name} × ${g.calls} · ${g.timed ? `已配对 ${g.timed} 次，累计 ${ms(g.sumMs)}` : '无结束时间'}`),
             ]
           : []),
         ...(ps
           ? [
-              `PROMPT: ${ps.scenario} | mode=${ps.contextMode} | session=${ps.sessionState}${ps.sessionIdPreview ? ` (${ps.sessionIdPreview})` : ''}`,
-              `WINDOW: ${ps.promptChars}/${ps.budgetChars} chars | msgs=${ps.includedMessages}/${ps.candidateMessages} (total ${ps.totalMessages}, drop ${ps.droppedMessages}, trunc ${ps.truncatedMessages}) | brief=${ps.hasPinnedBrief ? 'yes' : 'no'}`,
+              `PROMPT: ${ps.scenario} | mode=${ps.contextMode} | session=${ps.sessionState}${ps.sessionIdPreview ? ` (${ps.sessionIdPreview})` : ''}${ps.staticAction ? ` | static=${ps.staticAction}${ps.staticReason ? `(${ps.staticReason})` : ''}` : ''}`,
+              `WINDOW: ${ps.promptChars}/${ps.budgetChars} chars | msgs=${ps.includedMessages}/${ps.candidateMessages} (total ${ps.totalMessages}, drop ${ps.droppedMessages}, trunc ${ps.truncatedMessages}) | brief=${ps.hasPinnedBrief ? `yes(${ps.pinnedBriefChars ?? '?'})` : 'no'}${typeof ps.savedChars === 'number' ? ` | saved=${ps.savedChars}` : ''}${ps.attemptCount && ps.attemptCount > 1 ? ` | attempts=${ps.attemptCount} total=${ps.totalPromptChars}` : ''}`,
             ]
           : []),
-        ...(diag.toolsUsed?.length ? [`TOOLS : ${diag.toolsUsed.join(', ')}`] : []),
+        ...(!t?.tools?.length && diag.toolsUsed?.length ? [`TOOLS : ${diag.toolsUsed.join(', ')}`] : []),
         ...(msg.meta?.process?.steps || [])
           .filter((s) => s.offsetMs != null)
           .map((s) => `  +${ms(s.offsetMs)}  ${s.name}`),
@@ -885,6 +1066,14 @@ export function appendMessageCard(msg, scroll = true) {
 
     hoverBar?.querySelector('[data-hover="rollback"]')?.addEventListener('click', () => {
       void triggerCheckpointRollback(checkpointTurnId);
+    });
+  } else if (isUnattributable) {
+    card.querySelector('[data-open-workspace-git]')?.addEventListener('click', () => {
+      if (!state.git.supported) {
+        toast('当前服务未启用 Git 审查能力', 'error');
+        return;
+      }
+      hooks.openGitPanel();
     });
   }
 
@@ -963,6 +1152,7 @@ export function appendVoteCard(result) {
 }
 
 export function renderTimelineFull() {
+  resetFilePreview();
   el.timeline.innerHTML = '';
   state.renderedMessageIds.clear();
   state.lastRenderedPhase = null;
@@ -1255,6 +1445,9 @@ export function renderLiveBay() {
       if (turn.hasWriteLease) {
         entry.leaseTag.textContent = '写锁';
         entry.leaseTag.className = 'live-lease-tag lease-write';
+      } else if (turn.writeScope === 'room') {
+        entry.leaseTag.textContent = turn.overlapped ? '并行共享 · 禁回滚' : '本室可写';
+        entry.leaseTag.className = `live-lease-tag ${turn.overlapped ? 'lease-shared' : 'lease-room'}`;
       } else if (roomWritable && turn.effectivePermissionMode === 'read-only') {
         entry.leaseTag.textContent = '只读参谋';
         entry.leaseTag.className = 'live-lease-tag lease-ro';
@@ -1466,6 +1659,8 @@ export function hydrateActiveTurns(snapshotTurns) {
       tool: t.tool || '',
       effectivePermissionMode: t.effectivePermissionMode || '',
       hasWriteLease: Boolean(t.hasWriteLease),
+      writeScope: t.writeScope || (t.hasWriteLease ? 'workspace' : 'none'),
+      overlapped: Boolean(t.overlapped),
       pendingInboxCount: t.pendingInboxCount || 0,
       deliveredInboxCount: t.deliveredInboxCount || 0,
       hookSupported: Boolean(t.hookSupported),
@@ -1492,6 +1687,8 @@ export function ensureActiveTurn(agentId, agentName) {
       tool: '',
       effectivePermissionMode: '',
       hasWriteLease: false,
+      writeScope: 'none',
+      overlapped: false,
       pendingInboxCount: 0,
       deliveredInboxCount: 0,
       hookSupported: false,
@@ -1543,6 +1740,7 @@ export function renderTokenPopover() {
       const subParts = [];
       if (r.hasUsage) {
         subParts.push(`IN ${formatTokenCount(r.inputTokens)}`);
+        if ((r.cachedInputTokens || 0) > 0) subParts.push(`CACHE ${formatTokenCount(r.cachedInputTokens)}`);
         subParts.push(`OUT ${formatTokenCount(r.outputTokens)}`);
         if (r.thinkingTokens > 0) subParts.push(`THINK ${formatTokenCount(r.thinkingTokens)}`);
       } else {
@@ -1550,9 +1748,13 @@ export function renderTokenPopover() {
       }
       const durText = r.durationMs > 0 ? `${(r.durationMs / 1000).toFixed(1)}s` : '';
       const ttftText = typeof r.avgTtftMs === 'number' ? `首段思考或正文 ${(r.avgTtftMs / 1000).toFixed(2)}s` : '';
+      const nativeInfo = state.nativeSessions?.[r.senderId];
+      const canResetNative = Boolean(nativeInfo?.bound) && !state.activeTurns.has(r.senderId);
+      const isHeavyNative = (nativeInfo?.cumulativeTokens || 0) >= 500_000;
+      const cacheTip = r.cachedInputTokens ? ` / 缓存 ${r.cachedInputTokens.toLocaleString()}` : '';
 
       return `
-        <div class="tok-row" style="--node-color:${color}" title="合计 ${r.totalTokens.toLocaleString()} tokens (输入 ${r.inputTokens.toLocaleString()} / 输出 ${r.outputTokens.toLocaleString()}${r.thinkingTokens ? ` / 思考 ${r.thinkingTokens.toLocaleString()}` : ''})">
+        <div class="tok-row" style="--node-color:${color}" title="合计 ${r.totalTokens.toLocaleString()} tokens (输入 ${r.inputTokens.toLocaleString()}${cacheTip} / 输出 ${r.outputTokens.toLocaleString()}${r.thinkingTokens ? ` / 思考 ${r.thinkingTokens.toLocaleString()}` : ''})">
           <div class="tok-row-top">
             <div class="tok-row-name">
               <span>${escapeAttr(visual.name)}</span>
@@ -1563,7 +1765,11 @@ export function renderTokenPopover() {
           <div class="tok-bar-track"><div class="tok-bar-fill" style="width:${r.hasUsage ? Math.max(pct, r.totalTokens > 0 ? 4 : 0) : 0}%"></div></div>
           <div class="tok-row-sub">
             <span>${escapeAttr(subParts.join(' · '))}</span>
-            <span>${r.turns} 轮${ttftText ? ` · ${ttftText}` : ''}${durText ? ` · ${durText}` : ''}</span>
+            <span>${r.turns} 轮${ttftText ? ` · ${ttftText}` : ''}${durText ? ` · ${durText}` : ''}${
+              canResetNative
+                ? ` · <button type="button" class="mini-link tok-reset-btn" data-reset-agent="${escapeAttr(r.senderId)}" data-reset-name="${escapeAttr(visual.name)}" title="清空该成员原生 CLI 线程绑定，下轮轻装开启新线程（保留本讨论室消息）">${isHeavyNative ? '线程较重·重置' : '重置线程'}</button>`
+                : ''
+            }</span>
           </div>
         </div>
       `;
@@ -1576,8 +1782,24 @@ export function renderTokenPopover() {
       <span class="tok-head-total">${escapeAttr(formatTokenCount(total))} TOK · ${totalTurns} 轮</span>
     </div>
     <div class="tok-list">${rowsHtml}</div>
-    <div class="tok-foot">按当前会话已完成的节点与模型分组累计；悬停行可查看精确整数 Token。</div>
+    <div class="tok-foot">按当前会话每轮真实增量累计；长线程可点「重置线程」开启新会话而不丢失记录。</div>
   `;
+  el.tokenPopover.querySelectorAll('.tok-reset-btn').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const agentId = btn.dataset.resetAgent;
+      const name = btn.dataset.resetName || agentId;
+      if (!agentId) return;
+      btn.disabled = true;
+      try {
+        await resetAgentNativeContext(agentId, name);
+        renderTokenPopover();
+      } catch (err) {
+        btn.disabled = false;
+        toast(err.message, 'error');
+      }
+    });
+  });
 }
 
 // ── Timeline Search & Filtering ─────────────────────────────────────────────
@@ -1785,5 +2007,12 @@ export function bindTimelineEvents() {
       renderLiveBay();
     });
     minimap.scheduleRefresh();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !e.isComposing && state.concurrencyExpanded) {
+      state.concurrencyExpanded = false;
+      renderConcurrencyStrip();
+    }
   });
 }

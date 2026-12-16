@@ -1,4 +1,5 @@
 import { minimap } from './minimap.js';
+import { bindFilePreview } from './file-preview.js';
 import { apiFetch, viewParams, copyToClipboard, el, escapeAttr, formatCompactSessionTime, getNodeColor, getRoomAgents, state, toast } from './state.js';
 import { resolveAgentVisual } from './visuals.js';
 import {
@@ -10,6 +11,7 @@ import {
   saveRememberedMembersForWorkspace,
   selectWorkspace,
 } from './workspaces.js';
+import { previewWorktree } from './worktrees.js';
 
 let hooks = {
   openNodeStudio: () => {},
@@ -100,7 +102,10 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
   const item = document.createElement('div');
   item.className = `session-item ${isActive ? 'active' : ''}`;
 
-  const activity = activityLabels[s.activity];
+  const activity =
+    s.activity === 'waiting' && s.waitingInfo?.blockerAgentName
+      ? `等待 ${s.waitingInfo.blockerAgentName}`
+      : activityLabels[s.activity];
   const dotIds = s.participants?.length ? s.participants : (s.memberIds || []);
   const dotsHtml = dotIds
     .map((pid) => `<span class="session-dot" style="background:${getNodeColor(pid)}"></span>`)
@@ -163,6 +168,7 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
     <div class="session-item-preview"></div>
     <div class="session-item-meta">
       ${activity ? `<span class="session-activity ${s.activity}">${activity}</span>` : `<span class="session-dots">${dotsHtml}</span>`}
+      ${s.executionRootId && s.executionRootId !== 'primary' ? `<span class="session-wt-badge${s.worktreeAvailable === false ? ' removed' : ''}" title="${escapeAttr(s.worktreeBranch || s.executionRootId)}">${escapeAttr((s.worktreeBranch || s.executionRootId).replace(/^brainstormic\//, ''))}${s.worktreeAvailable === false ? '·已移除' : ''}</span>` : ''}
       <span>${s.forkedFrom ? `⑂ #${String(s.forkedFrom.seq).padStart(3, '0')} · ` : ''}${s.messageCount || 0}条 · ${formatCompactSessionTime(s.updatedAt)}</span>
     </div>
   `;
@@ -232,7 +238,14 @@ export function renderSessionList() {
   for (const s of state.sessions || []) {
     seen.add(s.id);
     if (s.id === state.sessionId) {
-      list.push({ ...s, displayTitle: state.sessionTitle || s.displayTitle || '新讨论室' });
+      list.push({
+        ...s,
+        displayTitle: state.sessionTitle || s.displayTitle || '新讨论室',
+        executionRootId: state.executionRootId || s.executionRootId,
+        ...(state.worktree
+          ? { worktreeBranch: state.worktree.branch, worktreeAvailable: state.worktree.available }
+          : {}),
+      });
     } else {
       list.push(s);
     }
@@ -245,6 +258,10 @@ export function renderSessionList() {
       messageCount: state.messages.length,
       participants: [],
       updatedAt: Date.now(),
+      executionRootId: state.executionRootId || 'primary',
+      ...(state.worktree
+        ? { worktreeBranch: state.worktree.branch, worktreeAvailable: state.worktree.available }
+        : {}),
     });
   }
 
@@ -303,6 +320,15 @@ export function renderNodesAndInspector() {
     el.presetsPopulated = true;
   }
   el.cfgFallback.value = state.config.fallbackTarget;
+  if (el.cfgConcurrency) {
+    el.cfgConcurrency.value = state.workspaceConcurrency || state.config.workspaceConcurrency || 'shared';
+  }
+  if (el.concurrencyLegacyHint) {
+    const showLegacyHint =
+      !state.workspaceConcurrencyExplicit &&
+      (state.workspaceConcurrency || state.config.workspaceConcurrency) === 'serial';
+    el.concurrencyLegacyHint.classList.toggle('hidden', !showLegacyHint);
+  }
   if (!el.cfgHops.matches(':active')) {
     el.cfgHops.value = String(state.config.maxAutoHops);
     el.cfgHopsVal.textContent = el.cfgHops.value;
@@ -631,6 +657,10 @@ export function clearTelemetry() {
 
 export function bindInspectorEvents() {
   bindInspectorTabs();
+  bindFilePreview(() => {
+    setInspectorOpen(true);
+    document.getElementById('tab-files').click();
+  });
   el.nodePills.addEventListener('wheel', scrollMembers, { passive: false });
   el.nodePills.addEventListener('scroll', updateMemberEdges);
   new ResizeObserver(updateMemberEdges).observe(el.nodePills);
@@ -683,7 +713,11 @@ export function bindInspectorEvents() {
     if (restoreFocus) el.btnNewSession?.focus();
   };
 
-  const createSessionWithMembers = async (memberIds, targetWorkspaceId = state.workspaceId) => {
+  const createSessionWithMembers = async (
+    memberIds,
+    targetWorkspaceId = state.workspaceId,
+    directoryOpts = {},
+  ) => {
     try {
       const wsId = targetWorkspaceId || state.workspaceId || 'ws-startup';
       saveRememberedMembersForWorkspace(wsId, memberIds);
@@ -694,12 +728,16 @@ export function bindInspectorEvents() {
         body: JSON.stringify({
           memberIds,
           ...(wsId ? { targetWorkspaceId: wsId } : {}),
+          ...(directoryOpts.directoryMode ? { directoryMode: directoryOpts.directoryMode } : {}),
+          ...(directoryOpts.worktreePreviewToken
+            ? { worktreePreviewToken: directoryOpts.worktreePreviewToken }
+            : {}),
           requestId,
         }),
       });
       closeNewSessionPopover(false);
       closeMobileSessions();
-      toast('已开启新讨论室');
+      toast(directoryOpts.directoryMode === 'worktree' ? '已开启独立工作树讨论室' : '已开启新讨论室');
       requestAnimationFrame(() => el.msgInput?.focus({ preventScroll: true }));
     } catch (err) {
       toast(err.message, 'error');
@@ -710,6 +748,7 @@ export function bindInspectorEvents() {
     const allAgents = state.config?.agents || [];
     const availableWorkspaces = (state.workspaces || []).filter((w) => w.availability === 'ready');
     const showWsSelect = state.workspacesEnabled;
+    const showDirMode = Boolean(state.worktreesEnabled);
     let targetWsId =
       (preferredWorkspaceId && availableWorkspaces.some((w) => w.id === preferredWorkspaceId) ? preferredWorkspaceId : null) ||
       (!state.removedWorkspace && availableWorkspaces.some((w) => w.id === state.workspaceId) ? state.workspaceId : null) ||
@@ -717,7 +756,7 @@ export function bindInspectorEvents() {
       state.workspaceId ||
       'ws-startup';
 
-    if (allAgents.length === 0 && !showWsSelect) {
+    if (allAgents.length === 0 && !showWsSelect && !showDirMode) {
       void createSessionWithMembers([], targetWsId);
       return;
     }
@@ -727,6 +766,10 @@ export function bindInspectorEvents() {
     }
 
     let selected = new Set(getRememberedMembersForWorkspace(targetWsId, allAgents));
+    let dirMode = 'primary';
+    let wtPreview = null;
+    let wtLoading = false;
+    let wtError = '';
 
     const wsSelectHtml = showWsSelect
       ? `
@@ -739,9 +782,26 @@ export function bindInspectorEvents() {
         </section>
       `
       : '';
+    const dirModeHtml = showDirMode
+      ? `
+        <section class="room-dir-section" aria-label="工作目录">
+          <div class="picker-head"><span class="picker-title">工作目录</span></div>
+          <div class="room-dir-mode" id="new-room-dir-mode">
+            <button type="button" class="room-dir-btn" data-dir-mode="primary" aria-pressed="true">
+              <span>当前目录</span><small>共用目录</small>
+            </button>
+            <button type="button" class="room-dir-btn" data-dir-mode="worktree" aria-pressed="false">
+              <span>独立工作树</span><small>自动建分支</small>
+            </button>
+          </div>
+          <div class="wt-preview-card hidden" id="new-room-wt-preview"></div>
+        </section>
+      `
+      : '';
 
     el.newSessionPopover.innerHTML = `
       ${wsSelectHtml}
+      ${dirModeHtml}
       <div class="picker-head">
         <span class="picker-title">参与讨论的智能体</span>
         ${allAgents.length > 0 ? '<button type="button" class="mini-link" id="btn-new-room-toggle-all"></button>' : ''}
@@ -755,18 +815,84 @@ export function bindInspectorEvents() {
 
     const folders = el.newSessionPopover.querySelector('#new-room-workspaces');
     const addFolder = el.newSessionPopover.querySelector('#btn-room-add-workspace');
+    const dirModeBox = el.newSessionPopover.querySelector('#new-room-dir-mode');
+    const wtPreviewBox = el.newSessionPopover.querySelector('#new-room-wt-preview');
     const listEl = el.newSessionPopover.querySelector('#new-room-picker-list');
     const toggleAllBtn = el.newSessionPopover.querySelector('#btn-new-room-toggle-all');
     const confirmBtn = el.newSessionPopover.querySelector('#btn-confirm-new-session');
     const cancelBtn = el.newSessionPopover.querySelector('#btn-cancel-new-session');
+
+    const renderDirMode = () => {
+      if (!dirModeBox || !wtPreviewBox) return;
+      const onCurrentWs = targetWsId === state.workspaceId && !state.removedWorkspace;
+      const wtBtn = dirModeBox.querySelector('[data-dir-mode="worktree"]');
+      if (wtBtn) {
+        wtBtn.disabled = !onCurrentWs;
+        wtBtn.title = onCurrentWs ? '基于当前 Git HEAD 新建隔离工作树与专属分支' : '跨工作区新建时请先进入该工作区再创建独立工作树';
+      }
+      if (!onCurrentWs && dirMode === 'worktree') {
+        dirMode = 'primary';
+        wtPreview = null;
+        wtError = '';
+      }
+      dirModeBox.querySelectorAll('[data-dir-mode]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.dirMode === dirMode));
+      });
+      if (dirMode === 'primary') {
+        wtPreviewBox.classList.add('hidden');
+        wtPreviewBox.innerHTML = '';
+        return;
+      }
+      wtPreviewBox.classList.remove('hidden');
+      wtPreviewBox.classList.toggle('err', Boolean(wtError || (wtPreview && !wtPreview.eligible)));
+      if (wtLoading) {
+        wtPreviewBox.innerHTML = '正在检查 Git 仓库基准…';
+      } else if (wtError) {
+        wtPreviewBox.textContent = wtError;
+      } else if (wtPreview && !wtPreview.eligible) {
+        wtPreviewBox.textContent = wtPreview.reason || '当前目录不可创建独立工作树';
+      } else if (wtPreview) {
+        wtPreviewBox.innerHTML = `
+          <div>基准：<code>${escapeAttr(wtPreview.baseBranch)}</code> @ ${escapeAttr(String(wtPreview.baseOid || '').slice(0, 7))}</div>
+          <div>新分支：<code>${escapeAttr(wtPreview.proposedBranch)}</code></div>
+          ${wtPreview.dirtyCount ? `<div class="wt-preview-warn">当前有 ${wtPreview.dirtyCount} 项未提交改动，不会带入独立工作树。</div>` : ''}
+        `;
+      }
+    };
 
     const syncControls = () => {
       if (toggleAllBtn) {
         const allChecked = allAgents.length > 0 && selected.size === allAgents.length;
         toggleAllBtn.textContent = allChecked ? '清空' : '全选';
       }
-      confirmBtn.textContent = selected.size > 0 ? `创建 (${selected.size})` : '创建空白室';
+      const memberLabel = selected.size > 0 ? `(${selected.size})` : '空白室';
+      confirmBtn.textContent = dirMode === 'worktree' ? `创建工作树 ${memberLabel}` : (selected.size > 0 ? `创建 (${selected.size})` : '创建空白室');
+      confirmBtn.disabled =
+        dirMode === 'worktree' && (wtLoading || Boolean(wtError) || !wtPreview?.eligible || !wtPreview?.previewToken);
     };
+
+    dirModeBox?.querySelectorAll('[data-dir-mode]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const nextMode = btn.dataset.dirMode;
+        if (nextMode === 'worktree' && targetWsId !== state.workspaceId) return;
+        dirMode = nextMode;
+        if (dirMode === 'worktree' && !wtPreview && !wtLoading) {
+          wtLoading = true;
+          wtError = '';
+          renderDirMode();
+          syncControls();
+          try {
+            wtPreview = await previewWorktree();
+          } catch (err) {
+            wtError = err.message;
+          } finally {
+            wtLoading = false;
+          }
+        }
+        renderDirMode();
+        syncControls();
+      });
+    });
 
     if (folders) {
       const choices = new Map();
@@ -777,6 +903,7 @@ export function bindInspectorEvents() {
           choices.get(id) ?? new Set(getRememberedMembersForWorkspace(id, allAgents));
         for (const cb of listEl.querySelectorAll('input[type="checkbox"]')) cb.checked = selected.has(cb.value);
         for (const row of folders.children) row.setAttribute('aria-pressed', String(row.dataset.workspaceId === id));
+        renderDirMode();
         syncControls();
       };
       const renderFolders = () => {
@@ -850,7 +977,10 @@ export function bindInspectorEvents() {
     cancelBtn.addEventListener('click', () => closeNewSessionPopover(true));
     confirmBtn.addEventListener('click', () => {
       const ordered = allAgents.map((a) => a.id).filter((id) => selected.has(id));
-      void createSessionWithMembers(ordered, targetWsId);
+      void createSessionWithMembers(ordered, targetWsId, {
+        directoryMode: dirMode,
+        worktreePreviewToken: dirMode === 'worktree' ? wtPreview?.previewToken : undefined,
+      });
     });
 
     el.newSessionPopover.onkeydown = (e) => {
@@ -862,10 +992,14 @@ export function bindInspectorEvents() {
       } else if (e.key === 'Enter' && e.target?.tagName !== 'BUTTON' && !confirmBtn.disabled) {
         e.preventDefault();
         const ordered = allAgents.map((a) => a.id).filter((id) => selected.has(id));
-        void createSessionWithMembers(ordered, targetWsId);
+        void createSessionWithMembers(ordered, targetWsId, {
+          directoryMode: dirMode,
+          worktreePreviewToken: dirMode === 'worktree' ? wtPreview?.previewToken : undefined,
+        });
       }
     };
 
+    renderDirMode();
     syncControls();
     el.newSessionPopover.classList.remove('hidden');
     el.btnNewSession?.setAttribute('aria-expanded', 'true');
@@ -960,6 +1094,43 @@ export function bindInspectorEvents() {
       el.cfgFallback.value = state.config.fallbackTarget;
       toast(err.message, 'error');
     }
+  });
+
+  const applyWorkspaceConcurrency = async (nextMode) => {
+    const prevMode = state.workspaceConcurrency || state.config?.workspaceConcurrency || 'serial';
+    try {
+      await apiFetch('/api/config', {
+        method: 'PATCH',
+        body: JSON.stringify({ workspaceConcurrency: nextMode }),
+      });
+      state.workspaceConcurrency = nextMode;
+      state.workspaceConcurrencyExplicit = true;
+      renderNodesAndInspector();
+      toast(
+        nextMode === 'shared'
+          ? '已开启共享并行：不同讨论室可同时写入同一目录（重叠回合将禁用单独回滚）'
+          : '已切换为串行保护：同一目录同时只允许 1 个讨论室可写',
+      );
+    } catch (err) {
+      if (el.cfgConcurrency) el.cfgConcurrency.value = prevMode;
+      toast(err.message, 'error');
+    }
+  };
+
+  el.cfgConcurrency?.addEventListener('change', () => {
+    if (!el.cfgConcurrency) return;
+    void applyWorkspaceConcurrency(el.cfgConcurrency.value);
+  });
+
+  el.btnEnableSharedRules?.addEventListener('click', () => {
+    if (
+      !window.confirm(
+        '开启「共享并行」后，同一工作区下的不同讨论室可以同时执行并直接读写同一个目录，可能互相覆盖改动。\n\n并行重叠期间的回合将自动禁用单独回滚。确定要开启吗？',
+      )
+    ) {
+      return;
+    }
+    void applyWorkspaceConcurrency('shared');
   });
 
   el.cfgHops.addEventListener('input', () => {

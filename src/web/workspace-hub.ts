@@ -56,6 +56,7 @@ export interface WorkspaceHubOptions {
   readonly config: BrainstormConfig;
   readonly cwd: string;
   readonly configPath?: string;
+  readonly workspaceConcurrencyExplicit?: boolean;
   readonly adapters?: ReadonlyMap<AdapterKind, AgentAdapter>;
   readonly store?: SessionStore;
   readonly existingSession?: SessionRecord;
@@ -97,8 +98,10 @@ export class WorkspaceHub {
     { readonly view: string; readonly connectionId: string; readonly compact: boolean }
   >();
   private readonly pendingSnapshot = new WeakMap<ServerResponse, number>();
-  private readonly gitVisibleViews = new Map<string, string>(); // view -> workspaceId
+  private readonly gitVisibleViews = new Map<string, { readonly workspaceId: string; readonly executionRootId: string }>();
   private readonly createSessionReceipts = new Map<string, { readonly workspaceId: string; readonly sessionId: string }>();
+  private readonly startupRootPath: string;
+  private readonly worktreeRegistryDir?: string;
   private disposed = false;
   private workspaceListScheduled = false;
 
@@ -108,9 +111,12 @@ export class WorkspaceHub {
     this.sharedAgents = options.config.agents;
     this.startupConfigPath = options.configPath;
     this.roomCloseTimeoutMs = options.roomCloseTimeoutMs ?? 5000;
+    this.worktreeRegistryDir = options.workspaceRegistryDir;
 
     const startupPrefs: WorkspacePreferences = {
       permissionMode: options.config.permissionMode,
+      workspaceConcurrency: options.config.workspaceConcurrency ?? 'serial',
+      workspaceConcurrencyExplicit: options.workspaceConcurrencyExplicit ?? options.config.workspaceConcurrency !== undefined,
       fallbackTarget: options.config.fallbackTarget,
       maxAutoHops: options.config.maxAutoHops,
       ...(options.config.maxTurnsPerWave !== undefined ? { maxTurnsPerWave: options.config.maxTurnsPerWave } : {}),
@@ -123,11 +129,15 @@ export class WorkspaceHub {
 
     this.registry = new WorkspaceRegistry(options.cwd, startupPrefs, options.workspaceRegistryDir);
     const startupRec = this.registry.getById(STARTUP_WORKSPACE_ID)!;
+    this.startupRootPath = startupRec.rootPath;
 
     const startupRuntime = new WorkspaceRuntime({
       record: startupRec,
+      startupRoot: this.startupRootPath,
+      worktreeRegistryDir: this.worktreeRegistryDir,
       config: options.config,
       configPath: options.configPath,
+      workspaceConcurrencyExplicit: options.workspaceConcurrencyExplicit,
       adapters: this.adapters,
       store: options.store,
       existingSession: options.existingSession,
@@ -140,6 +150,14 @@ export class WorkspaceHub {
     this.runtimes.set(STARTUP_WORKSPACE_ID, startupRuntime);
   }
 
+  async reconcileAllWorktrees(): Promise<void> {
+    await Promise.allSettled(
+      [...this.runtimes.values()]
+        .filter((rt) => rt.worktrees.listRecords().some((w) => w.state !== 'removed'))
+        .map((rt) => rt.reconcileWorktrees()),
+    );
+  }
+
   private makeRuntimeCallbacks() {
     return {
       onRoomEvent: (runtime: WorkspaceRuntime, room: BrainstormRoom, event: RuntimeWireEvent) => {
@@ -148,12 +166,15 @@ export class WorkspaceHub {
           this.scheduleWorkspaceListBroadcast();
         }
       },
-      onGitChanged: (runtime: WorkspaceRuntime, event: GitChangedEvent) => {
-        this.broadcastGitChanged(runtime.id, event);
+      onGitChanged: (runtime: WorkspaceRuntime, executionRootId: string, event: GitChangedEvent) => {
+        this.broadcastGitChanged(runtime.id, executionRootId, event);
       },
       onActivityChanged: (runtime: WorkspaceRuntime) => {
         this.broadcastSessionList(runtime);
         this.scheduleWorkspaceListBroadcast();
+      },
+      onConcurrencyChanged: (runtime: WorkspaceRuntime, executionRootId: string) => {
+        this.broadcastConcurrencyChanged(runtime, executionRootId);
       },
       onRoomSettled: (runtime: WorkspaceRuntime, room: BrainstormRoom) => {
         this.broadcastStateSync(runtime, false, room);
@@ -168,7 +189,7 @@ export class WorkspaceHub {
 
   get anyRuntimeBusy(): boolean {
     for (const rt of this.runtimes.values()) {
-      if (rt.anyBusy || rt.git.isWriteBusy) return true;
+      if (rt.anyBusy || rt.isAnyRootGitWriteBusy) return true;
     }
     return false;
   }
@@ -198,6 +219,7 @@ export class WorkspaceHub {
     const config: BrainstormConfig = {
       ...DEFAULT_CONFIG,
       permissionMode: rec.preferences.permissionMode,
+      workspaceConcurrency: rec.preferences.workspaceConcurrency ?? 'serial',
       allowEdit: rec.preferences.permissionMode !== 'read-only',
       fallbackTarget: rec.preferences.fallbackTarget,
       maxAutoHops: rec.preferences.maxAutoHops,
@@ -210,6 +232,8 @@ export class WorkspaceHub {
     };
     const runtime = new WorkspaceRuntime({
       record: rec,
+      startupRoot: this.startupRootPath,
+      worktreeRegistryDir: this.worktreeRegistryDir,
       config,
       adapters: this.adapters,
       roomCloseTimeoutMs: this.roomCloseTimeoutMs,
@@ -217,6 +241,9 @@ export class WorkspaceHub {
       callbacks: this.makeRuntimeCallbacks(),
     });
     this.runtimes.set(workspaceId, runtime);
+    if (runtime.worktrees.listRecords().some((w) => w.state !== 'removed')) {
+      void runtime.reconcileWorktrees();
+    }
     return runtime;
   }
 
@@ -512,30 +539,56 @@ export class WorkspaceHub {
     });
   }
 
-  setGitPanelVisible(view: string, visible: boolean, expectedWorkspaceId?: string): void {
+  setGitPanelVisible(
+    view: string,
+    visible: boolean,
+    expectedWorkspaceId?: string,
+    expectedExecutionRootId?: string,
+  ): void {
     if (!view) return;
-    const prevWsId = this.gitVisibleViews.get(view);
+    const prev = this.gitVisibleViews.get(view);
     if (!visible) {
-      if (prevWsId) {
+      if (prev) {
         this.gitVisibleViews.delete(view);
-        this.syncGitPolling(prevWsId);
+        this.syncGitPolling(prev.workspaceId);
       }
       return;
     }
     const targetWsId = expectedWorkspaceId ?? this.viewBindings.get(view)?.workspaceId ?? STARTUP_WORKSPACE_ID;
-    if (prevWsId && prevWsId !== targetWsId) {
+    const targetRt = this.runtimes.get(targetWsId);
+    const activeBinding = this.viewBindings.get(view);
+    const boundRoom =
+      activeBinding && activeBinding.workspaceId === targetWsId
+        ? targetRt?.rooms.get(activeBinding.sessionId)
+        : undefined;
+    const targetRootId = expectedExecutionRootId ?? boundRoom?.getExecutionRootId() ?? 'primary';
+    if (prev && prev.workspaceId !== targetWsId) {
       this.gitVisibleViews.delete(view);
-      this.syncGitPolling(prevWsId);
+      this.syncGitPolling(prev.workspaceId);
     }
-    this.gitVisibleViews.set(view, targetWsId);
+    this.gitVisibleViews.set(view, { workspaceId: targetWsId, executionRootId: targetRootId });
     this.syncGitPolling(targetWsId);
   }
 
   private syncGitPolling(workspaceId: string): void {
     const rt = this.runtimes.get(workspaceId);
     if (!rt) return;
-    const hasConsumer = [...this.gitVisibleViews.values()].some((id) => id === workspaceId);
-    rt.git.setPollingActive(hasConsumer);
+    const activeRootIds = new Set<string>();
+    for (const entry of this.gitVisibleViews.values()) {
+      if (entry.workspaceId === workspaceId) {
+        activeRootIds.add(entry.executionRootId);
+      }
+    }
+    for (const [view, entry] of this.gitVisibleViews) {
+      if (entry.workspaceId === workspaceId) {
+        rt.setGitPanelVisible(view, true, entry.executionRootId);
+      }
+    }
+    if (activeRootIds.size === 0) {
+      for (const view of this.viewBindings.keys()) {
+        rt.setGitPanelVisible(view, false);
+      }
+    }
   }
 
   private writeEvent(client: ServerResponse, payload: string, snapshot = false): void {
@@ -595,13 +648,51 @@ export class WorkspaceHub {
     );
   }
 
-  private broadcastGitChanged(workspaceId: string, event: GitChangedEvent): void {
+  private broadcastGitChanged(workspaceId: string, executionRootId: string, event: GitChangedEvent): void {
     if (!this.subscriptions.size) return;
+    const runtime = this.runtimes.get(workspaceId);
     let payload: string | undefined;
     for (const [client, sub] of this.subscriptions) {
-      const clientWsId = sub.view ? this.viewBindings.get(sub.view)?.workspaceId : STARTUP_WORKSPACE_ID;
+      const binding = sub.view ? this.viewBindings.get(sub.view) : undefined;
+      if (binding?.removedWorkspace) continue;
+      const clientWsId = sub.view ? binding?.workspaceId : STARTUP_WORKSPACE_ID;
       if (clientWsId !== workspaceId) continue;
-      payload ??= 'data: ' + JSON.stringify(event) + '\n\n';
+      const room =
+        sub.view && binding
+          ? runtime?.rooms.get(binding.sessionId)
+          : runtime?.selected;
+      const clientRootId = room ? room.getExecutionRootId() : 'primary';
+      if (clientRootId !== executionRootId) continue;
+      payload ??= 'data: ' + JSON.stringify({ ...event, executionRootId }) + '\n\n';
+      this.writeEvent(client, payload);
+    }
+  }
+
+  private broadcastConcurrencyChanged(runtime: WorkspaceRuntime, executionRootId = 'primary'): void {
+    if (!this.subscriptions.size) return;
+    const summary = runtime.getConcurrencySummary(executionRootId);
+    let payload: string | undefined;
+    for (const [client, sub] of this.subscriptions) {
+      const binding = sub.view ? this.viewBindings.get(sub.view) : undefined;
+      if (binding?.removedWorkspace) continue;
+      const clientWsId = sub.view ? binding?.workspaceId : STARTUP_WORKSPACE_ID;
+      if (clientWsId !== runtime.id) continue;
+      const room =
+        sub.view && binding
+          ? runtime.rooms.get(binding.sessionId)
+          : runtime.selected;
+      const clientRootId = room ? room.getExecutionRootId() : 'primary';
+      if (clientRootId !== executionRootId) continue;
+      payload ??=
+        'data: ' +
+        JSON.stringify({
+          type: 'concurrency_changed',
+          workspaceId: runtime.id,
+          executionRootId,
+          revision: summary.revision,
+          concurrency: summary,
+        }) +
+        '\n\n';
       this.writeEvent(client, payload);
     }
   }
@@ -694,11 +785,18 @@ export class WorkspaceHub {
     }
   }
 
-  private switchGitPresenceOnNavigate(view: string, oldWorkspaceId: string, newWorkspaceId: string): void {
-    if (!view || oldWorkspaceId === newWorkspaceId) return;
+  private switchGitPresenceOnNavigate(
+    view: string,
+    oldWorkspaceId: string,
+    newWorkspaceId: string,
+    newExecutionRootId = 'primary',
+  ): void {
+    if (!view) return;
     if (this.gitVisibleViews.has(view)) {
-      this.gitVisibleViews.set(view, newWorkspaceId);
-      this.syncGitPolling(oldWorkspaceId);
+      this.gitVisibleViews.set(view, { workspaceId: newWorkspaceId, executionRootId: newExecutionRootId });
+      if (oldWorkspaceId !== newWorkspaceId) {
+        this.syncGitPolling(oldWorkspaceId);
+      }
       this.syncGitPolling(newWorkspaceId);
     }
   }
@@ -798,7 +896,7 @@ export class WorkspaceHub {
     if (this.isRemote && workspaceId !== STARTUP_WORKSPACE_ID) {
       throw new RequestError(403, '远程监听模式下仅允许访问启动项目。');
     }
-    return this.navigateView(view, () => {
+    return this.navigateView(view, async () => {
       const rec = this.registry.getById(workspaceId);
       if (!rec) {
         throw new RequestError(404, '目标工作区不存在或已被移除。', 'WORKSPACE_NOT_FOUND');
@@ -809,6 +907,9 @@ export class WorkspaceHub {
       }
 
       const runtime = this.ensureRuntime(workspaceId);
+      if (runtime.worktrees.listRecords().some((w) => w.state !== 'removed')) {
+        await runtime.reconcileWorktrees();
+      }
       let room: BrainstormRoom;
       if (sessionId) {
         const found = runtime.resolveRoom(sessionId);
@@ -839,7 +940,7 @@ export class WorkspaceHub {
           connectionId: existingBinding?.connectionId ?? '',
           lastSessionByWorkspace: lastMap,
         });
-        this.switchGitPresenceOnNavigate(view, oldWsId, workspaceId);
+        this.switchGitPresenceOnNavigate(view, oldWsId, workspaceId, room.getExecutionRootId());
         this.pushStateToView(view, runtime, room, nextEpoch);
       }
 
@@ -854,10 +955,12 @@ export class WorkspaceHub {
     readonly view: string;
     readonly targetWorkspaceId?: string;
     readonly memberIds?: readonly string[];
+    readonly directoryMode?: 'primary' | 'worktree';
+    readonly worktreePreviewToken?: string;
     readonly requestId?: string;
     readonly expectedEpoch?: number;
   }) {
-    const { view, targetWorkspaceId, memberIds, requestId, expectedEpoch } = params;
+    const { view, targetWorkspaceId, memberIds, directoryMode = 'primary', worktreePreviewToken, requestId, expectedEpoch } = params;
     const receiptKey = view && requestId ? JSON.stringify([view, requestId]) : '';
     if (receiptKey) {
       const hit = this.createSessionReceipts.get(receiptKey);
@@ -866,7 +969,7 @@ export class WorkspaceHub {
       }
     }
 
-    return this.navigateView(view, () => {
+    return this.navigateView(view, async () => {
       const existingBinding = view ? this.viewBindings.get(view) : undefined;
       if (view && expectedEpoch !== undefined && existingBinding && existingBinding.epoch !== expectedEpoch) {
         throw new RequestError(409, '视图状态已变化，无法在旧视图创建讨论室。', 'VIEW_CHANGED');
@@ -878,6 +981,9 @@ export class WorkspaceHub {
 
       if (this.isRemote && wsId !== STARTUP_WORKSPACE_ID) {
         throw new RequestError(403, '远程监听模式下仅允许在启动项目创建讨论室。');
+      }
+      if (directoryMode === 'worktree' && this.isRemote) {
+        throw new RequestError(403, '远程监听模式下禁止创建或管理独立工作树。');
       }
       const rec = this.registry.getById(wsId);
       if (!rec) {
@@ -893,8 +999,37 @@ export class WorkspaceHub {
         throw new RequestError(409, '目标工作区正在移除中。', 'WORKSPACE_REMOVED');
       }
 
+      if (directoryMode === 'worktree' || runtime.worktrees.listRecords().some((w) => w.state !== 'removed')) {
+        await runtime.reconcileWorktrees();
+      }
+
+      let room: BrainstormRoom;
+      if (directoryMode === 'worktree') {
+        if (!worktreePreviewToken) {
+          throw new RequestError(400, '缺少 worktreePreviewToken，请先预览确认后再创建独立工作树。', 'MISSING_PREVIEW_TOKEN');
+        }
+        const sessionId = runtime.allocateSessionId();
+        const lock = runtime.acquireRepoExclusive(`create-wt-${sessionId}`, '创建独立工作树');
+        if (!lock.ok) {
+          throw new RequestError(409, lock.reason, 'REPO_BUSY');
+        }
+        try {
+          const wt = await runtime.worktrees.createFromPreview({
+            view: view || '__unscoped__',
+            previewToken: worktreePreviewToken,
+            requestId: requestId || `${Date.now()}-${sessionId}`,
+            sessionId,
+          });
+          runtime.ensureExecutionRootState(wt.id, wt.rootPath);
+          room = runtime.createRoom(undefined, memberIds, { sessionId, worktree: wt });
+        } finally {
+          lock.release();
+        }
+      } else {
+        room = runtime.createRoom(undefined, memberIds);
+      }
+
       const oldWsId = existingBinding?.workspaceId ?? STARTUP_WORKSPACE_ID;
-      const room = runtime.createRoom(undefined, memberIds);
       const nextEpoch = (existingBinding?.epoch ?? 0) + 1;
       const snapshot = this.getSnapshotFor(runtime, room, nextEpoch);
 
@@ -912,7 +1047,7 @@ export class WorkspaceHub {
           connectionId: existingBinding?.connectionId ?? '',
           lastSessionByWorkspace: lastMap,
         });
-        this.switchGitPresenceOnNavigate(view, oldWsId, wsId);
+        this.switchGitPresenceOnNavigate(view, oldWsId, wsId, room.getExecutionRootId());
         this.pushStateToView(view, runtime, room, nextEpoch);
       }
 
@@ -955,16 +1090,71 @@ export class WorkspaceHub {
     readonly upToSeq: number;
     readonly title?: string;
     readonly switchTo: boolean;
+    readonly directoryMode?: 'primary' | 'worktree';
+    readonly worktreePreviewToken?: string;
+    readonly requestId?: string;
   }) {
-    const { scope, sourceSessionId, upToSeq, title, switchTo } = params;
-    return this.navigateView(scope.view, () => {
+    const {
+      scope,
+      sourceSessionId,
+      upToSeq,
+      title,
+      switchTo,
+      directoryMode = 'primary',
+      worktreePreviewToken,
+      requestId,
+    } = params;
+    return this.navigateView(scope.view, async () => {
       this.assertScopeMatches(scope, true);
       const runtime = scope.runtime;
       if (runtime.deleting.has(sourceSessionId)) return null;
-      const forked = runtime.store.forkSession(sourceSessionId, upToSeq, {
-        title,
-        sourceRecord: runtime.rooms.get(sourceSessionId)?.exportSnapshotRecord(),
-      });
+      if (directoryMode === 'worktree' && this.isRemote) {
+        throw new RequestError(403, '远程监听模式下禁止基于独立工作树创建分叉。');
+      }
+
+      const sourceRoom = runtime.resolveRoom(sourceSessionId);
+      const sourceRecord = sourceRoom?.exportSnapshotRecord() ?? runtime.store.loadSession(sourceSessionId) ?? undefined;
+      if (!sourceRecord) return null;
+
+      let forked: SessionRecord | null;
+      let createdWt: ReturnType<typeof runtime.worktrees.getById>;
+      if (directoryMode === 'worktree') {
+        if (!worktreePreviewToken) {
+          throw new RequestError(400, '缺少 worktreePreviewToken，请先预览再从分叉创建工作树。', 'MISSING_PREVIEW_TOKEN');
+        }
+        const forkSessionId = runtime.allocateSessionId();
+        const lock = runtime.acquireRepoExclusive(`fork-wt-${forkSessionId}`, '从分叉创建独立工作树');
+        if (!lock.ok) {
+          throw new RequestError(409, lock.reason, 'REPO_BUSY');
+        }
+        try {
+          createdWt = await runtime.worktrees.createFromPreview({
+            view: scope.view || '__unscoped__',
+            previewToken: worktreePreviewToken,
+            requestId: requestId || `fork-${forkSessionId}`,
+            sessionId: forkSessionId,
+          });
+          runtime.ensureExecutionRootState(createdWt.id, createdWt.rootPath);
+          forked = runtime.store.forkSession(sourceSessionId, upToSeq, {
+            title,
+            sourceRecord,
+            sessionId: forkSessionId,
+            cwd: createdWt.rootPath,
+            executionRootId: createdWt.id,
+            bindingRevision: createdWt.bindingRevision,
+          });
+        } finally {
+          lock.release();
+        }
+      } else {
+        forked = runtime.store.forkSession(sourceSessionId, upToSeq, {
+          title,
+          sourceRecord,
+          cwd: runtime.cwd,
+          executionRootId: undefined,
+          bindingRevision: undefined,
+        });
+      }
       if (!forked) return null;
 
       if (!switchTo) {
@@ -972,7 +1162,7 @@ export class WorkspaceHub {
         return { forkedSessionId: forked.meta.id, state: this.getSnapshotFor(runtime, scope.room, scope.epoch) };
       }
 
-      const room = runtime.createRoom(forked);
+      const room = runtime.createRoom(forked, undefined, createdWt ? { worktree: createdWt } : undefined);
       const binding = scope.view ? this.viewBindings.get(scope.view) : undefined;
       const nextEpoch = (binding?.epoch ?? 0) + 1;
       const snapshot = this.getSnapshotFor(runtime, room, nextEpoch);
@@ -983,12 +1173,176 @@ export class WorkspaceHub {
         binding.sessionId = room.sessionId;
         binding.epoch = nextEpoch;
         binding.lastSessionByWorkspace.set(runtime.id, room.sessionId);
+        this.switchGitPresenceOnNavigate(scope.view, runtime.id, runtime.id, room.getExecutionRootId());
         this.pushStateToView(scope.view, runtime, room, nextEpoch);
       }
       runtime.scheduleActivity();
       runtime.releaseIdle();
       return { forkedSessionId: forked.meta.id, state: snapshot };
     });
+  }
+
+  async previewWorktree(params: {
+    readonly scope: CapturedScope;
+    readonly sourceSessionId?: string;
+  }) {
+    if (this.isRemote) {
+      throw new RequestError(403, '远程监听模式下禁止探测或创建独立工作树。');
+    }
+    const { scope, sourceSessionId } = params;
+    this.assertScopeMatches(scope, false);
+    const runtime = scope.runtime;
+    await runtime.reconcileWorktrees();
+    let sourceCwd = runtime.cwd;
+    if (sourceSessionId) {
+      const srcRoom = runtime.resolveRoom(sourceSessionId);
+      if (srcRoom) {
+        sourceCwd = runtime.getRoomExecutionRootState(srcRoom, true).cwd;
+      }
+    }
+    return runtime.worktrees.previewCreate({
+      view: scope.view || '__unscoped__',
+      sourceCwd,
+    });
+  }
+
+  async claimWorktree(params: {
+    readonly scope: CapturedScope;
+    readonly worktreeId: string;
+  }) {
+    if (this.isRemote) {
+      throw new RequestError(403, '远程监听模式下禁止认领或修改工作树绑定。');
+    }
+    const { scope, worktreeId } = params;
+    this.assertScopeMatches(scope, false);
+    const runtime = scope.runtime;
+    const rec = runtime.worktrees.claimWorktree(worktreeId, scope.sessionId);
+    runtime.ensureExecutionRootState(rec.id, rec.rootPath);
+    runtime.refreshLoadedWorktreeRooms(rec.id);
+    const binding = scope.view ? this.viewBindings.get(scope.view) : undefined;
+    const epoch = binding?.epoch ?? scope.epoch;
+    this.broadcastStateSync(runtime, true, scope.room);
+    runtime.scheduleActivity();
+    return {
+      ok: true,
+      worktree: rec,
+      state: this.getSnapshotFor(runtime, scope.room, epoch),
+    };
+  }
+
+  async prepareWorktreeMerge(params: {
+    readonly scope: CapturedScope;
+    readonly worktreeId: string;
+  }) {
+    if (this.isRemote) {
+      throw new RequestError(403, '远程监听模式下禁止合入独立工作树。');
+    }
+    const { scope, worktreeId } = params;
+    this.assertScopeMatches(scope, false);
+    const runtime = scope.runtime;
+    await runtime.reconcileWorktrees();
+    return runtime.worktrees.prepareMerge({
+      worktreeId,
+      view: scope.view || '__unscoped__',
+      sessionId: scope.sessionId,
+      epoch: scope.epoch,
+      isBusyCheck: (rootId) =>
+        runtime.isExecutionRootBusy(rootId) ||
+        (rootId === 'primary' ? runtime.git.isWriteBusy : false),
+    });
+  }
+
+  async executeWorktreeMerge(params: {
+    readonly scope: CapturedScope;
+    readonly planId: string;
+    readonly requestId: string;
+  }) {
+    if (this.isRemote) {
+      throw new RequestError(403, '远程监听模式下禁止合入独立工作树。');
+    }
+    const { scope, planId, requestId } = params;
+    this.assertScopeMatches(scope, false);
+    const runtime = scope.runtime;
+    const result = await runtime.worktrees.executeMerge({
+      planId,
+      requestId,
+      view: scope.view || '__unscoped__',
+      sessionId: scope.sessionId,
+      epoch: scope.epoch,
+      acquireMergeLocks: (wtId) =>
+        runtime.acquireExecutionRootsExclusive(
+          ['primary', wtId],
+          `merge-${wtId}`,
+          '合入主分支',
+          scope.sessionId,
+        ),
+    });
+    runtime.coordinator.bumpDirectoryChangeGen();
+    runtime.git.invalidate('worktree_merge');
+    runtime.refreshLoadedWorktreeRooms();
+    this.broadcastStateSync(runtime, false, scope.room);
+    runtime.scheduleActivity();
+    this.scheduleWorkspaceListBroadcast();
+    return {
+      ...result,
+      state: this.getSnapshotFor(runtime, scope.room, scope.epoch),
+    };
+  }
+
+  async prepareWorktreeRemove(params: {
+    readonly scope: CapturedScope;
+    readonly worktreeId: string;
+  }) {
+    if (this.isRemote) {
+      throw new RequestError(403, '远程监听模式下禁止清理独立工作树。');
+    }
+    const { scope, worktreeId } = params;
+    this.assertScopeMatches(scope, false);
+    const runtime = scope.runtime;
+    await runtime.reconcileWorktrees();
+    return runtime.worktrees.prepareRemove({
+      worktreeId,
+      view: scope.view || '__unscoped__',
+      epoch: scope.epoch,
+      isWorktreeBusy: (wtId) => runtime.isExecutionRootBusy(wtId),
+      hasOtherSessionBound: (wtId, expectedSessionId) =>
+        runtime.hasAnySessionBoundToWorktree(wtId, expectedSessionId),
+    });
+  }
+
+  async executeWorktreeRemove(params: {
+    readonly scope: CapturedScope;
+    readonly planId: string;
+    readonly requestId: string;
+  }) {
+    if (this.isRemote) {
+      throw new RequestError(403, '远程监听模式下禁止清理独立工作树。');
+    }
+    const { scope, planId, requestId } = params;
+    this.assertScopeMatches(scope, false);
+    const runtime = scope.runtime;
+    const result = await runtime.worktrees.executeRemove({
+      planId,
+      requestId,
+      view: scope.view || '__unscoped__',
+      epoch: scope.epoch,
+      acquireRemoveLock: (wtId) =>
+        runtime.acquireExecutionRootsExclusive([wtId], `remove-${wtId}`, '清理工作树', scope.sessionId),
+      isWorktreeBusy: (wtId) => runtime.isExecutionRootBusy(wtId),
+    });
+    if (typeof (result as { worktreeId?: unknown }).worktreeId === 'string') {
+      const wtId = (result as { worktreeId: string }).worktreeId;
+      runtime.disposeExecutionRootState(wtId);
+      runtime.refreshLoadedWorktreeRooms(wtId);
+    }
+    this.syncGitPolling(runtime.id);
+    this.broadcastStateSync(runtime, false, scope.room);
+    runtime.scheduleActivity();
+    this.scheduleWorkspaceListBroadcast();
+    return {
+      ...result,
+      state: this.getSnapshotFor(runtime, scope.room, scope.epoch),
+    };
   }
 
   async deleteSession(params: {
@@ -1119,14 +1473,15 @@ export class WorkspaceHub {
   }
 
   // ── Global Shared Agent Library ────────────────────────────────────────────
-  async getProvidersWithStatus(runtime: WorkspaceRuntime) {
+  async getProvidersWithStatus(runtime: WorkspaceRuntime, cwdOverride?: string) {
     const cliStatus = new Map<string, Awaited<ReturnType<AgentAdapter['checkAvailable']>>>();
     const cliKinds: AdapterKind[] = ['claude', 'codex', 'gemini', 'agy'];
+    const targetCwd = cwdOverride ?? runtime.cwd;
     await Promise.all(
       cliKinds.map(async (kind) => {
         const adapter = this.adapters.get(kind);
         if (!adapter) return;
-        cliStatus.set(kind, await adapter.checkAvailable(kind, undefined, runtime.cwd));
+        cliStatus.set(kind, await adapter.checkAvailable(kind, undefined, targetCwd));
       }),
     );
 
@@ -1277,7 +1632,12 @@ export class WorkspaceHub {
     return true;
   }
 
-  async testAgentConnection(runtime: WorkspaceRuntime, raw: Record<string, unknown>, validAdapters: ReadonlySet<AdapterKind>) {
+  async testAgentConnection(
+    runtime: WorkspaceRuntime,
+    raw: Record<string, unknown>,
+    validAdapters: ReadonlySet<AdapterKind>,
+    cwdOverride?: string,
+  ) {
     const adapterKind =
       typeof raw.adapter === 'string' && validAdapters.has(raw.adapter as AdapterKind)
         ? (raw.adapter as AdapterKind)
@@ -1300,7 +1660,7 @@ export class WorkspaceHub {
       apiKey,
     };
 
-    return adapter.checkAvailable(draft.command ?? adapterKind, draft, runtime.cwd);
+    return adapter.checkAvailable(draft.command ?? adapterKind, draft, cwdOverride ?? runtime.cwd);
   }
 
   persistWorkspacePreferences(runtime: WorkspaceRuntime, edited: readonly (keyof BrainstormConfig)[]): void {
@@ -1310,6 +1670,8 @@ export class WorkspaceHub {
     }
     this.registry.updatePreferences(runtime.id, {
       permissionMode: runtime.config.permissionMode,
+      workspaceConcurrency: runtime.config.workspaceConcurrency ?? 'serial',
+      workspaceConcurrencyExplicit: runtime.workspaceConcurrencyExplicit,
       fallbackTarget: runtime.config.fallbackTarget,
       maxAutoHops: runtime.config.maxAutoHops,
       ...(runtime.config.maxTurnsPerWave !== undefined ? { maxTurnsPerWave: runtime.config.maxTurnsPerWave } : {}),

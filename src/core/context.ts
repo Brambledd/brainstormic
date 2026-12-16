@@ -1,15 +1,22 @@
-import type {
-  ActiveTurnSnapshot,
-  AgentConfig,
-  Message,
-  PermissionMode,
-  PingPongWarning,
-  SessionCompaction,
-  StructuredPrompt,
-  StructuredPromptMessage,
-  TurnPromptSummary,
-  VerificationReport,
+import { createHash } from 'node:crypto';
+import {
+  VERIFIED_NATIVE_DEDUP_ADAPTERS,
+  type ActiveTurnSnapshot,
+  type AgentConfig,
+  type Message,
+  type PermissionMode,
+  type PingPongWarning,
+  type SessionCompaction,
+  type StaticAction,
+  type StaticDeliveryRecord,
+  type StructuredPrompt,
+  type StructuredPromptMessage,
+  type TurnPromptSummary,
+  type VerificationReport,
 } from './types.js';
+
+export const STATIC_PROMPT_TEMPLATE_VERSION = 'brainstormic-static-v1';
+export const DEFAULT_MAX_STATIC_SKIPS = 5;
 
 export type PromptScenario =
   | 'free-pass'
@@ -45,6 +52,16 @@ export interface AssemblePromptInput {
   readonly livePeerTurns?: readonly ActiveTurnSnapshot[];
   /** Name of the sibling currently holding the workspace write lease (when auto-downgraded to read-only). */
   readonly writeLeaseHolderName?: string;
+  /** Enable SHA-256 static section deduplication for verified resumed native sessions. */
+  readonly nativeContextDedup?: boolean;
+  /** Adapter native resume support flag (resolved in room). */
+  readonly supportsNativeResume?: boolean;
+  /** Previously confirmed static section delivery state on the active slot. */
+  readonly staticDelivery?: StaticDeliveryRecord;
+  /** Active native session ID for this turn, if bound. */
+  readonly currentSessionId?: string;
+  /** Max consecutive skip turns before forcing a periodic refresh (default 5). */
+  readonly maxStaticSkips?: number;
 }
 
 /**
@@ -167,6 +184,7 @@ function buildScenarioRules(scenario: PromptScenario, remainingHops?: number): s
 }
 
 interface WindowedMessage {
+  readonly index: number;
   readonly message: Message;
   readonly header: string;
   readonly body: string;
@@ -174,41 +192,523 @@ interface WindowedMessage {
   readonly truncated: boolean;
 }
 
-function selectWindowedMessages(messages: readonly Message[], budgetChars: number): WindowedMessage[] {
-  if (messages.length === 0) return [];
+type TimelineWindowEntry =
+  | { readonly kind: 'message'; readonly item: WindowedMessage; readonly block: string }
+  | { readonly kind: 'omission'; readonly count: number; readonly startSeq: number; readonly endSeq: number; readonly block: string };
 
-  const perMessageCap = Math.max(800, Math.floor(budgetChars * 0.45));
-  const selected: WindowedMessage[] = [];
-  let usedChars = 0;
+interface WindowSelectionResult {
+  readonly messages: readonly WindowedMessage[];
+  readonly entries: readonly TimelineWindowEntry[];
+  readonly totalChars: number;
+  readonly overflowed: boolean;
+  readonly omissionNoticeOmitted: boolean;
+}
 
-  // Walk from newest to oldest so the most recent turns are always kept within budget.
+function padSeq(seq: number): string {
+  return `#${String(seq).padStart(3, '0')}`;
+}
+
+function buildMessageSource(msg: Message): { readonly header: string; readonly trimmed: string } {
+  const tag = msg.phase ? ` [${msg.phase}]` : '';
+  const header = `### ${msg.senderName}${tag}`;
+  const rawQuote = msg.meta?.quote as { seq?: number; senderName?: string; excerpt?: string } | undefined;
+  const quotePrefix =
+    rawQuote && typeof rawQuote.excerpt === 'string' && rawQuote.excerpt.trim()
+      ? `> [引用${rawQuote.seq != null ? ` ${padSeq(rawQuote.seq)}` : ''}${rawQuote.senderName ? ` ${rawQuote.senderName}` : ''}] ${rawQuote.excerpt.trim()}\n\n`
+      : '';
+  return {
+    header,
+    trimmed: `${quotePrefix}${msg.content.trim()}`,
+  };
+}
+
+function formatWindowedMessage(
+  index: number,
+  msg: Message,
+  maxBlockChars: number,
+  perMessageCap: number,
+): WindowedMessage | null {
+  if (maxBlockChars <= 0) return null;
+  const { header, trimmed } = buildMessageSource(msg);
+  const fullBody = truncateHeadTail(trimmed, perMessageCap);
+  const fullBlock = `${header}\n${fullBody}`;
+  if (fullBlock.length <= maxBlockChars) {
+    return {
+      index,
+      message: msg,
+      header,
+      body: fullBody,
+      block: fullBlock,
+      truncated: fullBody.length < trimmed.length,
+    };
+  }
+
+  // Ultra-tiny budget: prioritize preserving the latest body content instead of letting header consume the budget.
+  if (maxBlockChars <= header.length + 12) {
+    const body = truncateHeadTail(trimmed, maxBlockChars);
+    return {
+      index,
+      message: msg,
+      header,
+      body,
+      block: body,
+      truncated: body.length < trimmed.length,
+    };
+  }
+
+  const maxBodyChars = Math.min(perMessageCap, maxBlockChars - header.length - 1);
+  const body = truncateHeadTail(trimmed, maxBodyChars);
+  const block = `${header}\n${body}`;
+  return {
+    index,
+    message: msg,
+    header,
+    body,
+    block,
+    truncated: body.length < trimmed.length,
+  };
+}
+
+function makeOmissionEntry(candidates: readonly Message[], gapStart: number, gapEnd: number): TimelineWindowEntry {
+  const count = gapEnd - gapStart + 1;
+  const startSeq = candidates[gapStart]!.seq;
+  const endSeq = candidates[gapEnd]!.seq;
+  const range = count === 1 ? padSeq(startSeq) : `${padSeq(startSeq)}–${padSeq(endSeq)}`;
+  return {
+    kind: 'omission',
+    count,
+    startSeq,
+    endSeq,
+    block: `[已按预算省略 ${count} 条记录：${range}]`,
+  };
+}
+
+function buildTimelineEntries(
+  candidates: readonly Message[],
+  selectedItems: readonly WindowedMessage[],
+  includeOmissions: boolean,
+): { readonly entries: TimelineWindowEntry[]; readonly totalChars: number; readonly hadGaps: boolean } {
+  if (selectedItems.length === 0) {
+    return { entries: [], totalChars: 0, hadGaps: candidates.length > 0 };
+  }
+  const entries: TimelineWindowEntry[] = [];
+  let hadGaps = false;
+  let prevIdx = -1;
+
+  for (const item of selectedItems) {
+    if (item.index > prevIdx + 1) {
+      hadGaps = true;
+      if (includeOmissions) {
+        entries.push(makeOmissionEntry(candidates, prevIdx + 1, item.index - 1));
+      }
+    }
+    entries.push({ kind: 'message', item, block: item.block });
+    prevIdx = item.index;
+  }
+
+  if (prevIdx < candidates.length - 1) {
+    hadGaps = true;
+    if (includeOmissions) {
+      entries.push(makeOmissionEntry(candidates, prevIdx + 1, candidates.length - 1));
+    }
+  }
+
+  const totalChars = entries.reduce((sum, e, idx) => sum + e.block.length + (idx > 0 ? 2 : 0), 0);
+  return { entries, totalChars, hadGaps };
+}
+
+function selectWindowedMessages(messages: readonly Message[], budgetChars: number): WindowSelectionResult {
+  const safeBudget = Math.max(0, Math.floor(budgetChars));
+  if (messages.length === 0 || safeBudget === 0) {
+    return {
+      messages: [],
+      entries: [],
+      totalChars: 0,
+      overflowed: messages.length > 0,
+      omissionNoticeOmitted: messages.length > 0,
+    };
+  }
+
+  // Cap per-message size without allowing the 800-char floor to exceed tiny budgets.
+  const perMessageCap = Math.min(safeBudget, Math.max(800, Math.floor(safeBudget * 0.45)));
+
+  // Fast path: walk newest -> oldest; if every candidate fits within budgetChars, preserve exact legacy behavior.
+  const normalSelected: WindowedMessage[] = [];
+  let normalUsed = 0;
+  let normalOverflow = false;
+
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     if (!msg) continue;
-    const tag = msg.phase ? ` [${msg.phase}]` : '';
-    const header = `### ${msg.senderName}${tag}`;
-    const rawQuote = msg.meta?.quote as { seq?: number; senderName?: string; excerpt?: string } | undefined;
-    const quotePrefix =
-      rawQuote && typeof rawQuote.excerpt === 'string' && rawQuote.excerpt.trim()
-        ? `> [引用${rawQuote.seq != null ? ` #${String(rawQuote.seq).padStart(3, '0')}` : ''}${rawQuote.senderName ? ` ${rawQuote.senderName}` : ''}] ${rawQuote.excerpt.trim()}\n\n`
-        : '';
-    const trimmed = `${quotePrefix}${msg.content.trim()}`;
-    const body = truncateHeadTail(trimmed, perMessageCap);
-    const block = `${header}\n${body}`;
-
-    if (usedChars + block.length > budgetChars && selected.length > 0) {
+    const sep = normalSelected.length > 0 ? 2 : 0;
+    const remaining = safeBudget - normalUsed - sep;
+    const formatted = formatWindowedMessage(i, msg, remaining, perMessageCap);
+    if (!formatted) {
+      normalOverflow = true;
       break;
     }
-    selected.push({ message: msg, header, body, block, truncated: body.length < trimmed.length });
-    usedChars += block.length + 2;
+    // Check whether the un-shrunk message (at perMessageCap) would have exceeded remaining budget.
+    const { header, trimmed } = buildMessageSource(msg);
+    const naturalBody = truncateHeadTail(trimmed, perMessageCap);
+    const naturalLen = header.length + 1 + naturalBody.length;
+    if (naturalLen > remaining && normalSelected.length > 0) {
+      normalOverflow = true;
+      break;
+    }
+    if (naturalLen > remaining && normalSelected.length === 0 && i > 0) {
+      // Even the latest message alone filled the budget, so earlier candidates overflow.
+      normalSelected.push(formatted);
+      normalUsed += sep + formatted.block.length;
+      normalOverflow = true;
+      break;
+    }
+    normalSelected.push(formatted);
+    normalUsed += sep + formatted.block.length;
   }
 
-  selected.reverse();
-  return selected;
+  if (!normalOverflow) {
+    normalSelected.reverse();
+    const built = buildTimelineEntries(messages, normalSelected, false);
+    return {
+      messages: normalSelected,
+      entries: built.entries,
+      totalChars: built.totalChars,
+      overflowed: false,
+      omissionNoticeOmitted: false,
+    };
+  }
+
+  // Smart Window on overflow:
+  // 1. Latest message (highest priority)
+  // 2. Most recent user request
+  // 3. Recent consecutive burst + candidate's first user opening (drop opening first when tight)
+  const selectedByIdx = new Map<number, WindowedMessage>();
+  const noticeReserve = safeBudget >= 600 ? 96 : 0;
+
+  const sortedItems = () => [...selectedByIdx.values()].sort((a, b) => a.index - b.index);
+  const currentChars = (includeNotices: boolean) => buildTimelineEntries(messages, sortedItems(), includeNotices).totalChars;
+
+  const latestIdx = messages.length - 1;
+  const latestFormatted = formatWindowedMessage(latestIdx, messages[latestIdx]!, safeBudget, perMessageCap);
+  if (latestFormatted) {
+    selectedByIdx.set(latestIdx, latestFormatted);
+  }
+
+  let latestUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user') {
+      latestUserIdx = i;
+      break;
+    }
+  }
+
+  let firstUserIdx = -1;
+  for (let i = 0; i < messages.length; i += 1) {
+    if (messages[i]?.role === 'user') {
+      firstUserIdx = i;
+      break;
+    }
+  }
+
+  const trySelect = (idx: number, capOverride?: number, allowTruncateToRemaining = true): boolean => {
+    if (idx < 0 || idx >= messages.length || selectedByIdx.has(idx)) return false;
+    const msg = messages[idx];
+    if (!msg) return false;
+    const effectiveLimit = Math.max(0, safeBudget - noticeReserve);
+    const used = currentChars(false);
+    const remaining = effectiveLimit - used - (selectedByIdx.size > 0 ? 2 : 0);
+    if (remaining <= 0) return false;
+
+    const itemCap = capOverride !== undefined ? Math.min(perMessageCap, capOverride) : perMessageCap;
+    const { header, trimmed } = buildMessageSource(msg);
+    const naturalLen = header.length + 1 + truncateHeadTail(trimmed, itemCap).length;
+    if (!allowTruncateToRemaining && naturalLen > remaining) {
+      return false;
+    }
+    const minReadable = Math.min(naturalLen, header.length + 32);
+    if (remaining < minReadable) return false;
+
+    const formatted = formatWindowedMessage(idx, msg, remaining, itemCap);
+    if (!formatted) return false;
+    selectedByIdx.set(idx, formatted);
+    if (buildTimelineEntries(messages, sortedItems(), safeBudget >= 600).totalChars > safeBudget) {
+      selectedByIdx.delete(idx);
+      return false;
+    }
+    return true;
+  };
+
+  if (latestUserIdx >= 0 && !selectedByIdx.has(latestUserIdx)) {
+    trySelect(latestUserIdx, perMessageCap, true);
+  }
+
+  const shouldReserveForOpening = firstUserIdx >= 0 && !selectedByIdx.has(firstUserIdx) && safeBudget >= 2400;
+  const recentSoftCeiling = shouldReserveForOpening
+    ? Math.floor((safeBudget - noticeReserve) * 0.78)
+    : safeBudget - noticeReserve;
+
+  const fillRecentBurst = (ceiling: number) => {
+    for (let i = messages.length - 2; i >= 0; i -= 1) {
+      if (selectedByIdx.has(i)) continue;
+      if (i === firstUserIdx && shouldReserveForOpening) continue;
+      const used = currentChars(false);
+      if (used >= ceiling) break;
+      const msg = messages[i];
+      if (!msg) continue;
+      const { header, trimmed } = buildMessageSource(msg);
+      const naturalLen = header.length + 1 + truncateHeadTail(trimmed, perMessageCap).length;
+      if (used + 2 + naturalLen > ceiling) break;
+      if (!trySelect(i, perMessageCap, false)) break;
+    }
+  };
+
+  fillRecentBurst(recentSoftCeiling);
+
+  // Try candidate's first user opening; drop it cleanly if remaining space is insufficient.
+  if (firstUserIdx >= 0 && !selectedByIdx.has(firstUserIdx)) {
+    const openingCap = Math.min(perMessageCap, Math.max(240, Math.floor(safeBudget * 0.2)));
+    trySelect(firstUserIdx, openingCap, true);
+  }
+
+  // Backfill any unused budget with more recent consecutive turns.
+  fillRecentBurst(safeBudget - noticeReserve);
+
+  const finalItems = sortedItems();
+  const withNotices = buildTimelineEntries(messages, finalItems, true);
+  if (withNotices.totalChars <= safeBudget) {
+    return {
+      messages: finalItems,
+      entries: withNotices.entries,
+      totalChars: withNotices.totalChars,
+      overflowed: true,
+      omissionNoticeOmitted: false,
+    };
+  }
+
+  // Tiny-budget fallback: drop omission notices from rendered prompt when they cannot fit within budgetChars,
+  // while still reporting exact droppedMessages in TurnPromptSummary.
+  const withoutNotices = buildTimelineEntries(messages, finalItems, false);
+  return {
+    messages: finalItems,
+    entries: withoutNotices.entries,
+    totalChars: withoutNotices.totalChars,
+    overflowed: true,
+    omissionNoticeOmitted: withoutNotices.hadGaps,
+  };
 }
 
-function buildSystemSections(input: AssemblePromptInput): string[] {
+export interface StaticDeliveryDecision {
+  readonly action: StaticAction;
+  readonly reason: string;
+  readonly skipStatic: boolean;
+  readonly digest: string;
+  readonly hasProjectMemory: boolean;
+  readonly hasPinnedBrief: boolean;
+  readonly hasCompaction: boolean;
+  readonly nextSkipsOnSuccess: number;
+  readonly emitMemoryRemovedNotice: boolean;
+  readonly emitCompactionRemovedNotice: boolean;
+  readonly emitPinnedBriefRevokedNotice: boolean;
+}
+
+/**
+ * Compute a deterministic SHA-256 digest over the stable prompt segments
+ * (template version, identity & aliases, role, teammate roster, project memory,
+ * and compaction milestone ID/boundary/summary). Dynamic turn fields are excluded.
+ */
+export function computeStaticContextDigest(input: AssemblePromptInput): string {
+  const { agent, allAgents, projectMemory, activeCompaction } = input;
+  const payload = [
+    STATIC_PROMPT_TEMPLATE_VERSION,
+    agent.id,
+    agent.name,
+    [...agent.aliases],
+    agent.role,
+    buildTeammateRoster(agent.id, allAgents),
+    projectMemory?.trim() ? projectMemory.trim() : null,
+    activeCompaction?.summary.trim()
+      ? {
+          id: activeCompaction.id,
+          upToSeq: activeCompaction.upToSeq,
+          coveredMessageCount: activeCompaction.coveredMessageCount,
+          summary: activeCompaction.summary.trim(),
+        }
+      : null,
+  ];
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+export function decideStaticDelivery(
+  input: AssemblePromptInput,
+  options?: { readonly includeStructured?: boolean },
+): StaticDeliveryDecision {
+  const digest = computeStaticContextDigest(input);
+  const hasProjectMemory = Boolean(input.projectMemory?.trim());
+  const hasPinnedBrief = Boolean(input.pinnedBrief?.trim());
+  const hasCompaction = Boolean(input.activeCompaction?.summary.trim());
+  const prev = input.staticDelivery;
+  const maxSkips = input.maxStaticSkips ?? DEFAULT_MAX_STATIC_SKIPS;
+
+  const base = {
+    digest,
+    hasProjectMemory,
+    hasPinnedBrief,
+    hasCompaction,
+  };
+
+  if (!input.nativeContextDedup) {
+    return {
+      ...base,
+      action: 'disabled',
+      reason: 'config_disabled',
+      skipStatic: false,
+      nextSkipsOnSuccess: 0,
+      emitMemoryRemovedNotice: false,
+      emitCompactionRemovedNotice: false,
+      emitPinnedBriefRevokedNotice: false,
+    };
+  }
+
+  if (options?.includeStructured) {
+    return {
+      ...base,
+      action: 'disabled',
+      reason: 'structured_http',
+      skipStatic: false,
+      nextSkipsOnSuccess: 0,
+      emitMemoryRemovedNotice: false,
+      emitCompactionRemovedNotice: false,
+      emitPinnedBriefRevokedNotice: false,
+    };
+  }
+
+  const supportsResume = input.supportsNativeResume ?? false;
+  if (!supportsResume || !VERIFIED_NATIVE_DEDUP_ADAPTERS.has(input.agent.adapter)) {
+    return {
+      ...base,
+      action: 'disabled',
+      reason: 'adapter_unverified',
+      skipStatic: false,
+      nextSkipsOnSuccess: 0,
+      emitMemoryRemovedNotice: false,
+      emitCompactionRemovedNotice: false,
+      emitPinnedBriefRevokedNotice: false,
+    };
+  }
+
+  const sameNativeThread = Boolean(
+    input.hasNativeSession && prev && (!input.currentSessionId || prev.sessionId === input.currentSessionId),
+  );
+  const emitMemoryRemovedNotice = Boolean(sameNativeThread && prev?.hadProjectMemory && !hasProjectMemory);
+  const emitCompactionRemovedNotice = Boolean(sameNativeThread && prev?.hadCompaction && !hasCompaction);
+  const emitPinnedBriefRevokedNotice = Boolean(sameNativeThread && prev?.hadPinnedBrief && !hasPinnedBrief);
+
+  if (!input.hasNativeSession) {
+    return {
+      ...base,
+      action: 'full',
+      reason: 'no_native_session',
+      skipStatic: false,
+      nextSkipsOnSuccess: 0,
+      emitMemoryRemovedNotice,
+      emitCompactionRemovedNotice,
+      emitPinnedBriefRevokedNotice,
+    };
+  }
+
+  if (!input.currentSessionId) {
+    return {
+      ...base,
+      action: 'full',
+      reason: 'missing_session_id',
+      skipStatic: false,
+      nextSkipsOnSuccess: 0,
+      emitMemoryRemovedNotice,
+      emitCompactionRemovedNotice,
+      emitPinnedBriefRevokedNotice,
+    };
+  }
+
+  if (!prev) {
+    return {
+      ...base,
+      action: 'full',
+      reason: 'no_prior_delivery',
+      skipStatic: false,
+      nextSkipsOnSuccess: 0,
+      emitMemoryRemovedNotice,
+      emitCompactionRemovedNotice,
+      emitPinnedBriefRevokedNotice,
+    };
+  }
+
+  if (prev.sessionId !== input.currentSessionId) {
+    return {
+      ...base,
+      action: 'full',
+      reason: 'session_changed',
+      skipStatic: false,
+      nextSkipsOnSuccess: 0,
+      emitMemoryRemovedNotice,
+      emitCompactionRemovedNotice,
+      emitPinnedBriefRevokedNotice,
+    };
+  }
+
+  if (prev.invalidated) {
+    return {
+      ...base,
+      action: 'refresh',
+      reason: 'prior_turn_incomplete',
+      skipStatic: false,
+      nextSkipsOnSuccess: 0,
+      emitMemoryRemovedNotice,
+      emitCompactionRemovedNotice,
+      emitPinnedBriefRevokedNotice,
+    };
+  }
+
+  if (prev.digest !== digest) {
+    return {
+      ...base,
+      action: 'full',
+      reason: 'digest_changed',
+      skipStatic: false,
+      nextSkipsOnSuccess: 0,
+      emitMemoryRemovedNotice,
+      emitCompactionRemovedNotice,
+      emitPinnedBriefRevokedNotice,
+    };
+  }
+
+  if (prev.skips >= maxSkips) {
+    return {
+      ...base,
+      action: 'refresh',
+      reason: 'periodic_refresh',
+      skipStatic: false,
+      nextSkipsOnSuccess: 0,
+      emitMemoryRemovedNotice,
+      emitCompactionRemovedNotice,
+      emitPinnedBriefRevokedNotice,
+    };
+  }
+
+  return {
+    ...base,
+    action: 'skip',
+    reason: 'dedup_hit',
+    skipStatic: true,
+    nextSkipsOnSuccess: prev.skips + 1,
+    emitMemoryRemovedNotice,
+    emitCompactionRemovedNotice,
+    emitPinnedBriefRevokedNotice,
+  };
+}
+
+function buildSystemSections(input: AssemblePromptInput, decision?: StaticDeliveryDecision): string[] {
   const { agent, allAgents, permissionMode, projectMemory, pinnedBrief, scenario, remainingHops } = input;
+  const skipStatic = decision?.skipStatic ?? false;
 
   const permLine =
     permissionMode === 'full'
@@ -217,32 +717,49 @@ function buildSystemSections(input: AssemblePromptInput): string[] {
         ? '当前执行权限：文件编辑模式 (EDIT FILES) — 允许创建/修改工作区文件及执行只读 Git 查询；任意 Shell 写命令仍受限'
         : '当前执行权限：只读安全模式 (READ-ONLY) — 允许读取文件与只读 Git 查询，禁止修改文件或执行写命令';
 
-  const sections: string[] = [
-    [
-      `[Brainstormic 多模型讨论室]`,
-      `你的身份：${agent.name}（主柄：${agent.aliases[0] ?? `@${agent.id}`}）`,
-      `你的角色定位：${agent.role}`,
-      permLine,
-      ``,
-      `同场队友花名册：`,
-      buildTeammateRoster(agent.id, allAgents),
-      ``,
-      buildScenarioRules(scenario, remainingHops),
-    ].join('\n'),
+  const headerLines: string[] = [
+    `[Brainstormic 多模型讨论室]`,
+    `你的身份：${agent.name}（主柄：${agent.aliases[0] ?? `@${agent.id}`}）`,
+    ...(!skipStatic ? [`你的角色定位：${agent.role}`] : []),
+    permLine,
+    ...(!skipStatic
+      ? [``, `同场队友花名册：`, buildTeammateRoster(agent.id, allAgents)]
+      : []),
+    ``,
+    buildScenarioRules(scenario, remainingHops),
+    ...(!skipStatic && !input.hasNativeSession && permissionMode !== 'read-only'
+      ? [
+          `工程协作：合并只读排查，按需读文件。按影响范围定向验证，失败先复现失败用例，避免反复全量重跑。独立交付、跨模块或高风险变更做完整验收。交接时说明已验证范围、失败和剩余风险。`,
+        ]
+      : []),
   ];
 
-  if (projectMemory?.trim()) {
+  const sections: string[] = [headerLines.join('\n')];
+
+  if (!skipStatic && projectMemory?.trim()) {
     sections.push(`[项目级长期记忆（跨会话生效）]\n${projectMemory.trim()}`);
+  } else if (decision?.emitMemoryRemovedNotice) {
+    sections.push(
+      `[项目级长期记忆已移除]\n项目级长期记忆已禁用或清空，本轮起不再适用先前注入的项目记忆内容。`,
+    );
   }
 
   if (pinnedBrief?.trim()) {
     sections.push(`[钉住的讨论背景与硬约束（始终有效）]\n${pinnedBrief.trim()}`);
+  } else if (decision?.emitPinnedBriefRevokedNotice) {
+    sections.push(
+      `[钉住的讨论背景与硬约束已撤销]\n先前钉住的背景约束已被清空，本轮起不再将其视为有效硬约束。`,
+    );
   }
 
-  if (input.activeCompaction?.summary.trim()) {
+  if (!skipStatic && input.activeCompaction?.summary.trim()) {
     const endTag = `#${String(input.activeCompaction.upToSeq).padStart(3, '0')}`;
     sections.push(
       `[前序阶段里程碑压缩摘要（已折叠 #001–${endTag}，共 ${input.activeCompaction.coveredMessageCount} 条）]\n${input.activeCompaction.summary.trim()}`,
+    );
+  } else if (decision?.emitCompactionRemovedNotice) {
+    sections.push(
+      `[前序阶段里程碑压缩摘要已清除]\n先前的压缩里程碑已解除，请以当前讨论室时间线为准。`,
     );
   }
 
@@ -265,6 +782,9 @@ function formatLivePeerProgress(
     if (peer.model) tags.push(peer.model);
     tags.push(`已运行 ${elapsedSec}s`);
     if (peer.hasWriteLease) tags.push('持有工作区写锁');
+    else if (peer.writeScope === 'room') {
+      tags.push(peer.overlapped ? '同目录并行写入中' : '持有本室写许可');
+    }
     if (peer.tool) tags.push(`正在调用 ${peer.tool}`);
     if (peer.pendingInboxCount && peer.pendingInboxCount > 0) {
       tags.push(`信箱待读 ${peer.pendingInboxCount} 条`);
@@ -386,19 +906,24 @@ function getRelevantTimelineMessages(input: AssemblePromptInput): readonly Messa
  * 4. Optional explicit task instruction (roundtable / vote / summarize)
  */
 export function assemblePrompt(input: AssemblePromptInput): string {
-  return renderPrompt(input, selectWindowedMessages(getRelevantTimelineMessages(input), input.budgetChars));
+  const decision = decideStaticDelivery(input, { includeStructured: false });
+  return renderPrompt(input, selectWindowedMessages(getRelevantTimelineMessages(input), input.budgetChars), decision);
 }
 
-function renderPrompt(input: AssemblePromptInput, windowed: readonly WindowedMessage[]): string {
+function renderPrompt(
+  input: AssemblePromptInput,
+  windowed: WindowSelectionResult,
+  decision?: StaticDeliveryDecision,
+): string {
   const { hasNativeSession } = input;
-  const sections = buildSystemSections(input);
-  const directives = buildDirectiveSections(input, windowed);
-  const timelineText = windowed
-    .map((item) => item.block)
+  const sections = buildSystemSections(input, decision);
+  const directives = buildDirectiveSections(input, windowed.messages);
+  const timelineText = windowed.entries
+    .map((entry) => entry.block)
     .join('\n\n');
 
   // Preserve original section ordering: system -> live peer progress / provenance / warnings -> timeline -> taskInstruction
-  const hasFreshVerification = windowed.some((w) => {
+  const hasFreshVerification = windowed.messages.some((w) => {
     if (w.message.phase !== 'verify:report') return false;
     const report = w.message.meta?.verification as VerificationReport | undefined;
     return Boolean(report && !report.stale);
@@ -429,16 +954,31 @@ function renderPrompt(input: AssemblePromptInput, windowed: readonly WindowedMes
  *   (self replies -> `assistant`; human & teammate messages -> `user` with speaker headers)
  */
 export function assembleStructuredPrompt(input: AssemblePromptInput): StructuredPrompt {
-  return renderStructured(input, selectWindowedMessages(getRelevantTimelineMessages(input), input.budgetChars));
+  const decision = decideStaticDelivery(input, { includeStructured: true });
+  return renderStructured(input, selectWindowedMessages(getRelevantTimelineMessages(input), input.budgetChars), decision);
 }
 
-function renderStructured(input: AssemblePromptInput, windowed: readonly WindowedMessage[]): StructuredPrompt {
+function renderStructured(
+  input: AssemblePromptInput,
+  windowed: WindowSelectionResult,
+  decision?: StaticDeliveryDecision,
+): StructuredPrompt {
   const { agent } = input;
-  const system = buildSystemSections(input).join('\n\n---\n\n');
+  const system = buildSystemSections(input, decision).join('\n\n---\n\n');
 
 
   const turns: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-  for (const item of windowed) {
+  for (const entry of windowed.entries) {
+    if (entry.kind === 'omission') {
+      const prev = turns[turns.length - 1];
+      if (prev && prev.role === 'user') {
+        prev.content = `${prev.content}\n\n${entry.block}`;
+      } else {
+        turns.push({ role: 'user', content: entry.block });
+      }
+      continue;
+    }
+    const item = entry.item;
     const isSelf = item.message.role === 'agent' && item.message.senderId === agent.id;
     const role: 'user' | 'assistant' = isSelf ? 'assistant' : 'user';
     const content = isSelf
@@ -460,7 +1000,7 @@ function renderStructured(input: AssemblePromptInput, windowed: readonly Windowe
     turns.unshift({ role: 'user', content: '[讨论上下文继续]' });
   }
 
-  const directives = buildDirectiveSections(input, windowed).join('\n\n---\n\n');
+  const directives = buildDirectiveSections(input, windowed.messages).join('\n\n---\n\n');
   if (directives) {
     const last = turns[turns.length - 1];
     if (last && last.role === 'user') {
@@ -486,6 +1026,7 @@ export interface AssembledTurnPrompts {
   readonly prompt: string;
   readonly structuredPrompt?: StructuredPrompt;
   readonly summary: TurnPromptSummary;
+  readonly staticDecision: StaticDeliveryDecision;
 }
 
 /**
@@ -498,13 +1039,46 @@ export function assembleTurnPrompts(input: AssembleTurnPromptsInput): AssembledT
     input;
   const candidates = getRelevantTimelineMessages(input);
   const windowed = selectWindowedMessages(candidates, budgetChars);
-  const prompt = renderPrompt(input, windowed);
-  const structuredPrompt = includeStructured ? renderStructured(input, windowed) : undefined;
+  const decision = decideStaticDelivery(input, { includeStructured });
+  const prompt = renderPrompt(input, windowed, decision);
+  const structuredPrompt = includeStructured ? renderStructured(input, windowed, decision) : undefined;
 
   const structuredChars = structuredPrompt
     ? structuredPrompt.system.length + structuredPrompt.messages.reduce((sum, m) => sum + m.content.length, 0)
     : prompt.length;
 
+  let staticCharsSent = 0;
+  let savedChars = 0;
+  if (structuredPrompt) {
+    const skippedSystem = buildSystemSections(input, {
+      ...decision,
+      skipStatic: true,
+      emitMemoryRemovedNotice: false,
+      emitCompactionRemovedNotice: false,
+      emitPinnedBriefRevokedNotice: false,
+    }).join('\n\n---\n\n');
+    staticCharsSent = Math.max(0, structuredPrompt.system.length - skippedSystem.length);
+    savedChars = 0;
+  } else if (decision.skipStatic) {
+    const fullPrompt = renderPrompt(input, windowed, {
+      ...decision,
+      skipStatic: false,
+    });
+    savedChars = Math.max(0, fullPrompt.length - prompt.length);
+    staticCharsSent = 0;
+  } else {
+    const skippedPrompt = renderPrompt(input, windowed, {
+      ...decision,
+      skipStatic: true,
+      emitMemoryRemovedNotice: false,
+      emitCompactionRemovedNotice: false,
+      emitPinnedBriefRevokedNotice: false,
+    });
+    staticCharsSent = Math.max(0, prompt.length - skippedPrompt.length);
+    savedChars = 0;
+  }
+
+  const trimmedPinnedBrief = pinnedBrief?.trim() ?? '';
   const sessionIdPreview = sessionId
     ? sessionId.length > 20
       ? `${sessionId.slice(0, 14)}…`
@@ -514,19 +1088,25 @@ export function assembleTurnPrompts(input: AssembleTurnPromptsInput): AssembledT
   return {
     prompt,
     ...(structuredPrompt ? { structuredPrompt } : {}),
+    staticDecision: decision,
     summary: {
       scenario,
       promptChars: structuredChars,
       totalMessages: messages.length,
       candidateMessages: candidates.length,
-      includedMessages: windowed.length,
-      droppedMessages: Math.max(0, candidates.length - windowed.length),
-      truncatedMessages: windowed.filter((w) => w.truncated).length,
+      includedMessages: windowed.messages.length,
+      droppedMessages: Math.max(0, candidates.length - windowed.messages.length),
+      truncatedMessages: windowed.messages.filter((w) => w.truncated).length,
       contextMode: includeStructured ? 'structured-http' : hasNativeSession ? 'native-delta' : 'full-window',
       budgetChars,
-      hasPinnedBrief: Boolean(pinnedBrief?.trim()),
+      hasPinnedBrief: Boolean(trimmedPinnedBrief),
+      ...(trimmedPinnedBrief ? { pinnedBriefChars: trimmedPinnedBrief.length } : {}),
       sessionState,
       ...(sessionIdPreview ? { sessionIdPreview } : {}),
+      staticAction: decision.action,
+      staticReason: decision.reason,
+      staticCharsSent,
+      savedChars,
     },
   };
 }

@@ -14,11 +14,30 @@ export interface CodexParseState {
   hadPriorTextTurn: boolean;
   hadPriorReasoning: boolean;
   streamedItemIds: Set<string>;
+  startedItemIds: Set<string>;
   usage?: TokenUsage;
 }
 
 export function createCodexParseState(): CodexParseState {
-  return { hadPriorTextTurn: false, hadPriorReasoning: false, streamedItemIds: new Set() };
+  return { hadPriorTextTurn: false, hadPriorReasoning: false, streamedItemIds: new Set(), startedItemIds: new Set() };
+}
+
+function summarizeFileChange(item: Record<string, unknown>): string | undefined {
+  if (Array.isArray(item.changes)) {
+    const paths = item.changes
+      .map((c) => (typeof c === 'object' && c !== null ? (c as Record<string, unknown>).path : undefined))
+      .filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+    if (paths.length > 0) {
+      const head = paths.slice(0, 3).join(', ');
+      return (paths.length > 3 ? `${head} 等 ${paths.length} 个文件` : head).slice(0, 80);
+    }
+  }
+  for (const key of ['path', 'file_path', 'target']) {
+    if (typeof item[key] === 'string' && item[key].trim()) {
+      return (item[key] as string).trim().slice(0, 80);
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -40,12 +59,18 @@ export function parseCodexNdjsonEvent(raw: unknown, state: CodexParseState): Age
 
   if (e.type === 'turn.completed' && typeof e.usage === 'object' && e.usage !== null) {
     const u = e.usage as Record<string, unknown>;
-    const input =
-      (typeof u.input_tokens === 'number' ? u.input_tokens : 0) +
-      (typeof u.cached_input_tokens === 'number' ? u.cached_input_tokens : 0);
+    // OpenAI Responses API counts cached_input_tokens as a subset of input_tokens (unlike Anthropic).
+    const input = typeof u.input_tokens === 'number' ? u.input_tokens : 0;
+    const cached = typeof u.cached_input_tokens === 'number' ? u.cached_input_tokens : 0;
     const output = typeof u.output_tokens === 'number' ? u.output_tokens : 0;
-    if (input > 0 || output > 0) {
-      state.usage = { inputTokens: input, outputTokens: output, totalTokens: input + output };
+    if (input > 0 || output > 0 || cached > 0) {
+      state.usage = {
+        inputTokens: input,
+        outputTokens: output,
+        ...(cached > 0 ? { cachedInputTokens: cached } : {}),
+        totalTokens: input + output,
+        cumulative: true,
+      };
     }
     return [];
   }
@@ -58,7 +83,9 @@ export function parseCodexNdjsonEvent(raw: unknown, state: CodexParseState): Age
 
   if (e.type === 'item.started' && typeof e.item === 'object' && e.item !== null) {
     const item = e.item as Record<string, unknown>;
-    const call = typeof item.id === 'string' ? { callId: item.id } : {};
+    const callId = typeof item.id === 'string' ? item.id : undefined;
+    const call = callId ? { callId } : {};
+    if (callId) state.startedItemIds.add(callId);
     if (item.type === 'command_execution') {
       const cmd = typeof item.command === 'string' ? item.command.slice(0, 80) : undefined;
       return [{ type: 'tool_use', ...call, toolName: 'shell', summary: cmd }];
@@ -66,12 +93,26 @@ export function parseCodexNdjsonEvent(raw: unknown, state: CodexParseState): Age
     if (item.type === 'mcp_tool_call' && typeof item.tool === 'string') {
       return [{ type: 'tool_use', ...call, toolName: item.tool }];
     }
+    if (item.type === 'file_change') {
+      return [{ type: 'tool_use', ...call, toolName: 'file_change', summary: summarizeFileChange(item) }];
+    }
     return [];
   }
 
   if (e.type === 'item.completed' && typeof e.item === 'object' && e.item !== null) {
     const item = e.item as Record<string, unknown>;
     const itemId = typeof item.id === 'string' ? item.id : undefined;
+
+    if (item.type === 'file_change') {
+      if (itemId && state.startedItemIds.has(itemId)) {
+        return [{ type: 'tool_end', callId: itemId }];
+      }
+      const events: AgentEvent[] = [
+        { type: 'tool_use', ...(itemId ? { callId: itemId } : {}), toolName: 'file_change', summary: summarizeFileChange(item) },
+      ];
+      if (itemId) events.push({ type: 'tool_end', callId: itemId });
+      return events;
+    }
 
     if (itemId && (item.type === 'command_execution' || item.type === 'mcp_tool_call')) {
       return [{ type: 'tool_end', callId: itemId }];

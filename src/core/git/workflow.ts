@@ -45,6 +45,7 @@ export interface GitCommitPlanResponse {
   readonly repoId: string;
   readonly branch: string;
   readonly headOid: string;
+  readonly headCommittedAtMs?: number;
   readonly treeOid: string;
   readonly files: readonly GitFileEntry[];
   readonly unstagedCount: number;
@@ -225,6 +226,7 @@ export interface GitServiceOptions {
   readonly cwd: string;
   readonly driver?: GitDriver;
   readonly isAgentBusy: () => boolean;
+  readonly acquireExclusive?: (op: string) => { readonly ok: true; readonly release: () => void } | { readonly ok: false; readonly reason: string };
   readonly getPermissionMode: () => PermissionMode;
   readonly isRemote: () => boolean;
   readonly onChanged?: (event: GitChangedEvent) => void;
@@ -236,6 +238,7 @@ export class GitService {
   private readonly cwd: string;
   private readonly driver: GitDriver;
   private readonly isAgentBusy: () => boolean;
+  private readonly acquireExclusive?: (op: string) => { readonly ok: true; readonly release: () => void } | { readonly ok: false; readonly reason: string };
   private readonly getPermissionMode: () => PermissionMode;
   private readonly isRemote: () => boolean;
   private readonly onChanged?: (event: GitChangedEvent) => void;
@@ -261,6 +264,7 @@ export class GitService {
     this.driver = options.driver ?? new GitDriver();
     this.reader = new RemoteReader(this.driver);
     this.isAgentBusy = options.isAgentBusy;
+    this.acquireExclusive = options.acquireExclusive;
     this.getPermissionMode = options.getPermissionMode;
     this.isRemote = options.isRemote;
     this.onChanged = options.onChanged;
@@ -444,11 +448,16 @@ export class GitService {
     if (this.isAgentBusy()) {
       throw new GitServiceError(409, 'WORKSPACE_BUSY', '当前仍有讨论室在运行或等待写入，请等待完成后再操作 Git。');
     }
+    const exclusive = this.acquireExclusive ? this.acquireExclusive(op) : null;
+    if (exclusive && !exclusive.ok) {
+      throw new GitServiceError(409, 'WORKSPACE_BUSY', exclusive.reason);
+    }
     this.activeWriteOp = { op, startedAt: Date.now() };
     this.emitBusyChange(`lock:${op}`);
     return (opts) => {
       if (this.activeWriteOp?.op === op) {
         this.activeWriteOp = null;
+        exclusive?.release();
         if (opts?.silent) return;
         if (opts?.refresh !== false) {
           this.invalidate(`unlock:${op}`);
@@ -1019,11 +1028,17 @@ export class GitService {
         throw new GitServiceError(409, 'UNAVAILABLE_HEAD', '无法确认当前分支或 HEAD 提交。');
       }
 
-      const treeRes = await this.driver.run({
-        cwd: fresh.repoRoot,
-        args: ['write-tree'],
-        isWrite: true,
-      });
+      const [treeRes, headTimeRes] = await Promise.all([
+        this.driver.run({
+          cwd: fresh.repoRoot,
+          args: ['write-tree'],
+          isWrite: true,
+        }),
+        this.driver.run({
+          cwd: fresh.repoRoot,
+          args: ['show', '-s', '--format=%ct', 'HEAD'],
+        }),
+      ]);
       if (treeRes.timedOut || treeRes.exitCode !== 0) {
         throw new GitServiceError(
           treeRes.timedOut ? 504 : 409,
@@ -1035,6 +1050,9 @@ export class GitService {
       if (!/^[0-9a-f]{40,64}$/i.test(treeOid)) {
         throw new GitServiceError(500, 'INVALID_TREE_OID', '暂存区树指纹格式异常。');
       }
+      const headEpochSec = headTimeRes.exitCode === 0 ? Number(headTimeRes.stdout.toString('utf-8').trim()) : NaN;
+      const headCommittedAtMs =
+        Number.isFinite(headEpochSec) && headEpochSec > 0 ? Math.floor(headEpochSec * 1000) : undefined;
 
       const warnings: string[] = ['暂存区由所有讨论室共享，本次将提交当前全部已暂存文件。'];
       const unstagedCount = fresh.counts.unstaged + fresh.counts.untracked;
@@ -1071,6 +1089,7 @@ export class GitService {
         repoId: fresh.repoId,
         branch: fresh.branch,
         headOid: fresh.headOid,
+        ...(headCommittedAtMs !== undefined ? { headCommittedAtMs } : {}),
         treeOid,
         files: stagedFiles,
         unstagedCount,

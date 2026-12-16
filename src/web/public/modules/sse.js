@@ -9,6 +9,7 @@ import {
   runDoctorCheck,
 } from './inspector.js';
 import { minimap } from './minimap.js';
+import { resetFilePreview } from './file-preview.js';
 import { fetchGitStatus, onSessionChangedForGit, renderGitPanel, renderGitTopbarButton } from './git-panel.js';
 import { primeCommitDraftFromTurn } from './git-commit.js';
 import { scrollController } from './scroll-controller.js';
@@ -29,6 +30,7 @@ import {
   refreshSearchAgentOptions,
   renderContextRibbon,
   renderHeaderAndConsole,
+  renderConcurrencyStrip,
   renderLiveBay,
   renderTimelineFull,
   scheduleLiveBayRender,
@@ -61,8 +63,14 @@ export function applyStateSync(snapshot, patch = false) {
   state.removedWorkspace = null;
   if (typeof snapshot.epoch === 'number') state.epoch = snapshot.epoch;
   state.workspacesEnabled = Boolean(snapshot.capabilities?.workspaces);
+  state.worktreesEnabled = Boolean(snapshot.capabilities?.worktrees);
   if (typeof snapshot.registryRevision === 'number') state.registryRevision = snapshot.registryRevision;
   if (Array.isArray(snapshot.workspaces)) state.workspaces = snapshot.workspaces;
+  state.executionRootId = snapshot.executionRootId || 'primary';
+  state.executionAvailable = snapshot.executionAvailable !== false;
+  state.executionUnavailableReason = snapshot.executionUnavailableReason || '';
+  state.worktree = snapshot.worktree || null;
+  state.worktrees = Array.isArray(snapshot.worktrees) ? snapshot.worktrees : [];
 
   state.sessionId = snapshot.sessionId;
   if (scopeChanged) {
@@ -76,6 +84,10 @@ export function applyStateSync(snapshot, patch = false) {
   state.backgroundSessions = !!snapshot.backgroundSessions;
   state.git.supported = Boolean(snapshot.capabilities?.git);
   state.waitingForWorkspace = !!snapshot.waitingForWorkspace;
+  state.waitingInfo = snapshot.waitingInfo || null;
+  state.workspaceConcurrency = snapshot.workspaceConcurrency || snapshot.config?.workspaceConcurrency || 'shared';
+  state.workspaceConcurrencyExplicit = snapshot.workspaceConcurrencyExplicit !== false;
+  state.concurrency = snapshot.concurrency || null;
   state.sessionTitle = snapshot.sessionTitle || '新讨论室';
   state.cwd = snapshot.cwd;
   state.isBusy = snapshot.isBusy;
@@ -88,9 +100,11 @@ export function applyStateSync(snapshot, patch = false) {
   state.decisionLedger = snapshot.decisionLedger || null;
   state.presets = snapshot.presets || [];
   state.effortOptionsByAdapter = snapshot.effortOptionsByAdapter || {};
+  const permissionChanged = state.config?.permissionMode !== snapshot.config?.permissionMode;
   state.config = snapshot.config;
   state.roomMemberIds = Array.isArray(snapshot.roomMemberIds) ? [...snapshot.roomMemberIds] : null;
   state.hasExplicitMembers = Boolean(snapshot.hasExplicitMembers);
+  state.nativeSessions = snapshot.nativeSessions || {};
   state.messages = snapshot.messages || [];
   state.sessions = snapshot.sessions || [];
   state.sessionsByWorkspace.set(state.workspaceId, {
@@ -121,7 +135,7 @@ export function applyStateSync(snapshot, patch = false) {
     renderTimelineFull();
     scrollController.restoreSessionPosition(nextScope);
     onSessionChangedForGit(workspaceChanged);
-    if (state.git.supported) void fetchGitStatus(false);
+    if (state.git.supported && state.executionAvailable !== false) void fetchGitStatus(false);
   } else if (!patch) {
     for (const m of state.messages) {
       appendMessageCard(m, true);
@@ -131,7 +145,13 @@ export function applyStateSync(snapshot, patch = false) {
     refreshRenderedCardVisuals();
     if (!state.messages.length) renderTimelineFull();
   }
+  // Permission changes need a fresh authorization view even when the repo revision stays identical.
+  if (!scopeChanged && permissionChanged && state.git.supported) {
+    state.git.status = null;
+    void fetchGitStatus(false, { permissionChanged: true });
+  }
   renderWorkspaceRecoveryBanner();
+  renderConcurrencyStrip();
   renderHeaderAndConsole();
   if (!state.renamingSessionId) renderSessionList();
   renderNodesAndInspector();
@@ -153,7 +173,9 @@ export function handleWireEvent(ev) {
   switch (ev.type) {
     case 'git_changed': {
       if (!state.git.supported) break;
+      if (state.executionRootId !== 'primary' && state.executionAvailable === false) break;
       if (ev.workspaceId && ev.workspaceId !== state.workspaceId) break;
+      if (ev.executionRootId && ev.executionRootId !== state.executionRootId) break;
       if (ev.reason === 'push') state.git.remote = null;
       if (state.git.status && ev.revision && ev.revision !== state.git.status.revision) {
         if (state.git.activePlan || el.gitDialog?.open) {
@@ -191,6 +213,7 @@ export function handleWireEvent(ev) {
         };
         if (typeof ev.epoch === 'number') state.epoch = ev.epoch;
         state.sessionId = '';
+        resetFilePreview();
         state.isBusy = false;
         state.activeTurns.clear();
         onSessionChangedForGit(true);
@@ -200,6 +223,47 @@ export function handleWireEvent(ev) {
         if (state.rightPanelMode === 'git') renderGitPanel();
       }
       if (!state.renamingSessionId) renderSessionList();
+      break;
+    }
+
+    case 'concurrency_changed': {
+      if (ev.workspaceId && ev.workspaceId !== state.workspaceId) break;
+      if (ev.executionRootId && ev.executionRootId !== state.executionRootId) break;
+      const curRev = state.concurrency?.revision ?? 0;
+      if (typeof ev.revision === 'number' && ev.revision < curRev) break;
+      state.concurrency = ev.concurrency || null;
+      if (ev.concurrency?.mode) state.workspaceConcurrency = ev.concurrency.mode;
+      if (typeof ev.concurrency?.explicit === 'boolean') {
+        state.workspaceConcurrencyExplicit = ev.concurrency.explicit;
+      }
+      const myWaiter = (ev.concurrency?.waitingWriters || []).find((w) => w.sessionId === state.sessionId) || null;
+      state.waitingInfo = myWaiter
+        ? {
+            blockReason: myWaiter.blockReason,
+            queuedAt: myWaiter.queuedAt,
+            blockerSessionId: myWaiter.blockerSessionId,
+            blockerSessionTitle: myWaiter.blockerSessionTitle,
+            blockerAgentName: myWaiter.blockerAgentName,
+          }
+        : null;
+      state.waitingForWorkspace = Boolean(state.waitingInfo) && state.activeTurns.size === 0;
+      renderHeaderAndConsole();
+      renderConcurrencyStrip();
+      renderNodesAndInspector();
+      if (state.rightPanelMode === 'git') renderGitPanel();
+      break;
+    }
+
+    case 'turn_concurrency': {
+      const turn = state.activeTurns.get(ev.agentId);
+      if (turn && (!ev.turnId || turn.turnId === ev.turnId)) {
+        turn.overlapped = Boolean(ev.overlapped);
+        if (ev.writeScope) turn.writeScope = ev.writeScope;
+        renderLiveBay();
+      }
+      if (ev.reason) {
+        pushTelemetry(`并行写入提示：${ev.reason}（本轮将禁用单独回滚）`, 'warn');
+      }
       break;
     }
 
@@ -218,8 +282,10 @@ export function handleWireEvent(ev) {
         const waiting = current?.activity === 'waiting';
         if (waiting || state.waitingForWorkspace || (current?.activity === 'running' && !state.isBusy)) {
           state.waitingForWorkspace = waiting;
+          state.waitingInfo = waiting ? (current?.waitingInfo || state.waitingInfo) : null;
           state.isBusy = waiting || current?.activity === 'running' || state.activeTurns.size > 0;
           renderHeaderAndConsole();
+          renderConcurrencyStrip();
         }
       }
       if (!state.renamingSessionId) renderSessionList();
@@ -250,7 +316,13 @@ export function handleWireEvent(ev) {
         renderHeaderAndConsole();
       }
       appendMessageCard(ev.message, true);
-      if (ev.message?.role !== 'user' && ev.message?.meta?.workspaceChanges?.changedFiles > 0) {
+      const wsMeta = ev.message?.meta?.workspaceChanges;
+      if (
+        ev.message?.role !== 'user' &&
+        wsMeta?.changedFiles > 0 &&
+        wsMeta?.attribution !== 'shared' &&
+        wsMeta?.attribution !== 'unknown'
+      ) {
         primeCommitDraftFromTurn(ev.message);
       }
       renderContextRibbon();
@@ -273,6 +345,8 @@ export function handleWireEvent(ev) {
         configuredPermissionMode: ev.configuredPermissionMode || '',
         effectivePermissionMode: ev.effectivePermissionMode || '',
         hasWriteLease: Boolean(ev.hasWriteLease),
+        writeScope: ev.writeScope || (ev.hasWriteLease ? 'workspace' : 'none'),
+        overlapped: Boolean(ev.overlapped),
         hookSupported: ev.hookSupported !== undefined ? Boolean(ev.hookSupported) : undefined,
         hookStatus: ev.hookStatus || '',
         thinking: '',

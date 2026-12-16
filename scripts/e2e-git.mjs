@@ -1,101 +1,66 @@
 import assert from 'node:assert/strict';
-import { execFileSync, fork } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from 'playwright-core';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { withFixture, runBrowser, fixtureInput, runGit } from './e2e-fixture.mjs';
 
-const cwd = await mkdtemp(join(tmpdir(), 'brainstormic-e2e-git-'));
-const bareRemote = await mkdtemp(join(tmpdir(), 'brainstormic-e2e-remote-'));
-const shotsDir = join(process.cwd(), '.brainstormic', 'git-deliverable');
-mkdirSync(shotsDir, { recursive: true });
+await withFixture('git', async ({ dir, shotsDir }) => {
+  const cwd = dir('repo'), bareRemote = dir('remote');
+  const gitSync = (args, repo = cwd) => runGit(repo, args);
+  // Initialize bare remote + temporary Git repo with pre-staged README, nested long filename, and untracked file
+  gitSync(['init', '--bare', '-b', 'master'], bareRemote);
+  gitSync(['init', '-b', 'master']);
+  gitSync(['config', 'user.name', 'E2E User']);
+  gitSync(['config', 'user.email', 'e2e@example.com']);
+  const nestedRel = 'src/very/deep/nested/directory/with-an-extra-long-module-filename-for-layout-check.ts';
+  mkdirSync(join(cwd, 'src/very/deep/nested/directory'), { recursive: true });
+  writeFileSync(join(cwd, '.gitignore'), '.brainstormic/\nbrainstormic.config*.json\n', 'utf-8');
+  writeFileSync(join(cwd, 'README.md'), '# Demo Project\n', 'utf-8');
+  writeFileSync(join(cwd, nestedRel), 'export const status = "initial";\n', 'utf-8');
+  gitSync(['add', '.gitignore', 'README.md', nestedRel]);
+  gitSync(['commit', '-m', 'initial commit']);
+  gitSync(['remote', 'add', 'origin', bareRemote]);
+  gitSync(['remote','add','upstream',bareRemote]);
+  gitSync(['push', '-u', 'origin', 'master']);
 
-const gitEnv = {
-  ...process.env,
-  GIT_AUTHOR_NAME: 'E2E User',
-  GIT_AUTHOR_EMAIL: 'e2e@example.com',
-  GIT_COMMITTER_NAME: 'E2E User',
-  GIT_COMMITTER_EMAIL: 'e2e@example.com',
-  GIT_CONFIG_NOSYSTEM: '1',
-};
+  // Create pre-staged README change + unstaged nested change + untracked keep.txt
+  writeFileSync(join(cwd, 'README.md'), '# Demo Project\n\nPre-staged docs update.\n', 'utf-8');
+  gitSync(['add', 'README.md']);
+  writeFileSync(join(cwd, 'keep.txt'), 'untracked note should stay untracked\n', 'utf-8');
 
-function gitSync(args, dir = cwd) {
-  return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
-    cwd: dir,
-    env: gitEnv,
-    encoding: 'utf-8',
-    windowsHide: true,
-  }).trim();
-}
+  const agents = [
+    {
+      id: 'coder',
+      name: 'Coder',
+      aliases: ['@coder'],
+      enabled: true,
+      adapter: 'custom-cli',
+      command: process.execPath,
+      extraArgs: [
+        '-e',
+        `
+        ${fixtureInput}
+        const path = require('node:path');
 
-// Initialize bare remote + temporary Git repo with pre-staged README, nested long filename, and untracked file
-gitSync(['init', '--bare', '-b', 'master'], bareRemote);
-gitSync(['init', '-b', 'master']);
-gitSync(['config', 'user.name', 'E2E User']);
-gitSync(['config', 'user.email', 'e2e@example.com']);
-const nestedRel = 'src/very/deep/nested/directory/with-an-extra-long-module-filename-for-layout-check.ts';
-mkdirSync(join(cwd, 'src/very/deep/nested/directory'), { recursive: true });
-writeFileSync(join(cwd, '.gitignore'), '.brainstormic/\nbrainstormic.config*.json\n', 'utf-8');
-writeFileSync(join(cwd, 'README.md'), '# Demo Project\n', 'utf-8');
-writeFileSync(join(cwd, nestedRel), 'export const status = "initial";\n', 'utf-8');
-gitSync(['add', '.gitignore', 'README.md', nestedRel]);
-gitSync(['commit', '-m', 'initial commit']);
-gitSync(['remote', 'add', 'origin', bareRemote]);
-gitSync(['remote','add','upstream',bareRemote]);
-gitSync(['push', '-u', 'origin', 'master']);
+        const target = path.join(process.cwd(), ${JSON.stringify(nestedRel)});
+        fs.writeFileSync(target, 'export const status = "updated-by-agent";\\n', 'utf8');
+        console.log('已更新目标模块的状态字段，请打开本轮改动查看。');
+        `,
+      ],
+    },
+    {
+      id: 'reviewer',
+      name: 'Reviewer',
+      aliases: ['@reviewer'],
+      enabled: true,
+      adapter: 'custom-cli',
+      command: process.execPath,
+      extraArgs: ['-e', 'console.log("已收到评审引用");'],
+    },
+  ];
 
-// Create pre-staged README change + unstaged nested change + untracked keep.txt
-writeFileSync(join(cwd, 'README.md'), '# Demo Project\n\nPre-staged docs update.\n', 'utf-8');
-gitSync(['add', 'README.md']);
-writeFileSync(join(cwd, 'keep.txt'), 'untracked note should stay untracked\n', 'utf-8');
-
-const agents = [
-  {
-    id: 'coder',
-    name: 'Coder',
-    aliases: ['@coder'],
-    enabled: true,
-    adapter: 'custom-cli',
-    command: process.execPath,
-    extraArgs: [
-      '-e',
-      `
-      const fs = require('node:fs');
-      const path = require('node:path');
-      const prompt = fs.readFileSync(0, 'utf8');
-      if (!prompt.trim()) process.exit(1);
-      const target = path.join(process.cwd(), ${JSON.stringify(nestedRel)});
-      fs.writeFileSync(target, 'export const status = "updated-by-agent";\\n', 'utf8');
-      console.log('已更新目标模块的状态字段，请打开本轮改动查看。');
-      `,
-    ],
-  },
-  {
-    id: 'reviewer',
-    name: 'Reviewer',
-    aliases: ['@reviewer'],
-    enabled: true,
-    adapter: 'custom-cli',
-    command: process.execPath,
-    extraArgs: ['-e', 'console.log("已收到评审引用");'],
-  },
-];
-
-async function verify(url) {
-  const executablePath = process.env.E2E_BROWSER_PATH;
-  const browser = await chromium.launch(
-    executablePath ? { executablePath } : process.platform === 'win32' ? { channel: 'msedge' } : {},
-  );
-  try {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    const page = await context.newPage();
-    page.setDefaultTimeout(10000);
-    const errors = [];
-    page.on('pageerror', (e) => errors.push(e.message));
-    await page.route('**/*', (route) =>
-      new URL(route.request().url()).origin === url ? route.continue() : route.abort(),
-    );
+  await runBrowser({ shotsDir, cwd, registry: dir('registry'), agents }, async ({ url, context, page, errors }) => {
     await page.goto(url);
     await page.locator('#btn-toggle-git').waitFor();
 
@@ -141,7 +106,7 @@ async function verify(url) {
     await page.locator('#git-dialog[open]').waitFor();
     await page.locator('.git-review-list .git-file-row', { hasText: 'README.md' }).waitFor();
     const autoPrefilled = await page.locator('#git-commit-message').inputValue();
-    assert.match(autoPrefilled, /已更新目标模块的状态字段/);
+    assert.match(autoPrefilled, /更新目标模块的状态字段/);
     assert.equal(await page.locator('#git-dialog .git-btn-primary').isDisabled(), false);
     await page.locator('#git-commit-message').fill('更新组件状态并保留测试说明');
     await page.screenshot({ path: join(shotsDir, 'commit-review.png') });
@@ -253,48 +218,5 @@ async function verify(url) {
 
     assert.deepEqual(errors, []);
     console.log('PASS Git E2E 全流程（顶栏状态、互斥侧栏、快照引用、部分暂存、过期拦截、本地提交、推送目标、远端差异、脏工作区拦截、确认快进、冲突态与 390/320px 响应式）');
-  } finally {
-    await browser.close();
-  }
-}
-
-let child;
-let exited;
-try {
-  await writeFile(
-    join(cwd, 'brainstormic.config.json'),
-    JSON.stringify({ agents, permissionMode: 'full', allowEdit: true }),
-  );
-  child = fork(new URL('./e2e-server.mjs', import.meta.url), [], {
-    cwd,
-    execArgv: ['--import', import.meta.resolve('tsx')],
-    windowsHide: true,
   });
-  exited = new Promise((resolve) => child.once('exit', resolve));
-  const { url } = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('E2E Git server startup timed out')), 15000);
-    child.once('message', (msg) => {
-      clearTimeout(timer);
-      resolve(msg);
-    });
-    child.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    exited.then((code) => {
-      clearTimeout(timer);
-      reject(new Error('E2E Git server exited: ' + code));
-    });
-  });
-
-  await verify(url);
-} finally {
-  if (child?.pid) {
-    if (child.connected) child.disconnect();
-    const timer = setTimeout(() => child.kill(), 3000);
-    await exited;
-    clearTimeout(timer);
-  }
-  await rm(cwd, { recursive: true, force: true, maxRetries: 4 });
-  await rm(bareRemote, { recursive: true, force: true, maxRetries: 4 });
-}
+});

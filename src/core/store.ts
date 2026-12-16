@@ -599,7 +599,14 @@ export class SessionStore {
   forkSession(
     sourceSessionId: string,
     upToSeq: number,
-    options?: { readonly title?: string; readonly sourceRecord?: SessionRecord },
+    options?: {
+      readonly title?: string;
+      readonly sourceRecord?: SessionRecord;
+      readonly sessionId?: string;
+      readonly cwd?: string;
+      readonly executionRootId?: string;
+      readonly bindingRevision?: number;
+    },
   ): SessionRecord | null {
     if (!isSafeSessionId(sourceSessionId)) return null;
     const source = options?.sourceRecord ?? this.loadSession(sourceSessionId);
@@ -622,7 +629,10 @@ export class SessionStore {
         : undefined;
 
     const now = Date.now();
-    const newId = `bs-${new Date(now).toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
+    const newId =
+      options?.sessionId && isSafeSessionId(options.sessionId)
+        ? options.sessionId
+        : `bs-${new Date(now).toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
     const sourceTitle =
       source.meta.title?.trim() || deriveTitleFromMessages(source.messages, source.meta.pinnedBrief);
     const branchTitle =
@@ -632,7 +642,9 @@ export class SessionStore {
       id: newId,
       createdAt: now,
       updatedAt: now,
-      cwd: source.meta.cwd,
+      cwd: options?.cwd ?? source.meta.cwd,
+      ...(options?.executionRootId ? { executionRootId: options.executionRootId } : {}),
+      ...(options?.bindingRevision !== undefined ? { bindingRevision: options.bindingRevision } : {}),
       title: branchTitle,
       titlePinned: true,
       ...(source.meta.memberIds !== undefined ? { memberIds: [...source.meta.memberIds] } : {}),
@@ -724,6 +736,12 @@ export function rebuildTurns(messages: readonly Message[], recorded: readonly Tu
     if (turn.status === 'running') {
       turn.status = 'canceled';
       turn.error = '进程在回合完成前退出';
+      if (turn.recordVersion && turn.recordVersion >= 2 && turn.writeScope && turn.writeScope !== 'none') {
+        if (turn.attribution !== 'shared') {
+          turn.attribution = 'unknown';
+          turn.attributionReason = '进程在回合完成前退出，文件改动归属无法确认';
+        }
+      }
     }
   }
   return turns;
@@ -772,6 +790,7 @@ export function createTokenSummary() {
       turns: number;
       inputTokens: number;
       outputTokens: number;
+      cachedInputTokens: number;
       thinkingTokens: number;
       totalTokens: number;
       durationMs: number;
@@ -803,6 +822,7 @@ export function createTokenSummary() {
           turns: 0,
           inputTokens: 0,
           outputTokens: 0,
+          cachedInputTokens: 0,
           thinkingTokens: 0,
           totalTokens: 0,
           durationMs: 0,
@@ -827,14 +847,16 @@ export function createTokenSummary() {
       if (u) {
         const inp = typeof u.inputTokens === 'number' ? u.inputTokens : 0;
         const out = typeof u.outputTokens === 'number' ? u.outputTokens : 0;
+        const cached = typeof u.cachedInputTokens === 'number' ? u.cachedInputTokens : 0;
         const think = typeof u.thinkingTokens === 'number' ? u.thinkingTokens : 0;
         const msgTotal = typeof u.totalTokens === 'number' ? u.totalTokens : inp + out;
 
-        if (inp > 0 || out > 0 || think > 0 || msgTotal > 0) {
+        if (inp > 0 || out > 0 || cached > 0 || think > 0 || msgTotal > 0) {
           entry.hasUsage = true;
         }
         entry.inputTokens += inp;
         entry.outputTokens += out;
+        entry.cachedInputTokens += cached;
         entry.thinkingTokens += think;
         entry.totalTokens += msgTotal;
         totalTokens += msgTotal;
@@ -851,6 +873,7 @@ export function createTokenSummary() {
         turns: entry.turns,
         inputTokens: entry.inputTokens,
         outputTokens: entry.outputTokens,
+        cachedInputTokens: entry.cachedInputTokens,
         thinkingTokens: entry.thinkingTokens,
         totalTokens: entry.totalTokens,
         durationMs: entry.durationMs,

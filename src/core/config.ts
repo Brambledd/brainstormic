@@ -1,18 +1,20 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import type { AgentConfig, BrainstormConfig } from './types.js';
+import type { AgentConfig, BrainstormConfig, WorkspaceConcurrencyMode } from './types.js';
 
 export const DEFAULT_CONFIG: BrainstormConfig = {
   version: 1,
   defaultMode: 'free-pass',
   fallbackTarget: 'last-responder',
   permissionMode: 'read-only',
+  workspaceConcurrency: 'shared',
   allowEdit: false,
   maxAutoHops: 6,
   pingPongThreshold: 2,
   maxMentionsPerMessage: 2,
   turnTimeoutMs: 900_000,
   contextBudgetChars: 24_000,
+  nativeContextDedup: false,
   maxTurnsPerWave: 24,
   maxWaveTokens: 0,
   maxWaveDurationMs: 0,
@@ -63,6 +65,7 @@ export const DEFAULT_CONFIG: BrainstormConfig = {
 export function loadConfig(cwd: string, explicitConfigPath?: string): {
   readonly config: BrainstormConfig;
   readonly sourcePath?: string;
+  readonly hasExplicitWorkspaceConcurrency?: boolean;
 } {
   const candidates = explicitConfigPath
     ? [resolve(cwd, explicitConfigPath)]
@@ -77,12 +80,20 @@ export function loadConfig(cwd: string, explicitConfigPath?: string): {
         : raw.allowEdit === true
           ? 'edit'
           : DEFAULT_CONFIG.permissionMode;
+    const hasExplicitConcurrency =
+      raw.workspaceConcurrency === 'shared' || raw.workspaceConcurrency === 'serial';
+    // Legacy configs missing `workspaceConcurrency` preserve serial protection until explicitly enabled.
+    const workspaceConcurrency: WorkspaceConcurrencyMode = hasExplicitConcurrency
+      ? raw.workspaceConcurrency!
+      : 'serial';
     return {
       sourcePath: path,
+      hasExplicitWorkspaceConcurrency: hasExplicitConcurrency,
       config: {
         ...DEFAULT_CONFIG,
         ...raw,
         permissionMode,
+        workspaceConcurrency,
         allowEdit: permissionMode !== 'read-only',
         agents: raw.agents ? raw.agents.map((a) => ({ ...a })) : DEFAULT_CONFIG.agents.map((a) => ({ ...a })),
       },
@@ -90,6 +101,7 @@ export function loadConfig(cwd: string, explicitConfigPath?: string): {
   }
 
   return {
+    hasExplicitWorkspaceConcurrency: true,
     config: {
       ...DEFAULT_CONFIG,
       agents: DEFAULT_CONFIG.agents.map((a) => ({ ...a, aliases: [...a.aliases] })),

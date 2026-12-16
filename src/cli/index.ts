@@ -121,7 +121,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { config, sourcePath } = loadConfig(cli.cwd, cli.configPath);
+  const { config, sourcePath, hasExplicitWorkspaceConcurrency } = loadConfig(cli.cwd, cli.configPath);
   // Flags are per-run overrides: they apply in memory only and are kept out of the
   // config file unless the user later picks that same setting in the Web UI.
   const cliOverrides: (keyof BrainstormConfig)[] = [];
@@ -281,6 +281,7 @@ async function main(): Promise<void> {
       store,
       newSession: cli.newSession,
       cliOverrides,
+      workspaceConcurrencyExplicit: hasExplicitWorkspaceConcurrency,
     });
 
     console.log(`

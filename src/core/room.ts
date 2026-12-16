@@ -2,8 +2,8 @@ import { TurnTiming } from './turn-timing.js';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { CodexAdapter } from '../adapters/codex.js';
-import { CheckpointManager, type RollbackResult, type TurnDiffReport } from './checkpoint.js';
-import { assembleTurnPrompts, type PromptScenario } from './context.js';
+import { CheckpointManager, type RollbackResult, type TurnDiffReport, type TurnDiffResult, type WorkspaceSnapshot } from './checkpoint.js';
+import { assembleTurnPrompts, type PromptScenario, type StaticDeliveryDecision } from './context.js';
 import { resolveSecretValue } from './config.js';
 import { PassLoopTracker } from './guards.js';
 import { TurnInboxManager } from './inbox.js';
@@ -52,16 +52,21 @@ import {
   type SessionCompaction,
   type SessionMeta,
   type SessionRecord,
+  type StaticDeliveryRecord,
   type ThinkingChannel,
   type TokenUsage,
+  type TurnAttribution,
   type TurnDiagnostics,
   type TurnProcess,
   type TurnPromptSummary,
   type TurnRecord,
   type TurnStatus,
+  type TurnWorkspaceChangeSummary,
+  type TurnWriteScope,
   type VerificationReport,
   type VoteResult,
 } from './types.js';
+import { WorkspaceCoordinator, type WritePermit } from './workspace-coordinator.js';
 import { buildVotePrompt, formatVoteResultMarkdown, tallyVotes } from './vote.js';
 
 /** Shared by rooms operating on the same working tree in one server. */
@@ -72,12 +77,21 @@ export interface WorkspaceLease {
 
 export interface BrainstormRoomOptions {
   readonly workspaceLease?: WorkspaceLease;
+  readonly workspaceCoordinator?: WorkspaceCoordinator;
   readonly config: BrainstormConfig;
   readonly adapters: ReadonlyMap<AdapterKind, AgentAdapter>;
   readonly cwd: string;
   readonly store?: SessionStore;
   readonly existingSession?: SessionRecord;
+  readonly sessionId?: string;
   readonly initialMemberIds?: readonly string[];
+  readonly executionRootId?: string;
+  readonly bindingRevision?: number;
+  readonly memoryCwd?: string;
+  readonly checkpointStorageDir?: string;
+  readonly inboxStorageDir?: string;
+  readonly executionAvailable?: boolean;
+  readonly executionUnavailableReason?: string;
 }
 
 interface WaveBudget {
@@ -180,6 +194,8 @@ interface MutableActiveTurn {
   abortReason?: string;
   readonly effectivePermissionMode: PermissionMode;
   readonly hasWriteLease: boolean;
+  readonly writeScope: TurnWriteScope;
+  overlapped: boolean;
   thinking: string;
   thinkingChannel?: ThinkingChannel;
   readonly steps: ProcessStep[];
@@ -277,19 +293,80 @@ function waitForPromiseOrAbort(promise: Promise<unknown>, signals: readonly Abor
   });
 }
 
+function stripCumulativeUsage(usage: TokenUsage): TokenUsage {
+  const inputTokens = usage.inputTokens ?? 0;
+  const outputTokens = usage.outputTokens ?? 0;
+  const cachedInputTokens = usage.cachedInputTokens ?? 0;
+  const thinkingTokens = usage.thinkingTokens ?? 0;
+  const totalTokens = getTokenUsageTotal(usage);
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+    ...(thinkingTokens > 0 ? { thinkingTokens } : {}),
+    totalTokens,
+  };
+}
+
+function computeCumulativeUsageDelta(prev: TokenUsage | undefined, current: TokenUsage): TokenUsage {
+  const clean = stripCumulativeUsage(current);
+  if (!prev) return clean;
+  const prevTotal = getTokenUsageTotal(prev);
+  const curTotal = getTokenUsageTotal(clean);
+  const prevIn = prev.inputTokens ?? 0;
+  const curIn = clean.inputTokens ?? 0;
+  const prevOut = prev.outputTokens ?? 0;
+  const curOut = clean.outputTokens ?? 0;
+  // Counter reset (thread switched / CLI auto-compacted): treat current reading as fresh baseline.
+  if (curTotal < prevTotal || curIn < prevIn || curOut < prevOut) {
+    return clean;
+  }
+  const deltaIn = Math.max(0, curIn - prevIn);
+  const deltaOut = Math.max(0, curOut - prevOut);
+  const deltaCached = Math.max(0, (clean.cachedInputTokens ?? 0) - (prev.cachedInputTokens ?? 0));
+  const deltaThink = Math.max(0, (clean.thinkingTokens ?? 0) - (prev.thinkingTokens ?? 0));
+  const deltaTotal = Math.max(0, curTotal - prevTotal);
+  return {
+    inputTokens: deltaIn,
+    outputTokens: deltaOut,
+    ...(deltaCached > 0 ? { cachedInputTokens: deltaCached } : {}),
+    ...(deltaThink > 0 ? { thinkingTokens: deltaThink } : {}),
+    totalTokens: deltaTotal,
+  };
+}
+
 function mergeTokenUsage(a?: TokenUsage, b?: TokenUsage): TokenUsage | undefined {
-  if (!a) return b;
-  if (!b) return a;
+  if (!a) return b ? stripCumulativeUsage(b) : undefined;
+  if (!b) return stripCumulativeUsage(a);
   const inputTokens = (a.inputTokens ?? 0) + (b.inputTokens ?? 0);
   const outputTokens = (a.outputTokens ?? 0) + (b.outputTokens ?? 0);
+  const cachedInputTokens = (a.cachedInputTokens ?? 0) + (b.cachedInputTokens ?? 0);
   const thinkingTokens = (a.thinkingTokens ?? 0) + (b.thinkingTokens ?? 0);
   const totalTokens = getTokenUsageTotal(a) + getTokenUsageTotal(b);
   return {
     inputTokens,
     outputTokens,
+    ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
     ...(thinkingTokens > 0 ? { thinkingTokens } : {}),
     totalTokens,
   };
+}
+
+const LEASE_COORDINATORS = new WeakMap<WorkspaceLease, WorkspaceCoordinator>();
+
+function resolveSharedCoordinator(
+  options: Pick<BrainstormRoomOptions, 'workspaceCoordinator' | 'workspaceLease' | 'config'>,
+): WorkspaceCoordinator {
+  if (options.workspaceCoordinator) return options.workspaceCoordinator;
+  if (options.workspaceLease) {
+    let coord = LEASE_COORDINATORS.get(options.workspaceLease);
+    if (!coord) {
+      coord = new WorkspaceCoordinator({ mode: options.config.workspaceConcurrency ?? 'serial' });
+      LEASE_COORDINATORS.set(options.workspaceLease, coord);
+    }
+    return coord;
+  }
+  return new WorkspaceCoordinator({ mode: options.config.workspaceConcurrency ?? 'serial' });
 }
 
 export class BrainstormRoom {
@@ -323,10 +400,52 @@ export class BrainstormRoom {
     Set<{ readonly controller: AbortController; readonly settled: Promise<void> }>
   >();
   private readonly workspaceLease: WorkspaceLease;
-  private waitingWriters = 0;
+  private readonly coordinator: WorkspaceCoordinator;
+  private readonly memoryCwd: string;
+  private readonly executionRootId: string;
+  private bindingRevision: number;
+  private executionAvailable: boolean;
+  private executionUnavailableReason?: string;
 
   get waitingForWorkspace(): boolean {
-    return this.waitingWriters > 0 && this.activeTurns.size === 0;
+    return this.coordinator.isSessionWaiting(this.meta.id) && this.activeTurns.size === 0;
+  }
+
+  getWorkspaceWaiterInfo() {
+    return this.coordinator.getWaitersForSession(this.meta.id)[0] ?? null;
+  }
+
+  getCwd(): string {
+    return this.cwd;
+  }
+
+  getExecutionRootId(): string {
+    return this.executionRootId;
+  }
+
+  getBindingRevision(): number {
+    return this.bindingRevision;
+  }
+
+  isExecutionAvailable(): boolean {
+    return this.executionAvailable;
+  }
+
+  getExecutionUnavailableReason(): string | undefined {
+    return this.executionUnavailableReason;
+  }
+
+  setExecutionAvailability(
+    available: boolean,
+    reason?: string,
+    nextBindingRevision?: number,
+  ): void {
+    this.executionAvailable = available;
+    this.executionUnavailableReason = available ? undefined : reason;
+    if (nextBindingRevision !== undefined) {
+      this.bindingRevision = nextBindingRevision;
+      this.meta.bindingRevision = nextBindingRevision;
+    }
   }
 
   private readonly inboxManager: TurnInboxManager;
@@ -348,10 +467,16 @@ export class BrainstormRoom {
   constructor(options: BrainstormRoomOptions) {
     this.config = options.config;
     this.workspaceLease = options.workspaceLease ?? { holder: null };
+    this.coordinator = resolveSharedCoordinator(options);
     this.adapters = options.adapters;
     this.cwd = options.cwd;
+    this.memoryCwd = options.memoryCwd ?? options.cwd;
+    this.executionRootId = options.existingSession?.meta.executionRootId ?? options.executionRootId ?? 'primary';
+    this.bindingRevision = options.existingSession?.meta.bindingRevision ?? options.bindingRevision ?? 0;
+    this.executionAvailable = options.executionAvailable ?? true;
+    this.executionUnavailableReason = options.executionUnavailableReason;
     this.store = options.store;
-    this.checkpoints = new CheckpointManager(this.cwd);
+    this.checkpoints = new CheckpointManager(this.cwd, options.checkpointStorageDir);
     this.loopTracker = new PassLoopTracker(options.config.pingPongThreshold);
 
     if (options.existingSession) {
@@ -376,7 +501,7 @@ export class BrainstormRoom {
       this.activeCompaction = options.existingSession.compaction;
     } else {
       const now = Date.now();
-      const id = `bs-${new Date(now).toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
+      const id = options.sessionId ?? `bs-${new Date(now).toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
       const knownIds = new Set(this.config.agents.map((a) => a.id));
       const initialMembers =
         options.initialMemberIds !== undefined
@@ -387,29 +512,37 @@ export class BrainstormRoom {
         createdAt: now,
         updatedAt: now,
         cwd: options.cwd,
+        ...(this.executionRootId !== 'primary'
+          ? { executionRootId: this.executionRootId, bindingRevision: this.bindingRevision }
+          : {}),
         ...(initialMembers !== undefined ? { memberIds: initialMembers } : {}),
       };
     }
 
-    this.inboxManager = new TurnInboxManager(this.cwd, this.meta.id, ({ turnId, agentId, agentName, items }) => {
-      const adapter = this.adapters.get(
-        this.config.agents.find((a) => a.id === agentId)?.adapter ?? ('' as AdapterKind),
-      );
-      if (adapter instanceof CodexAdapter) {
-        adapter.markHookVerified(this.cwd);
-      }
-      const itemIds = items.map((it) => it.id);
-      const seqs = items.map((it) => it.seq).filter((s): s is number => typeof s === 'number');
-      this.emit({
-        type: 'inbox_delivered',
-        turnId,
-        agentId,
-        agentName,
-        itemIds,
-        seqs,
-        deliveryState: 'hook_emitted',
-      });
-    });
+    this.inboxManager = new TurnInboxManager(
+      this.cwd,
+      this.meta.id,
+      ({ turnId, agentId, agentName, items }) => {
+        const adapter = this.adapters.get(
+          this.config.agents.find((a) => a.id === agentId)?.adapter ?? ('' as AdapterKind),
+        );
+        if (adapter instanceof CodexAdapter) {
+          adapter.markHookVerified(this.cwd);
+        }
+        const itemIds = items.map((it) => it.id);
+        const seqs = items.map((it) => it.seq).filter((s): s is number => typeof s === 'number');
+        this.emit({
+          type: 'inbox_delivered',
+          turnId,
+          agentId,
+          agentName,
+          itemIds,
+          seqs,
+          deliveryState: 'hook_emitted',
+        });
+      },
+      options.inboxStorageDir,
+    );
   }
 
   private ensurePersisted(): void {
@@ -466,6 +599,8 @@ export class BrainstormRoom {
         lastActivityAt: t.lastActivityAt,
         effectivePermissionMode: t.effectivePermissionMode,
         hasWriteLease: t.hasWriteLease,
+        writeScope: t.writeScope,
+        overlapped: t.overlapped,
         pendingInboxCount: counts.pending,
         deliveredInboxCount: counts.delivered,
         hookSupported: counts.hookSupported,
@@ -727,7 +862,7 @@ export class BrainstormRoom {
 
   promoteLedgerToProjectMemory() {
     if (!this.decisionLedger) return null;
-    const res = mergeLedgerIntoProjectMemory(this.cwd, this.decisionLedger, this.meta.id);
+    const res = mergeLedgerIntoProjectMemory(this.memoryCwd, this.decisionLedger, this.meta.id);
     this.emit({
       type: 'notice',
       level: 'info',
@@ -771,27 +906,135 @@ export class BrainstormRoom {
     return staleIds.length;
   }
 
+  /**
+   * Mark any persisted verification reports whose `directoryChangeGen` is older
+   * than the directory's current change generation as stale (including historical
+   * sessions loaded after another room mutated the directory).
+   */
+  syncDirectoryChangeGen(currentGen: number, reason = '同目录其他讨论室或 Git 操作修改了工作区文件'): number {
+    if (currentGen <= 0) return 0;
+    const staleIds: string[] = [];
+    for (let i = 0; i < this.messages.length; i += 1) {
+      const msg = this.messages[i];
+      if (!msg || msg.phase !== 'verify:report') continue;
+      const report = msg.meta?.verification as VerificationReport | undefined;
+      if (!report || report.stale) continue;
+      if ((report.directoryChangeGen ?? 0) >= currentGen) continue;
+      staleIds.push(msg.id);
+      this.messages[i] = {
+        ...msg,
+        meta: {
+          ...(msg.meta ?? {}),
+          verification: {
+            ...report,
+            stale: true,
+            staleReason: reason,
+          },
+        },
+      };
+    }
+    if (staleIds.length > 0) {
+      this.ensurePersisted();
+      this.store?.appendVerifyStale(this.meta.id, staleIds, reason);
+      this.emit({ type: 'verify_stale', messageIds: staleIds, reason });
+    }
+    return staleIds.length;
+  }
+
   private async executeVerifierInternal(
     verifier: ResolvedVerifier,
     signal: AbortSignal,
   ): Promise<VerificationReport> {
-    this.emit({
-      type: 'notice',
-      level: 'info',
-      text: `🧪 正在执行客观验证：${verifier.name}（${verifier.command}）`,
-    });
-    const report = await runVerifierCommand(this.cwd, verifier, signal);
-    const content = formatVerificationMessageMarkdown(report);
-    this.addMessage({
-      role: 'system',
-      senderId: 'system',
-      senderName: 'Verifier',
-      content,
-      phase: 'verify:report',
-      meta: { verification: report },
-    });
-    this.emit({ type: 'verify_result', report });
-    return report;
+    if (this.coordinator.isExclusiveBusy() || this.workspaceLease.isExternalWriteBusy?.()) {
+      throw new TaskNotAcceptedError('Git 写入或工作区独占操作进行中，暂时无法执行验证。');
+    }
+
+    const opId = `verify-${randomUUID()}`;
+    let hadConcurrentWriters = false;
+    let permit: WritePermit | undefined;
+
+    while (true) {
+      if (signal.aborted || this.lifecycle !== 'active') {
+        throw new TaskNotAcceptedError('验证已取消或房间正在关闭。');
+      }
+      const res = this.coordinator.tryAcquireWritePermit({
+        turnId: opId,
+        kind: 'verifier',
+        sessionId: this.meta.id,
+        agentId: verifier.id,
+        agentName: verifier.name,
+        onOverlap: () => {
+          hadConcurrentWriters = true;
+        },
+      });
+      if (res.ok) {
+        permit = res.permit;
+        hadConcurrentWriters = res.permit.overlapped;
+        break;
+      }
+      if (res.reason === 'exclusive-op' || res.reason === 'persistence-failed') {
+        throw new TaskNotAcceptedError(res.message);
+      }
+      const wait = this.coordinator.waitForTurn(
+        { kind: 'verifier', sessionId: this.meta.id, agentId: verifier.id, agentName: verifier.name },
+        [signal],
+      );
+      const outcome = await wait.promise;
+      if (outcome === 'canceled' || signal.aborted || this.lifecycle !== 'active') {
+        this.coordinator.cancelWaiter(wait.waiterId);
+        throw new TaskNotAcceptedError('验证已在排队期间取消。');
+      }
+      const claimed = this.coordinator.claimAndAcquire(wait.waiterId, {
+        turnId: opId,
+        kind: 'verifier',
+        sessionId: this.meta.id,
+        agentId: verifier.id,
+        agentName: verifier.name,
+        onOverlap: () => {
+          hadConcurrentWriters = true;
+        },
+      });
+      if (claimed.ok) {
+        permit = claimed.permit;
+        hadConcurrentWriters = claimed.permit.overlapped;
+        break;
+      }
+      if (claimed.reason === 'exclusive-op' || claimed.reason === 'persistence-failed') {
+        throw new TaskNotAcceptedError(claimed.message);
+      }
+    }
+
+    try {
+      this.emit({
+        type: 'notice',
+        level: 'info',
+        text: `🧪 正在执行客观验证：${verifier.name}（${verifier.command}）`,
+      });
+      const rawReport = await runVerifierCommand(this.cwd, verifier, signal);
+      if (!verifier.readOnly) {
+        this.coordinator.bumpDirectoryChangeGen();
+      }
+      const report: VerificationReport = {
+        ...rawReport,
+        ...(hadConcurrentWriters ? { hadConcurrentWriters: true } : {}),
+        directoryChangeGen: this.coordinator.getDirectoryChangeGen(),
+      };
+      const content = formatVerificationMessageMarkdown(report);
+      this.addMessage({
+        role: 'system',
+        senderId: 'system',
+        senderName: 'Verifier',
+        content,
+        phase: 'verify:report',
+        meta: { verification: report },
+      });
+      this.emit({ type: 'verify_result', report });
+      return report;
+    } finally {
+      if (permit) {
+        this.coordinator.release(permit.token);
+      }
+    }
   }
 
   async runVerification(verifierId: string): Promise<VerificationReport> {
@@ -810,20 +1053,94 @@ export class BrainstormRoom {
     return this.activeCompaction;
   }
 
+  private checkTurnCheckpointAttribution(turnId: string): {
+    readonly ok: true;
+  } | {
+    readonly ok: false;
+    readonly status: 409;
+    readonly code: 'CHECKPOINT_UNATTRIBUTABLE';
+    readonly error: string;
+  } {
+    const matchedTurn = this.turns.find((t) => t.id === turnId);
+    if (matchedTurn?.recordVersion && matchedTurn.recordVersion >= 2) {
+      if (matchedTurn.overlapped || (matchedTurn.attribution && matchedTurn.attribution !== 'exclusive')) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'CHECKPOINT_UNATTRIBUTABLE',
+          error:
+            matchedTurn.attributionReason ||
+            '该回合在并发写入或异常中断期间执行，文件改动归属无法确认，已禁止单独查看差异或回滚。',
+        };
+      }
+    }
+    const matchedMsg = this.messages.find(
+      (m) =>
+        m.meta?.turnId === turnId ||
+        (m.meta?.workspaceChanges as { checkpointId?: string } | undefined)?.checkpointId === turnId,
+    );
+    const wsMeta = matchedMsg?.meta?.workspaceChanges as
+      | { attribution?: TurnAttribution; attributionReason?: string }
+      | undefined;
+    if (wsMeta?.attribution && wsMeta.attribution !== 'exclusive') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CHECKPOINT_UNATTRIBUTABLE',
+        error:
+          wsMeta.attributionReason ||
+          '该回合在并发写入或异常中断期间执行，文件改动归属无法确认，已禁止单独查看差异或回滚。',
+      };
+    }
+    return { ok: true };
+  }
+
+  getCheckpointDiffResult(turnId: string): TurnDiffResult {
+    const attrCheck = this.checkTurnCheckpointAttribution(turnId);
+    if (!attrCheck.ok) return attrCheck;
+    return this.checkpoints.generateTurnDiffResult(this.meta.id, turnId);
+  }
+
   getCheckpointDiff(turnId: string): TurnDiffReport | null {
-    return this.checkpoints.generateTurnDiff(this.meta.id, turnId);
+    const res = this.getCheckpointDiffResult(turnId);
+    return res.ok ? res.report : null;
   }
 
   rollbackCheckpoint(turnId: string, force = false): RollbackResult {
+    if (!this.executionAvailable) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CHECKPOINT_UNATTRIBUTABLE',
+        error: this.executionUnavailableReason || '当前讨论室绑定的独立工作树不可用，已禁止回滚。',
+      };
+    }
     if (this.workspaceLease.isExternalWriteBusy?.()) {
       throw new TaskNotAcceptedError('Git 写入操作进行中，暂时无法回滚工作区。');
     }
     if (this.isBusy) {
       throw new TaskNotAcceptedError('当前有讨论回合进行中，请先等待或中止后再执行回滚。');
     }
-    const result = this.checkpoints.rollbackTurn(this.meta.id, turnId, { force });
-    if (!result.ok) {
-      return result;
+    const attrCheck = this.checkTurnCheckpointAttribution(turnId);
+    if (!attrCheck.ok) {
+      return attrCheck;
+    }
+    const exclusive = this.coordinator.tryEnterExclusive(`rollback-${turnId}`, '回合回滚', this.meta.id);
+    if (!exclusive.ok) {
+      throw new TaskNotAcceptedError(exclusive.reason);
+    }
+    let result: RollbackResult;
+    try {
+      result = this.checkpoints.rollbackTurn(this.meta.id, turnId, {
+        force,
+        expectedExecutionRootId: this.executionRootId,
+      });
+      if (!result.ok) {
+        return result;
+      }
+      this.coordinator.bumpDirectoryChangeGen();
+    } finally {
+      exclusive.release();
     }
 
     this.markVerificationsStale(`工作区已回滚至回合 ${turnId.slice(0, 8)} 之前`);
@@ -1033,6 +1350,7 @@ export class BrainstormRoom {
         lastSeenSeq: 0,
       });
     }
+    this.asideSessions.clear();
 
     const label =
       mode === 'full'
@@ -1052,6 +1370,47 @@ export class BrainstormRoom {
   /** Backward-compatible boolean helper. */
   setAllowEdit(allowEdit: boolean): boolean {
     return this.setPermissionMode(allowEdit ? 'edit' : 'read-only');
+  }
+
+  getNativeSessionSummaries(): Record<
+    string,
+    { readonly bound: boolean; readonly cumulativeTokens?: number; readonly cumulativeInputTokens?: number }
+  > {
+    const out: Record<
+      string,
+      { readonly bound: boolean; readonly cumulativeTokens?: number; readonly cumulativeInputTokens?: number }
+    > = {};
+    for (const [id, st] of this.agentStates.entries()) {
+      const bound = Boolean((st.sessionId && st.binding) || (st.observerSession?.sessionId && st.observerSession?.binding));
+      if (!bound) continue;
+      const cumulative = st.lastCumulativeUsage;
+      const cumulativeTokens = cumulative ? getTokenUsageTotal(cumulative) : undefined;
+      const cumulativeInputTokens = cumulative?.inputTokens;
+      out[id] = {
+        bound: true,
+        ...(typeof cumulativeTokens === 'number' && cumulativeTokens > 0 ? { cumulativeTokens } : {}),
+        ...(typeof cumulativeInputTokens === 'number' && cumulativeInputTokens > 0 ? { cumulativeInputTokens } : {}),
+      };
+    }
+    return out;
+  }
+
+  resetAgentNativeSession(agentId: string): boolean {
+    const known = this.config.agents.find((a) => a.id === agentId);
+    if (!known) return false;
+    if (this.busyTurnByAgent.has(agentId) || (this.pendingAgentWaiters.get(agentId)?.size ?? 0) > 0) {
+      throw new TaskNotAcceptedError(`智能体「${known.name}」正在执行或排队中，请先停止该节点后再重置上下文。`);
+    }
+    this.asideSessions.delete(agentId);
+    if (this.agentStates.has(agentId)) {
+      this.saveAgentState(agentId, { sessionId: undefined, lastSeenSeq: 0 });
+    }
+    this.emit({
+      type: 'notice',
+      level: 'info',
+      text: `已重置「${known.name}」原生上下文，下轮将轻装开启新线程（保留讨论记录）。`,
+    });
+    return true;
   }
 
   private addMessage(params: Omit<Message, 'id' | 'seq' | 'timestamp'>): Message {
@@ -1127,6 +1486,8 @@ export class BrainstormRoom {
       ...(agent.apiBaseUrl ? { apiBaseUrl: agent.apiBaseUrl } : {}),
       cwd: this.cwd,
       permissionMode,
+      executionRootId: this.executionRootId,
+      bindingRevision: this.bindingRevision,
     };
   }
 
@@ -1144,7 +1505,9 @@ export class BrainstormRoom {
       (b.command ?? '') === (agent.command ?? '') &&
       (b.apiBaseUrl ?? '') === (agent.apiBaseUrl ?? '') &&
       b.cwd === this.cwd &&
-      b.permissionMode === permissionMode
+      b.permissionMode === permissionMode &&
+      (b.executionRootId ?? 'primary') === this.executionRootId &&
+      (b.bindingRevision ?? 0) === this.bindingRevision
     );
   }
 
@@ -1174,7 +1537,12 @@ export class BrainstormRoom {
     if (this.lifecycle !== 'active') {
       throw new TaskNotAcceptedError('房间正在关闭，不能再启动新的回合。');
     }
-    if (this.workspaceLease.isExternalWriteBusy?.()) {
+    if (!this.executionAvailable) {
+      throw new TaskNotAcceptedError(
+        this.executionUnavailableReason || '当前讨论室绑定的工作树不可用，已冻结执行（仅支持只读浏览历史）。',
+      );
+    }
+    if (this.coordinator.isExclusiveBusy() || this.workspaceLease.isExternalWriteBusy?.()) {
       throw new TaskNotAcceptedError('Git 写入操作进行中，请稍候再操作。');
     }
   }
@@ -1464,9 +1832,13 @@ export class BrainstormRoom {
     readonly diagStderr?: string;
     readonly toolsUsed: readonly string[];
     readonly promptSummary?: TurnPromptSummary;
+    readonly promptAttempts?: readonly TurnPromptSummary[];
     readonly configuredPermissionMode?: PermissionMode;
     readonly effectivePermissionMode?: PermissionMode;
     readonly hasWriteLease?: boolean;
+    readonly writeScope?: TurnWriteScope;
+    readonly attribution?: TurnAttribution;
+    readonly attributionReason?: string;
   }): Record<string, unknown> {
     const {
       agent,
@@ -1484,9 +1856,13 @@ export class BrainstormRoom {
       diagStderr,
       toolsUsed,
       promptSummary,
+      promptAttempts,
       configuredPermissionMode,
       effectivePermissionMode,
       hasWriteLease,
+      writeScope,
+      attribution,
+      attributionReason,
     } = params;
 
     const cfgPerm = configuredPermissionMode ?? this.config.permissionMode;
@@ -1504,10 +1880,14 @@ export class BrainstormRoom {
             configuredPermissionMode: cfgPerm,
             effectivePermissionMode: effPerm,
             ...(hasWriteLease !== undefined ? { hasWriteLease } : {}),
+            ...(writeScope !== undefined ? { writeScope } : {}),
+            ...(attribution !== undefined ? { attribution } : {}),
+            ...(attributionReason ? { attributionReason } : {}),
             ...(diagExitCode !== undefined ? { exitCode: diagExitCode } : {}),
             ...(cleanStderr ? { stderr: cleanStderr } : {}),
             ...(toolsUsed.length > 0 ? { toolsUsed } : {}),
             ...(promptSummary ? { promptSummary } : {}),
+            ...(promptAttempts && promptAttempts.length > 0 ? { promptAttempts } : {}),
           }
         : undefined;
 
@@ -1541,7 +1921,15 @@ export class BrainstormRoom {
    */
   private beginTurn(
     opts: TurnExecutionOptions,
-    lease: { readonly effectivePermissionMode: PermissionMode; readonly hasWriteLease: boolean },
+    lease: {
+      readonly turnId?: string;
+      readonly effectivePermissionMode: PermissionMode;
+      readonly hasWriteLease: boolean;
+      readonly writeScope: TurnWriteScope;
+      readonly overlapped: boolean;
+      readonly attribution: TurnAttribution;
+      readonly attributionReason?: string;
+    },
   ): { turn: TurnRecord; live: MutableActiveTurn } {
     const { agent, phase, directMessageFrom } = opts;
     if (this.busyTurnByAgent.has(agent.id)) {
@@ -1553,9 +1941,14 @@ export class BrainstormRoom {
       );
     }
     const turn: TurnRecord = {
-      id: randomUUID(),
+      recordVersion: 2,
+      id: lease.turnId ?? randomUUID(),
       waveId: opts.waveId,
       effectivePermissionMode: lease.effectivePermissionMode,
+      writeScope: lease.writeScope,
+      overlapped: lease.overlapped,
+      attribution: lease.attribution,
+      ...(lease.attributionReason ? { attributionReason: lease.attributionReason } : {}),
       agentId: agent.id,
       ...(opts.parentTurnId ? { parentTurnId: opts.parentTurnId } : {}),
       ...(opts.retryOf ? { retryOf: opts.retryOf } : {}),
@@ -1565,6 +1958,9 @@ export class BrainstormRoom {
       status: 'running',
       toolsUsed: [],
     };
+    if (this.store && lease.writeScope !== 'none') {
+      this.ensurePersisted();
+    }
     if (this.persisted) this.store?.appendTurn(this.meta.id, turn);
     this.turns.push(turn);
 
@@ -1580,6 +1976,8 @@ export class BrainstormRoom {
       turnController,
       effectivePermissionMode: lease.effectivePermissionMode,
       hasWriteLease: lease.hasWriteLease,
+      writeScope: lease.writeScope,
+      overlapped: lease.overlapped,
       thinking: '',
       steps: [],
       text: '',
@@ -1664,9 +2062,59 @@ export class BrainstormRoom {
       return { agent, status: 'failed', error };
     }
 
+    const turnId = randomUUID();
+    const configuredPermissionMode: PermissionMode = this.config.permissionMode;
+    let effectivePermissionMode: PermissionMode = configuredPermissionMode;
+    let hasWriteLease = false;
+    let writeScope: TurnWriteScope = 'none';
+    let writeLeaseHolderName: string | undefined;
+    let acquiredPermit: WritePermit | undefined;
+    let preCheckpoint: WorkspaceSnapshot | undefined;
+    let turnRecordRef: TurnRecord | undefined;
+    let liveRef: MutableActiveTurn | undefined;
+
+    const handleOverlap = (reason: string) => {
+      preCheckpoint = undefined;
+      if (liveRef) {
+        liveRef.overlapped = true;
+      }
+      if (turnRecordRef) {
+        turnRecordRef.overlapped = true;
+        turnRecordRef.attribution = 'shared';
+        turnRecordRef.attributionReason = turnRecordRef.attributionReason ?? reason;
+        if (this.persisted && this.store) {
+          try {
+            this.store.appendTurn(this.meta.id, turnRecordRef);
+          } catch (err) {
+            turnRecordRef.attribution = 'unknown';
+            turnRecordRef.attributionReason = '并发重叠状态持久化失败，保守禁止回滚';
+            throw err;
+          }
+        }
+        this.emit({
+          type: 'turn_concurrency',
+          turnId: turnRecordRef.id,
+          agentId: agent.id,
+          writeScope: turnRecordRef.writeScope ?? 'room',
+          attribution: 'shared',
+          overlapped: true,
+          reason,
+        });
+      }
+    };
+
+    const permitRequest = {
+      turnId,
+      kind: 'agent' as const,
+      sessionId: this.meta.id,
+      agentId: agent.id,
+      agentName: agent.name,
+      onOverlap: handleOverlap,
+    };
+
     // Atomic single-agent mutex + adapter read-only capability admission barrier:
-    // While waiting we hold NEITHER an agent slot NOR the write lease, so deadlocks are
-    // structurally impossible. Once the loop exits, slot + lease acquisition happen with
+    // While waiting we hold NEITHER an agent slot NOR the write permit, so deadlocks are
+    // structurally impossible. Once the loop exits, slot + permit acquisition happen with
     // zero intervening awaits.
     const waitController = new AbortController();
     let resolveWaitSettled = () => {};
@@ -1684,7 +2132,12 @@ export class BrainstormRoom {
     let notifiedWriteWait = false;
     try {
       while (true) {
-        if (signal.aborted || waitController.signal.aborted || waveContext?.budget.trippedReason) {
+        if (
+          signal.aborted ||
+          waitController.signal.aborted ||
+          this.lifecycle !== 'active' ||
+          waveContext?.budget.trippedReason
+        ) {
           return { agent, status: 'canceled', error: waveContext?.budget.trippedReason };
         }
         const existingTurnId = this.busyTurnByAgent.get(agent.id);
@@ -1695,30 +2148,109 @@ export class BrainstormRoom {
             continue;
           }
         }
-        const holder = this.workspaceLease.holder;
-        // A different session requested its own writable turn. Wait for the
-        // workspace instead of silently changing that request to read-only.
-        if (holder && !forceReadOnly && this.config.permissionMode !== 'read-only' &&
-            (holder.room !== this || !capabilities.supportsReadOnly)) {
-          const settled = holder.room.activeTurnPromises.get(holder.turnId);
-          if (!settled) throw new Error('Workspace lease has no active turn');
-          if (!notifiedWriteWait) {
-            notifiedWriteWait = true;
-            this.emit({
-              type: 'notice',
-              level: 'info',
-              text: `工作区写锁由 ${holder.agentName} 持有，${agent.name} 已排队等待写锁释放。`,
-            });
+
+        const currentConfiguredPerm = this.config.permissionMode;
+        const effectiveForceReadOnly = Boolean(opts.forceReadOnly || currentConfiguredPerm === 'read-only');
+        if (effectiveForceReadOnly) {
+          if (!capabilities.supportsReadOnly) {
+            const error = agent.name + ' 不支持只读隔离，已拒绝执行。';
+            this.emit({ type: 'notice', level: 'warn', text: error });
+            return { agent, status: 'failed', error };
           }
-          this.waitingWriters++;
-          try {
-            await waitForPromiseOrAbort(settled, [signal, waitController.signal]);
-          } finally {
-            this.waitingWriters--;
-          }
+          effectivePermissionMode = 'read-only';
+          writeScope = 'none';
+          hasWriteLease = false;
+          break;
+        }
+
+        const sameRoomWriter =
+          this.coordinator.getActiveWriters().find((w) => w.sessionId === this.meta.id) ??
+          (this.workspaceLease.holder?.room === this
+            ? { agentName: this.workspaceLease.holder.agentName }
+            : undefined);
+        if (sameRoomWriter && capabilities.supportsReadOnly) {
+          effectivePermissionMode = 'read-only';
+          writeScope = 'none';
+          hasWriteLease = false;
+          writeLeaseHolderName = sameRoomWriter.agentName;
+          break;
+        }
+
+        const attempt = this.coordinator.tryAcquireWritePermit(permitRequest);
+        if (attempt.ok) {
+          acquiredPermit = attempt.permit;
+          effectivePermissionMode = currentConfiguredPerm;
+          writeScope = attempt.permit.writeScope;
+          hasWriteLease = writeScope === 'workspace';
+          break;
+        }
+        if (attempt.reason === 'persistence-failed') {
+          this.emit({ type: 'notice', level: 'error', text: attempt.message });
+          return { agent, status: 'failed', error: attempt.message };
+        }
+
+        if (attempt.reason === 'workspace-serial' && !notifiedWriteWait) {
+          notifiedWriteWait = true;
+          this.emit({
+            type: 'notice',
+            level: 'info',
+            text: `工作区写锁由 ${attempt.blockerAgentName ?? '其他成员'} 持有，${agent.name} 已排队等待写锁释放。`,
+          });
+        }
+
+        const wait = this.coordinator.waitForTurn(
+          {
+            kind: 'agent',
+            sessionId: this.meta.id,
+            agentId: agent.id,
+            agentName: agent.name,
+            queuedAt,
+          },
+          [signal, waitController.signal],
+        );
+        const outcome = await wait.promise;
+        if (
+          outcome === 'canceled' ||
+          signal.aborted ||
+          waitController.signal.aborted ||
+          this.lifecycle !== 'active' ||
+          waveContext?.budget.trippedReason
+        ) {
+          this.coordinator.cancelWaiter(wait.waiterId);
+          return { agent, status: 'canceled', error: waveContext?.budget.trippedReason };
+        }
+        if (
+          this.busyTurnByAgent.has(agent.id) ||
+          opts.forceReadOnly ||
+          this.config.permissionMode === 'read-only'
+        ) {
+          this.coordinator.cancelWaiter(wait.waiterId);
           continue;
         }
-        break;
+        const sameRoomAfterWait = this.coordinator
+          .getActiveWriters()
+          .find((w) => w.sessionId === this.meta.id);
+        if (sameRoomAfterWait && capabilities.supportsReadOnly) {
+          this.coordinator.cancelWaiter(wait.waiterId);
+          effectivePermissionMode = 'read-only';
+          writeScope = 'none';
+          hasWriteLease = false;
+          writeLeaseHolderName = sameRoomAfterWait.agentName;
+          break;
+        }
+
+        const claimed = this.coordinator.claimAndAcquire(wait.waiterId, permitRequest);
+        if (claimed.ok) {
+          acquiredPermit = claimed.permit;
+          effectivePermissionMode = this.config.permissionMode;
+          writeScope = claimed.permit.writeScope;
+          hasWriteLease = writeScope === 'workspace';
+          break;
+        }
+        if (claimed.reason === 'persistence-failed') {
+          this.emit({ type: 'notice', level: 'error', text: claimed.message });
+          return { agent, status: 'failed', error: claimed.message };
+        }
       }
     } finally {
       waiterSet.delete(waiterRecord);
@@ -1728,34 +2260,46 @@ export class BrainstormRoom {
       resolveWaitSettled();
     }
 
-    if (signal.aborted || waitController.signal.aborted || waveContext?.budget.trippedReason) {
-      return { agent, status: 'canceled', error: waveContext?.budget.trippedReason };
-    }
-
-    if (!this.tryReserveWaveInvocation(waveContext)) {
-      return { agent, status: 'canceled', error: waveContext?.budget.trippedReason };
-    }
-
-    // Workspace write-lease isolation: when room is in edit/full and another active agent
-    // already holds the write lease, concurrent read-only-capable observer turns auto-downgrade
-    // to read-only. Adapters without read-only guarantees waited above until the lease was free.
-    const configuredPermissionMode: PermissionMode = this.config.permissionMode;
-    let effectivePermissionMode: PermissionMode = configuredPermissionMode;
-    let hasWriteLease = false;
-    let writeLeaseHolderName: string | undefined;
-    if (configuredPermissionMode !== 'read-only') {
-      if (forceReadOnly) {
-        effectivePermissionMode = 'read-only';
-      } else if (this.workspaceLease.holder === null) {
-        hasWriteLease = true;
-      } else {
-        effectivePermissionMode = 'read-only';
-        writeLeaseHolderName = this.workspaceLease.holder.agentName;
+    let turn: TurnRecord;
+    let activeEntry: MutableActiveTurn;
+    try {
+      if (
+        signal.aborted ||
+        waitController.signal.aborted ||
+        this.lifecycle !== 'active' ||
+        waveContext?.budget.trippedReason
+      ) {
+        if (acquiredPermit) this.coordinator.release(acquiredPermit.token);
+        return { agent, status: 'canceled', error: waveContext?.budget.trippedReason };
       }
-    }
-    const downgradedToReadOnly = effectivePermissionMode !== configuredPermissionMode;
 
-    const { turn, live: activeEntry } = this.beginTurn(opts, { effectivePermissionMode, hasWriteLease });
+      if (!this.tryReserveWaveInvocation(waveContext)) {
+        if (acquiredPermit) this.coordinator.release(acquiredPermit.token);
+        return { agent, status: 'canceled', error: waveContext?.budget.trippedReason };
+      }
+
+      const overlapped = acquiredPermit ? acquiredPermit.overlapped : false;
+      const initialAttribution: TurnAttribution =
+        writeScope === 'none' ? 'exclusive' : overlapped ? 'shared' : 'exclusive';
+      const begun = this.beginTurn(opts, {
+        turnId,
+        effectivePermissionMode,
+        hasWriteLease,
+        writeScope,
+        overlapped,
+        attribution: initialAttribution,
+        attributionReason: acquiredPermit?.overlapReason,
+      });
+      turn = begun.turn;
+      activeEntry = begun.live;
+      turnRecordRef = turn;
+      liveRef = activeEntry;
+    } catch (err) {
+      if (acquiredPermit) this.coordinator.release(acquiredPermit.token);
+      throw err;
+    }
+
+    const downgradedToReadOnly = effectivePermissionMode !== configuredPermissionMode;
     const startedAt = turn.startedAt;
     const timing = new TurnTiming(queuedAt, startedAt);
     const turnSignal = activeEntry.turnController.signal;
@@ -1830,9 +2374,15 @@ export class BrainstormRoom {
         ...(opts.isAside ? { isAside: true } : {}),
         fromName: directMessageFrom, turnId: turn.id, waveId: turn.waveId,
         configuredPermissionMode, effectivePermissionMode, hasWriteLease,
+        writeScope, overlapped: turn.overlapped ?? false,
       };
-      if (!adapter) {
-        const err = `未注册适配器：${agent.adapter}`;
+      const preInvokeErr = !adapter
+        ? `未注册适配器：${agent.adapter}`
+        : !this.executionAvailable
+          ? this.executionUnavailableReason || '当前讨论室绑定的工作树不可用，已冻结执行。'
+          : null;
+      if (!adapter || preInvokeErr) {
+        const err = preInvokeErr!;
         this.emit(startEvent);
         const saved = this.addMessage({
           role: 'agent',
@@ -1852,6 +2402,9 @@ export class BrainstormRoom {
             configuredPermissionMode,
             effectivePermissionMode,
             hasWriteLease,
+            writeScope,
+            attribution: turn.attribution,
+            attributionReason: turn.attributionReason,
           }) },
         });
         return finish('failed', { error: err, message: saved });
@@ -1872,6 +2425,15 @@ export class BrainstormRoom {
                 lastSeenSeq: persistedRoot.lastSeenSeq,
                 deliveredSeqs: persistedRoot.deliveredSeqs,
                 ...(persistedRoot.binding ? { binding: persistedRoot.binding } : {}),
+                ...(persistedRoot.lastCumulativeSessionId
+                  ? { lastCumulativeSessionId: persistedRoot.lastCumulativeSessionId }
+                  : {}),
+                ...(persistedRoot.lastCumulativeUsage
+                  ? { lastCumulativeUsage: persistedRoot.lastCumulativeUsage }
+                  : {}),
+                ...(persistedRoot.staticDelivery
+                  ? { staticDelivery: persistedRoot.staticDelivery }
+                  : {}),
               };
       let sessionState: 'fresh' | 'resumed' | 'unbound' = runtimeState.sessionId ? 'resumed' : 'fresh';
       if (runtimeState.sessionId && !this.isSessionBindingValid(runtimeState, agent, effectivePermissionMode)) {
@@ -1885,6 +2447,11 @@ export class BrainstormRoom {
             text: `${agent.name} 的运行配置或权限已变化，已重置原生会话绑定并切换为完整上下文。`,
           });
         }
+      }
+      if (!this.config.nativeContextDedup && runtimeState.staticDelivery) {
+        const { staticDelivery: _clearedStatic, ...withoutStatic } = runtimeState;
+        runtimeState = withoutStatic;
+        this.saveAgentSlotState(agent.id, slotKind, runtimeState);
       }
 
       const inboxConfig = this.inboxManager.openTurn({
@@ -1923,6 +2490,8 @@ export class BrainstormRoom {
       let finalOverride: string | undefined;
       let errorMessage: string | undefined;
       let discoveredSessionId = runtimeState.sessionId;
+      let baselineSessionId = runtimeState.lastCumulativeSessionId;
+      let baselineUsage = runtimeState.lastCumulativeUsage;
       let usage: TokenUsage | undefined;
       let diagStderr: string | undefined;
       let diagExitCode: number | null | undefined;
@@ -1930,13 +2499,19 @@ export class BrainstormRoom {
       let diagArgs: readonly string[] | undefined;
       let ttftMs: number | undefined;
       let promptSummary: TurnPromptSummary | undefined;
+      const promptAttempts: TurnPromptSummary[] = [];
+      let lastStaticDecision: StaticDeliveryDecision | undefined;
+      const adapterCaps = resolveAdapterCapabilities(adapter, agent.adapter);
       // Recorded on the turn as it happens: what the agent may have changed outside the timeline.
       const toolsUsed = turn.toolsUsed;
       const processSteps: ProcessStep[] = [];
 
-      // Capture pre-turn filesystem baseline only for turns that actually hold write lease.
-      const preCheckpoint =
-        hasWriteLease && effectivePermissionMode !== 'read-only'
+      // Capture pre-turn filesystem baseline only for exclusive writable turns.
+      preCheckpoint =
+        writeScope !== 'none' &&
+        effectivePermissionMode !== 'read-only' &&
+        !turn.overlapped &&
+        turn.attribution === 'exclusive'
           ? this.checkpoints.capturePreTurn()
           : undefined;
 
@@ -1961,7 +2536,7 @@ export class BrainstormRoom {
           ? this.getActiveTurns().filter((t) => t.turnId !== turn.id && t.agentId !== agent.id)
           : undefined;
         const isStatelessHttp = agent.adapter === 'openai-api' || agent.adapter === 'anthropic-api';
-        const projectMemory = !this.meta.disableProjectMemory ? loadProjectMemory(this.cwd).content : '';
+        const projectMemory = !this.meta.disableProjectMemory ? loadProjectMemory(this.memoryCwd).content : '';
         latestVisibleSeq = messagesForContext.at(-1)?.seq ?? 0;
         const assembled = assembleTurnPrompts({
           agent,
@@ -1987,9 +2562,20 @@ export class BrainstormRoom {
           includeStructured: isStatelessHttp,
           sessionState,
           sessionId: runtimeState.sessionId,
+          nativeContextDedup: Boolean(this.config.nativeContextDedup),
+          supportsNativeResume: adapterCaps.supportsNativeResume,
+          staticDelivery: this.config.nativeContextDedup ? runtimeState.staticDelivery : undefined,
+          currentSessionId: runtimeState.sessionId,
         });
         const { prompt, structuredPrompt } = assembled;
-        promptSummary = assembled.summary;
+        promptAttempts.push(assembled.summary);
+        lastStaticDecision = assembled.staticDecision;
+        promptSummary = {
+          ...assembled.summary,
+          attemptCount: promptAttempts.length,
+          totalPromptChars: promptAttempts.reduce((sum, s) => sum + s.promptChars, 0),
+          totalSavedChars: promptAttempts.reduce((sum, s) => sum + (s.savedChars ?? 0), 0),
+        };
 
         try {
           timing.beginAttempt(Date.now());
@@ -2014,7 +2600,14 @@ export class BrainstormRoom {
             if (event.type === 'session_init') {
               discoveredSessionId = event.sessionId;
               // Persist discovered native sessionId early (into primary, observer, or aside slot) so mid-turn interrupts resume cleanly.
+              // Never commit a new staticDelivery here; only preserve an invalidated marker for the same thread until completion.
               if (discoveredSessionId) {
+                const preservedInvalidatedStatic =
+                  this.config.nativeContextDedup &&
+                  runtimeState.staticDelivery &&
+                  runtimeState.staticDelivery.sessionId === discoveredSessionId
+                    ? { ...runtimeState.staticDelivery, invalidated: true }
+                    : undefined;
                 this.saveAgentSlotState(agent.id, slotKind, {
                   sessionId: discoveredSessionId,
                   lastSeenSeq: runtimeState.lastSeenSeq,
@@ -2023,6 +2616,10 @@ export class BrainstormRoom {
                     sessionId: discoveredSessionId,
                     ...this.buildSessionBindingMeta(agent, effectivePermissionMode),
                   },
+                  ...(baselineUsage && baselineSessionId === discoveredSessionId
+                    ? { lastCumulativeSessionId: baselineSessionId, lastCumulativeUsage: baselineUsage }
+                    : {}),
+                  ...(preservedInvalidatedStatic ? { staticDelivery: preservedInvalidatedStatic } : {}),
                 });
               }
             } else if (event.type === 'thinking_delta') {
@@ -2082,6 +2679,17 @@ export class BrainstormRoom {
         }
 
         if (attemptUsage) {
+          if (attemptUsage.cumulative) {
+            const activeNativeSessionId = discoveredSessionId ?? runtimeState.sessionId;
+            const sameSessionPrev =
+              activeNativeSessionId && baselineSessionId === activeNativeSessionId ? baselineUsage : undefined;
+            const rawCumulative = stripCumulativeUsage(attemptUsage);
+            attemptUsage = computeCumulativeUsageDelta(sameSessionPrev, rawCumulative);
+            if (activeNativeSessionId) {
+              baselineSessionId = activeNativeSessionId;
+              baselineUsage = rawCumulative;
+            }
+          }
           usage = mergeTokenUsage(usage, attemptUsage);
           if (waveContext) {
             waveContext.budget.tokensUsed += getTokenUsageTotal(attemptUsage);
@@ -2100,6 +2708,8 @@ export class BrainstormRoom {
         if (canSelfHeal) {
           const staleId = runtimeState.sessionId!;
           runtimeState = { sessionId: undefined, lastSeenSeq: 0 };
+          baselineSessionId = undefined;
+          baselineUsage = undefined;
           sessionState = 'unbound';
           this.saveAgentSlotState(agent.id, slotKind, runtimeState);
           // Defer aborting the wave until `finish()` so this turn still records its failure cleanly.
@@ -2131,11 +2741,48 @@ export class BrainstormRoom {
       const durationMs = Date.now() - startedAt;
       const partialContent = (accumulated || finalOverride || '').trim();
 
+      const isCleanCompletion = !turnSignal.aborted && !errorMessage && Boolean(partialContent);
+      if (writeScope !== 'none' && effectivePermissionMode !== 'read-only') {
+        if (turn.overlapped || turn.attribution === 'shared') {
+          preCheckpoint = undefined;
+        } else if (!isCleanCompletion) {
+          preCheckpoint = undefined;
+          turn.attribution = 'unknown';
+          turn.attributionReason = turnSignal.aborted
+            ? '回合被中止，文件改动归属无法确认'
+            : '回合异常中断，文件改动归属无法确认';
+        }
+      }
+
       const persistedPhase = opts.messagePhase ?? phase;
-      const wsChanges = preCheckpoint
-        ? this.checkpoints.capturePostTurn(this.meta.id, turn.id, preCheckpoint)
-        : undefined;
-      if (wsChanges && (wsChanges.changedFiles > 0 || (wsChanges.skippedReason && toolsUsed.length > 0))) {
+      const wsChangesRaw =
+        preCheckpoint && isCleanCompletion && !turn.overlapped && turn.attribution === 'exclusive'
+          ? this.checkpoints.capturePostTurn(this.meta.id, turn.id, preCheckpoint, {
+              executionRootId: this.executionRootId,
+            })
+          : undefined;
+      preCheckpoint = undefined;
+      const wsChanges: TurnWorkspaceChangeSummary | undefined = wsChangesRaw
+        ? { ...wsChangesRaw, writeScope, attribution: 'exclusive' }
+        : writeScope !== 'none' && effectivePermissionMode !== 'read-only' && turn.attribution !== 'exclusive'
+          ? {
+              checkpointId: turn.id,
+              changedFiles: 0,
+              added: [],
+              modified: [],
+              deleted: [],
+              insertions: 0,
+              deletions: 0,
+              writeScope,
+              attribution: turn.attribution ?? 'unknown',
+              ...(turn.attributionReason ? { attributionReason: turn.attributionReason } : {}),
+            }
+          : undefined;
+      if (
+        (wsChanges && (wsChanges.changedFiles > 0 || (wsChanges.skippedReason && toolsUsed.length > 0))) ||
+        (writeScope !== 'none' && effectivePermissionMode !== 'read-only' && toolsUsed.length > 0)
+      ) {
+        this.coordinator.bumpDirectoryChangeGen();
         this.markVerificationsStale(`${agent.name} 回合产生了工作区文件改动`);
       }
       const extraMeta = {
@@ -2170,14 +2817,53 @@ export class BrainstormRoom {
             diagStderr,
             toolsUsed,
             promptSummary,
+            ...(promptAttempts.length > 0 ? { promptAttempts } : {}),
             configuredPermissionMode,
             effectivePermissionMode,
             hasWriteLease,
+            writeScope,
+            attribution: turn.attribution,
+            attributionReason: turn.attributionReason,
           }),
         },
       });
 
+      const persistIncompleteBaseline = () => {
+        const canKeepBaseline = Boolean(
+          baselineUsage && baselineSessionId && discoveredSessionId && baselineSessionId === discoveredSessionId,
+        );
+        const invalidatedStaticDelivery =
+          this.config.nativeContextDedup &&
+          runtimeState.staticDelivery &&
+          discoveredSessionId &&
+          runtimeState.staticDelivery.sessionId === discoveredSessionId
+            ? { ...runtimeState.staticDelivery, invalidated: true }
+            : undefined;
+        if (!canKeepBaseline && !invalidatedStaticDelivery && !runtimeState.staticDelivery) {
+          return;
+        }
+        const { staticDelivery: _prevStatic, ...runtimeWithoutStatic } = runtimeState;
+        const targetSessionId = discoveredSessionId ?? runtimeState.sessionId;
+        this.saveAgentSlotState(agent.id, slotKind, {
+          ...runtimeWithoutStatic,
+          ...(targetSessionId
+            ? {
+                sessionId: targetSessionId,
+                binding: {
+                  sessionId: targetSessionId,
+                  ...this.buildSessionBindingMeta(agent, effectivePermissionMode),
+                },
+              }
+            : {}),
+          ...(canKeepBaseline
+            ? { lastCumulativeSessionId: baselineSessionId, lastCumulativeUsage: baselineUsage }
+            : {}),
+          ...(invalidatedStaticDelivery ? { staticDelivery: invalidatedStaticDelivery } : {}),
+        });
+      };
+
       if (turnSignal.aborted) {
+        persistIncompleteBaseline();
         const cancelReason =
           activeEntry.abortReason ??
           waveContext?.abortReason ??
@@ -2193,6 +2879,7 @@ export class BrainstormRoom {
       }
 
       if (errorMessage || !partialContent) {
+        persistIncompleteBaseline();
         const finalErr = errorMessage || '模型未返回任何内容';
         const failedContent = partialContent
           ? `${partialContent}\n\n> ⚠️ **回合异常中断**：${finalErr}`
@@ -2206,6 +2893,31 @@ export class BrainstormRoom {
       if (consumed.length) turn.consumedMessageSeqs = consumed;
       const outstandingReceipts = [...new Set([...(runtimeState.deliveredSeqs ?? []), ...deliveredSeqs])]
         .filter(seq => seq > latestVisibleSeq);
+      const unexpectedSessionSwitch = Boolean(
+        runtimeState.sessionId && discoveredSessionId !== runtimeState.sessionId,
+      );
+      if (unexpectedSessionSwitch && this.config.nativeContextDedup) {
+        this.emit({
+          type: 'notice',
+          level: 'warn',
+          text: `${agent.name} 续接原生会话时线程 ID 发生意外变更（${runtimeState.sessionId} → ${discoveredSessionId ?? '未返回'}），本轮可能缺少完整前置上下文；已清除静态去重记录，下轮将重新全量注入。`,
+        });
+      }
+      const nextStaticDelivery: StaticDeliveryRecord | undefined =
+        !unexpectedSessionSwitch &&
+        this.config.nativeContextDedup &&
+        discoveredSessionId &&
+        lastStaticDecision &&
+        lastStaticDecision.action !== 'disabled'
+          ? {
+              sessionId: discoveredSessionId,
+              digest: lastStaticDecision.digest,
+              skips: lastStaticDecision.nextSkipsOnSuccess,
+              hadProjectMemory: lastStaticDecision.hasProjectMemory,
+              hadPinnedBrief: lastStaticDecision.hasPinnedBrief,
+              hadCompaction: lastStaticDecision.hasCompaction,
+            }
+          : undefined;
       // Only advance lastSeenSeq to what this agent actually read (not saved.seq),
       // so sibling replies that completed earlier in the same parallel wave are
       // never skipped on the next turn. Primary, observer & aside slots stay isolated.
@@ -2221,6 +2933,10 @@ export class BrainstormRoom {
               },
             }
           : {}),
+        ...(baselineUsage && baselineSessionId && discoveredSessionId && baselineSessionId === discoveredSessionId
+          ? { lastCumulativeSessionId: baselineSessionId, lastCumulativeUsage: baselineUsage }
+          : {}),
+        ...(nextStaticDelivery ? { staticDelivery: nextStaticDelivery } : {}),
       });
 
       if (deliveredItems.length > 0) {
@@ -2254,10 +2970,21 @@ export class BrainstormRoom {
           try {
             this.inboxManager.closeTurn(turn.id);
           } finally {
+            if (
+              writeScope !== 'none' &&
+              effectivePermissionMode !== 'read-only' &&
+              turn.attribution !== 'shared'
+            ) {
+              turn.attribution = 'unknown';
+              turn.attributionReason = '回合意外中断，文件改动归属无法确认';
+            }
             this.finishTurn(turn, 'failed', { error: 'Unexpected turn termination' });
           }
         }
       } finally {
+        if (acquiredPermit) {
+          this.coordinator.release(acquiredPermit.token);
+        }
         this.activeTurnPromises.delete(turn.id);
         resolveTurnPromise();
       }
@@ -3554,6 +4281,7 @@ export class BrainstormRoom {
         for (const agentId of this.agentStates.keys()) {
           this.saveAgentState(agentId, { sessionId: undefined, lastSeenSeq: 0 });
         }
+        this.asideSessions.clear();
 
         const endTag = String(compaction.upToSeq).padStart(3, '0');
         this.addMessage({

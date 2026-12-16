@@ -17,8 +17,10 @@ import type {
   PermissionMode,
   ReasoningEffort,
   SessionRecord,
+  WorkspaceConcurrencyMode,
 } from '../core/types.js';
 import { handleGitRoute } from './git.js';
+import { readPreviewFile } from './file-preview.js';
 import { createFolderPicker } from './folder-picker.js';
 import { WorkspaceHub } from './workspace-hub.js';
 import { RequestError } from './workspace-runtime.js';
@@ -27,6 +29,7 @@ export interface WebServerOptions {
   readonly config: BrainstormConfig;
   readonly cwd: string;
   readonly configPath?: string;
+  readonly workspaceConcurrencyExplicit?: boolean;
   readonly host?: string;
   readonly port?: number;
   readonly adapters?: ReadonlyMap<AdapterKind, AgentAdapter>;
@@ -246,6 +249,9 @@ const isFallbackTarget = (value: unknown): value is FallbackTargetPolicy =>
 const isPermissionMode = (value: unknown): value is PermissionMode =>
   value === 'read-only' || value === 'edit' || value === 'full';
 
+const isWorkspaceConcurrency = (value: unknown): value is WorkspaceConcurrencyMode =>
+  value === 'shared' || value === 'serial';
+
 export async function startWebServer(options: WebServerOptions): Promise<WebServerHandle> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 3737;
@@ -266,6 +272,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     config: options.config,
     cwd: options.cwd,
     configPath: options.configPath,
+    workspaceConcurrencyExplicit: options.workspaceConcurrencyExplicit,
     adapters: options.adapters,
     store: options.store,
     existingSession: options.existingSession,
@@ -482,6 +489,18 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           }
           initialMemberIds = body.memberIds.map((item) => item.trim()).filter(Boolean);
         }
+        let directoryMode: 'primary' | 'worktree' | undefined;
+        if (body.directoryMode !== undefined) {
+          if (body.directoryMode !== 'primary' && body.directoryMode !== 'worktree') {
+            sendJson(res, 400, { error: 'directoryMode 必须是 primary 或 worktree' });
+            return;
+          }
+          directoryMode = body.directoryMode;
+        }
+        const worktreePreviewToken =
+          typeof body.worktreePreviewToken === 'string' && body.worktreePreviewToken.trim()
+            ? body.worktreePreviewToken.trim()
+            : undefined;
         const targetWorkspaceId =
           typeof body.targetWorkspaceId === 'string' && body.targetWorkspaceId.trim()
             ? body.targetWorkspaceId.trim()
@@ -492,6 +511,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           view,
           targetWorkspaceId,
           memberIds: initialMemberIds,
+          directoryMode,
+          worktreePreviewToken,
           requestId,
           expectedEpoch: headerEpoch,
         });
@@ -532,7 +553,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       };
       const requireIdleRoom = () => {
         if (room.isBusy) throw new RequestError(409, '当前有讨论回合进行中，请先等待或中止。');
-        if (runtime.git.isWriteBusy) {
+        const rootState = runtime.getRoomExecutionRootState(room, true);
+        if (rootState.git.isWriteBusy || rootState.coordinator.isExclusiveBusy()) {
           throw new RequestError(409, 'Git 正在执行写入操作（暂存或提交），请稍后再发起讨论或验证。');
         }
       };
@@ -554,26 +576,138 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         checkRoom(!isSafePost);
       }
 
-      // ── Git Review & Commit ───────────────────────────────────────────────
-      if (
-        await handleGitRoute(
-          runtime.git,
-          {
-            method,
-            pathname,
-            searchParams: parsedUrl.searchParams,
-            view,
-            sessionId: expected || capturedScope.sessionId,
-            epoch: capturedScope.epoch,
-            readBody: () => readBody(!gitRead),
-            checkRoom: () => checkRoom(!gitRead),
-            setPanelVisible: (v, visible) => hub.setGitPanelVisible(v, visible, runtime.id),
-            sendJson,
-          },
-          res,
-        )
-      ) {
+      if (method === 'POST' && pathname === '/api/files/preview') {
+        const { messageId, reference } = await readBody(false);
+        const message = room.getMessages().find(m => m.id === messageId && m.role === 'agent');
+        if (!message || typeof reference !== 'string' || !reference || reference.length > 4096 ||
+            !message.content.includes(reference)) {
+          throw new RequestError(403, '请从当前讨论室的智能体回复中选择文件。');
+        }
+        const targetRoot = runtime.getRoomExecutionRootState(room, true);
+        const data = await readPreviewFile(targetRoot.cwd, reference);
+        checkRoom(false);
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+        });
+        res.end(data);
         return;
+      }
+
+      // ── Managed Worktrees (P2) ────────────────────────────────────────────
+      if (method === 'GET' && pathname === '/api/worktrees') {
+        await runtime.reconcileWorktrees();
+        sendJson(res, 200, {
+          worktrees: hub.isRemote ? [] : runtime.worktrees.listSummaries(),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/worktrees/preview') {
+        const body = await readBody(false);
+        const sourceSessionId =
+          typeof body.sourceSessionId === 'string' && body.sourceSessionId.trim()
+            ? body.sourceSessionId.trim()
+            : undefined;
+        const preview = await hub.previewWorktree({
+          scope: capturedScope,
+          sourceSessionId,
+        });
+        sendJson(res, 200, preview);
+        return;
+      }
+
+      const wtClaimMatch = method === 'POST' ? /^\/api\/worktrees\/([^/]+)\/claim$/.exec(pathname) : null;
+      if (wtClaimMatch?.[1]) {
+        await readBody(false);
+        const out = await hub.claimWorktree({
+          scope: capturedScope,
+          worktreeId: decodeURIComponent(wtClaimMatch[1]),
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/worktrees/prepare-merge') {
+        const body = await readBody(false);
+        const worktreeId = typeof body.worktreeId === 'string' ? body.worktreeId.trim() : '';
+        if (!worktreeId) {
+          sendJson(res, 400, { error: '请指定 worktreeId' });
+          return;
+        }
+        const plan = await hub.prepareWorktreeMerge({ scope: capturedScope, worktreeId });
+        sendJson(res, 200, plan);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/worktrees/merge') {
+        const body = await readBody(false);
+        const planId = typeof body.planId === 'string' ? body.planId.trim() : '';
+        const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+        if (!planId || !requestId) {
+          sendJson(res, 400, { error: '请提供 planId 和 requestId' });
+          return;
+        }
+        const out = await hub.executeWorktreeMerge({ scope: capturedScope, planId, requestId });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/worktrees/prepare-remove') {
+        const body = await readBody(false);
+        const worktreeId = typeof body.worktreeId === 'string' ? body.worktreeId.trim() : '';
+        if (!worktreeId) {
+          sendJson(res, 400, { error: '请指定 worktreeId' });
+          return;
+        }
+        const plan = await hub.prepareWorktreeRemove({ scope: capturedScope, worktreeId });
+        sendJson(res, 200, plan);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/worktrees/remove') {
+        const body = await readBody(false);
+        const planId = typeof body.planId === 'string' ? body.planId.trim() : '';
+        const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+        if (!planId || !requestId) {
+          sendJson(res, 400, { error: '请提供 planId 和 requestId' });
+          return;
+        }
+        const out = await hub.executeWorktreeRemove({ scope: capturedScope, planId, requestId });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      // ── Git Review & Commit ───────────────────────────────────────────────
+      if (pathname === '/api/git/presence' && method === 'POST' && !room.isExecutionAvailable()) {
+        await readBody(false);
+        hub.setGitPanelVisible(view, false);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (pathname.startsWith('/api/git/')) {
+        const targetRoot = runtime.getRoomExecutionRootState(room, true);
+        if (
+          await handleGitRoute(
+            targetRoot.git,
+            {
+              method,
+              pathname,
+              searchParams: parsedUrl.searchParams,
+              view,
+              sessionId: expected || capturedScope.sessionId,
+              epoch: capturedScope.epoch,
+              readBody: () => readBody(!gitRead),
+              checkRoom: () => checkRoom(!gitRead),
+              setPanelVisible: (v, visible) => hub.setGitPanelVisible(v, visible, runtime.id, targetRoot.id),
+              sendJson,
+            },
+            res,
+          )
+        ) {
+          return;
+        }
       }
 
       // ── State & Metadata ──────────────────────────────────────────────────
@@ -583,7 +717,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
 
       if (method === 'GET' && pathname === '/api/doctor') {
-        const reports = await runtime.runDoctor();
+        const reports = await runtime.runDoctor(room);
         sendJson(res, 200, {
           reports: reports.map((r) => ({ agent: sanitizeAgentForClient(r.agent), health: r.health })),
         });
@@ -591,7 +725,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
 
       if (method === 'GET' && pathname === '/api/providers') {
-        const providers = await hub.getProvidersWithStatus(runtime);
+        const provCwd = room.isExecutionAvailable() ? runtime.getRoomExecutionRootState(room, false).cwd : runtime.cwd;
+        const providers = await hub.getProvidersWithStatus(runtime, provCwd);
         sendJson(res, 200, { providers });
         return;
       }
@@ -844,12 +979,12 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       const checkpointDiffMatch = method === 'GET' ? /^\/api\/checkpoints\/([^/]+)\/diff$/.exec(pathname) : null;
       if (checkpointDiffMatch?.[1]) {
         const turnId = decodeURIComponent(checkpointDiffMatch[1]);
-        const report = room.getCheckpointDiff(turnId);
-        if (!report) {
-          sendJson(res, 404, { error: `未找到回合 ${turnId} 的文件变更快照` });
+        const diffRes = room.getCheckpointDiffResult(turnId);
+        if (!diffRes.ok) {
+          sendJson(res, diffRes.status, { error: diffRes.error, code: diffRes.code });
           return;
         }
-        sendJson(res, 200, report);
+        sendJson(res, 200, diffRes.report);
         return;
       }
 
@@ -857,15 +992,22 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         method === 'POST' ? /^\/api\/checkpoints\/([^/]+)\/rollback$/.exec(pathname) : null;
       if (checkpointRollbackMatch?.[1]) {
         const body = await readBody(true);
-        if (runtime.anyBusy || runtime.git.isWriteBusy) {
-          throw new RequestError(409, '仍有会话或 Git 写入操作在运行，暂时无法回滚工作区。');
+        const turnId = decodeURIComponent(checkpointRollbackMatch[1]);
+        const attrCheck = room.getCheckpointDiffResult(turnId);
+        if (!attrCheck.ok && attrCheck.code === 'CHECKPOINT_UNATTRIBUTABLE') {
+          sendJson(res, 409, { error: attrCheck.error, code: attrCheck.code });
+          return;
+        }
+        const targetRoot = runtime.getRoomExecutionRootState(room, true);
+        if (runtime.isExecutionRootBusy(targetRoot.id) || targetRoot.git.isWriteBusy || targetRoot.coordinator.hasActiveWork()) {
+          throw new RequestError(409, '当前执行目录仍有会话或 Git 写入操作在运行，暂时无法回滚工作区。');
         }
         const force = body.force === true;
-        const turnId = decodeURIComponent(checkpointRollbackMatch[1]);
         const result = room.rollbackCheckpoint(turnId, force);
         if (!result.ok) {
           sendJson(res, result.status, {
             error: result.error,
+            ...(result.code ? { code: result.code } : {}),
             ...(result.conflicts ? { conflicts: result.conflicts } : {}),
           });
           return;
@@ -902,7 +1044,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       // ── Agent & Config Mutation ───────────────────────────────────────────
       if (method === 'POST' && pathname === '/api/agents/test') {
         const body = await readBody(false);
-        const health = await hub.testAgentConnection(runtime, body, VALID_ADAPTER_KINDS);
+        const testCwd = room.isExecutionAvailable() ? runtime.getRoomExecutionRootState(room, false).cwd : runtime.cwd;
+        const health = await hub.testAgentConnection(runtime, body, VALID_ADAPTER_KINDS, testCwd);
         sendJson(res, 200, { health });
         return;
       }
@@ -920,7 +1063,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           const hookScope = body.hookScope === 'workspace' || body.hookScope === 'global' ? body.hookScope : undefined;
           const hookInstall =
             body.installHooks === true && (created.adapter === 'codex' || created.adapter === 'agy')
-              ? runtime.installAgentHooks(created.adapter, hookScope, created.env)
+              ? runtime.installAgentHooks(created.adapter, hookScope, created.env, room)
               : undefined;
           sendJson(res, 201, {
             agent: sanitizeAgentForClient(created),
@@ -957,7 +1100,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 400, { error: '请提供有效的 agentId 或 adapter 参数' });
           return;
         }
-        const result = runtime.installAgentHooks(adapter, scope, agent?.env);
+        const result = runtime.installAgentHooks(adapter, scope, agent?.env, room);
         if (!result.ok) {
           sendJson(res, result.error === 'REMOTE_FORBIDDEN' ? 403 : 400, {
             error: result.error || result.message,
@@ -965,7 +1108,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           });
           return;
         }
-        const reports = await runtime.runDoctor();
+        const reports = await runtime.runDoctor(room);
         sendJson(res, 200, { ok: true, result, reports });
         return;
       }
@@ -978,6 +1121,20 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           return;
         }
         sendJson(res, 200, { agent: sanitizeAgentForClient(updated) });
+        return;
+      }
+
+      const resetContextMatch = method === 'POST' ? /^\/api\/agents\/([^/]+)\/reset-context$/.exec(pathname) : null;
+      if (resetContextMatch?.[1]) {
+        await readBody(false);
+        const agentId = decodeURIComponent(resetContextMatch[1]);
+        const ok = room.resetAgentNativeSession(agentId);
+        if (!ok) {
+          sendJson(res, 404, { error: '未找到指定 Agent' });
+          return;
+        }
+        hub.broadcastStateSync(runtime, false, room);
+        sendJson(res, 200, { ok: true, state: hub.getSnapshotFor(runtime, room, capturedScope.epoch) });
         return;
       }
 
@@ -1019,7 +1176,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const hookScope = body.hookScope === 'workspace' || body.hookScope === 'global' ? body.hookScope : undefined;
         const hookInstall =
           body.installHooks === true && (updated.adapter === 'codex' || updated.adapter === 'agy')
-            ? runtime.installAgentHooks(updated.adapter, hookScope, updated.env)
+            ? runtime.installAgentHooks(updated.adapter, hookScope, updated.env, room)
             : undefined;
         sendJson(res, 200, {
           agent: sanitizeAgentForClient(updated),
@@ -1089,12 +1246,44 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
               ? 'edit'
               : 'read-only'
             : undefined;
-        if (permissionMode !== undefined && (runtime.anyBusy || runtime.git.isWriteBusy)) {
+        if (body.workspaceConcurrency !== undefined && !isWorkspaceConcurrency(body.workspaceConcurrency)) {
+          sendJson(res, 400, { error: 'workspaceConcurrency 必须是 shared 或 serial' });
+          return;
+        }
+        const workspaceConcurrency = isWorkspaceConcurrency(body.workspaceConcurrency)
+          ? body.workspaceConcurrency
+          : undefined;
+        if (
+          permissionMode !== undefined &&
+          (runtime.anyBusy || runtime.isAnyRootGitWriteBusy || runtime.isAnyRootCoordinatorBusy)
+        ) {
           sendJson(res, 409, { error: '当前工作区有模型或 Git 写入正在运行，请先等待完成或点击中止后再切换权限。' });
           return;
         }
+        if (workspaceConcurrency !== undefined && workspaceConcurrency !== (cfg.workspaceConcurrency ?? 'serial')) {
+          const switchCheck = runtime.canSwitchConcurrencyMode();
+          if (runtime.anyBusy || runtime.isAnyRootGitWriteBusy || !switchCheck.ok) {
+            sendJson(res, 409, {
+              error: !switchCheck.ok
+                ? switchCheck.reason
+                : '当前工作区有模型或 Git 写入正在运行，请先等待完成或点击中止后再切换并发策略。',
+            });
+            return;
+          }
+        }
 
         const edited: (keyof BrainstormConfig)[] = [];
+        if (workspaceConcurrency !== undefined) {
+          const setRes = runtime.setConcurrencyMode(workspaceConcurrency);
+          if (!setRes.ok) {
+            sendJson(res, 409, { error: setRes.reason });
+            return;
+          }
+          cfg.workspaceConcurrency = workspaceConcurrency;
+          runtime.workspaceConcurrencyExplicit = true;
+          runtime.scheduleConcurrency(room.getExecutionRootId());
+          edited.push('workspaceConcurrency');
+        }
         if (fallbackTarget) {
           cfg.fallbackTarget = fallbackTarget;
           edited.push('fallbackTarget');
@@ -1121,7 +1310,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         }
         if (permissionMode !== undefined) {
           if (room.setPermissionMode(permissionMode)) runtime.resetBindings(room);
-          runtime.git.invalidate('permission_change');
+          runtime.invalidateAllGit('permission_change');
           edited.push('permissionMode', 'allowEdit');
         }
         if (typeof body.pinnedBrief === 'string') {
@@ -1174,7 +1363,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
       const forkMatch = method === 'POST' ? /^\/api\/sessions\/([^/]+)\/fork$/.exec(pathname) : null;
       if (forkMatch?.[1]) {
-        const body = await readBody(true);
+        const body = await readBody(false);
         const upToSeq =
           typeof body.upToSeq === 'number' && Number.isInteger(body.upToSeq) && body.upToSeq >= 1
             ? body.upToSeq
@@ -1183,6 +1372,20 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 400, { error: 'upToSeq 必须是大于等于 1 的整数' });
           return;
         }
+        let directoryMode: 'primary' | 'worktree' | undefined;
+        if (body.directoryMode !== undefined) {
+          if (body.directoryMode !== 'primary' && body.directoryMode !== 'worktree') {
+            sendJson(res, 400, { error: 'directoryMode 必须是 primary 或 worktree' });
+            return;
+          }
+          directoryMode = body.directoryMode;
+        }
+        const worktreePreviewToken =
+          typeof body.worktreePreviewToken === 'string' && body.worktreePreviewToken.trim()
+            ? body.worktreePreviewToken.trim()
+            : undefined;
+        const requestId =
+          typeof body.requestId === 'string' && body.requestId.trim() ? body.requestId.trim() : undefined;
         const title = typeof body.title === 'string' ? body.title : undefined;
         const switchTo = body.switchTo !== false;
         const forked = await hub.forkSession({
@@ -1191,6 +1394,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           upToSeq,
           title,
           switchTo,
+          directoryMode,
+          worktreePreviewToken,
+          requestId,
         });
         if (!forked) {
           sendJson(res, 404, { error: '未找到源会话或指定消息序号无效' });
@@ -1275,6 +1481,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       });
     }
   });
+
+  await hub.reconcileAllWorktrees();
 
   await new Promise<void>((resolveListen, rejectListen) => {
     server.once('error', rejectListen);

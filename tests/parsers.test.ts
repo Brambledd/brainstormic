@@ -126,7 +126,14 @@ describe('CLI NDJSON event parsers', () => {
     );
     expect(usageDone[1]).toMatchObject({
       type: 'done',
-      usage: { inputTokens: 120, outputTokens: 30, thinkingTokens: 10, totalTokens: 150 },
+      usage: {
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        outputTokens: 30,
+        thinkingTokens: 10,
+        totalTokens: 150,
+        cumulative: true,
+      },
     });
   });
 });

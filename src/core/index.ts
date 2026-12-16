@@ -10,4 +10,5 @@ export * from './verifier.js';
 export * from './config.js';
 export * from './hooks.js';
 export * from './presets.js';
+export * from './workspace-coordinator.js';
 export * from './room.js';

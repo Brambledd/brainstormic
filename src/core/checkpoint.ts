@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
-import type { TurnWorkspaceChangeSummary } from './types.js';
+import type { TurnAttribution, TurnWorkspaceChangeSummary } from './types.js';
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -57,10 +57,22 @@ export interface TurnCheckpointManifest {
   readonly sessionId: string;
   readonly turnId: string;
   readonly createdAt: number;
+  readonly executionRootId?: string;
+  readonly attribution?: TurnAttribution;
+  readonly attributionReason?: string;
   readonly files: readonly CheckpointFileEntry[];
   readonly skippedLargeOrBinary?: readonly string[];
   readonly skippedReason?: string;
 }
+
+export type TurnDiffResult =
+  | { readonly ok: true; readonly report: TurnDiffReport }
+  | {
+      readonly ok: false;
+      readonly status: 404 | 409;
+      readonly code: 'CHECKPOINT_NOT_FOUND' | 'CHECKPOINT_UNATTRIBUTABLE';
+      readonly error: string;
+    };
 
 export interface DiffFileView {
   readonly path: string;
@@ -88,6 +100,7 @@ export type RollbackResult =
   | {
       readonly ok: false;
       readonly status: 404 | 409 | 400;
+      readonly code?: 'CHECKPOINT_UNATTRIBUTABLE' | 'CHECKPOINT_CONFLICT' | 'CHECKPOINT_NOT_FOUND' | 'INVALID_PATH';
       readonly error: string;
       readonly conflicts?: readonly string[];
     };
@@ -258,8 +271,8 @@ export class CheckpointManager {
   private readonly sessionsDir: string;
   private readonly fileCache = new Map<string, CachedFileBlob>();
 
-  constructor(private readonly cwd: string) {
-    this.rootDir = resolve(cwd, '.brainstormic', 'checkpoints');
+  constructor(private readonly cwd: string, storageRootDir?: string) {
+    this.rootDir = storageRootDir ? resolve(storageRootDir) : resolve(cwd, '.brainstormic', 'checkpoints');
     this.objectsDir = join(this.rootDir, 'objects');
     this.sessionsDir = join(this.rootDir, 'sessions');
   }
@@ -390,6 +403,7 @@ export class CheckpointManager {
     sessionId: string,
     turnId: string,
     pre: WorkspaceSnapshot,
+    options?: { readonly executionRootId?: string },
   ): TurnWorkspaceChangeSummary | undefined {
     if (!isSafeSegment(sessionId) || !isSafeSegment(turnId)) return undefined;
     if (pre.skippedReason) {
@@ -490,6 +504,8 @@ export class CheckpointManager {
       sessionId,
       turnId,
       createdAt: Date.now(),
+      ...(options?.executionRootId ? { executionRootId: options.executionRootId } : {}),
+      attribution: 'exclusive',
       files,
       ...(skippedList.length > 0 ? { skippedLargeOrBinary: skippedList.slice(0, 20) } : {}),
     };
@@ -505,6 +521,7 @@ export class CheckpointManager {
       deleted,
       insertions,
       deletions,
+      attribution: 'exclusive',
       ...(manifest.skippedLargeOrBinary ? { skippedLargeOrBinary: manifest.skippedLargeOrBinary } : {}),
     };
   }
@@ -520,9 +537,34 @@ export class CheckpointManager {
     }
   }
 
-  generateTurnDiff(sessionId: string, turnId: string): TurnDiffReport | null {
+  generateTurnDiffResult(sessionId: string, turnId: string): TurnDiffResult {
     const manifest = this.loadManifest(sessionId, turnId);
-    if (!manifest) return null;
+    if (!manifest) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'CHECKPOINT_NOT_FOUND',
+        error: `未找到回合 ${turnId} 的文件变更快照`,
+      };
+    }
+    if (manifest.sessionId !== sessionId) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CHECKPOINT_UNATTRIBUTABLE',
+        error: '快照不属于当前讨论室，已拒绝读取差异。',
+      };
+    }
+    if (manifest.attribution && manifest.attribution !== 'exclusive') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CHECKPOINT_UNATTRIBUTABLE',
+        error:
+          manifest.attributionReason ||
+          '该回合在并发写入或异常中断期间执行，文件改动归属无法确认，已禁止单独查看差异。',
+      };
+    }
 
     const diffs: DiffFileView[] = [];
     for (const entry of manifest.files) {
@@ -547,21 +589,59 @@ export class CheckpointManager {
     }
 
     return {
-      checkpointId: manifest.checkpointId,
-      turnId: manifest.turnId,
-      createdAt: manifest.createdAt,
-      files: diffs,
+      ok: true,
+      report: {
+        checkpointId: manifest.checkpointId,
+        turnId: manifest.turnId,
+        createdAt: manifest.createdAt,
+        files: diffs,
+      },
     };
+  }
+
+  generateTurnDiff(sessionId: string, turnId: string): TurnDiffReport | null {
+    const res = this.generateTurnDiffResult(sessionId, turnId);
+    return res.ok ? res.report : null;
   }
 
   rollbackTurn(
     sessionId: string,
     turnId: string,
-    options?: { readonly force?: boolean },
+    options?: { readonly force?: boolean; readonly expectedExecutionRootId?: string },
   ): RollbackResult {
     const manifest = this.loadManifest(sessionId, turnId);
     if (!manifest) {
-      return { ok: false, status: 404, error: `未找到回合快照：${turnId}` };
+      return { ok: false, status: 404, code: 'CHECKPOINT_NOT_FOUND', error: `未找到回合快照：${turnId}` };
+    }
+    if (manifest.sessionId !== sessionId) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CHECKPOINT_UNATTRIBUTABLE',
+        error: '快照不属于当前讨论室，已拒绝回滚。',
+      };
+    }
+    if (
+      options?.expectedExecutionRootId &&
+      manifest.executionRootId &&
+      manifest.executionRootId !== options.expectedExecutionRootId
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CHECKPOINT_UNATTRIBUTABLE',
+        error: '快照所属执行目录与当前讨论室不一致，已拒绝回滚。',
+      };
+    }
+    if (manifest.attribution && manifest.attribution !== 'exclusive') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CHECKPOINT_UNATTRIBUTABLE',
+        error:
+          manifest.attributionReason ||
+          '该回合在并发写入或异常中断期间执行，文件改动归属无法确认，已禁止单独回滚。',
+      };
     }
 
     const conflicts: string[] = [];
@@ -570,7 +650,7 @@ export class CheckpointManager {
     for (const entry of manifest.files) {
       const absPath = resolve(this.cwd, entry.path);
       if (absPath !== this.cwd && !absPath.startsWith(`${this.cwd}\\`) && !absPath.startsWith(`${this.cwd}/`)) {
-        return { ok: false, status: 400, error: `非法文件路径：${entry.path}` };
+        return { ok: false, status: 400, code: 'INVALID_PATH', error: `非法文件路径：${entry.path}` };
       }
 
       const exists = existsSync(absPath);
@@ -605,6 +685,7 @@ export class CheckpointManager {
       return {
         ok: false,
         status: 409,
+        code: 'CHECKPOINT_CONFLICT',
         conflicts,
         error: `回滚冲突：检测到 ${conflicts.length} 个文件在此回合之后又被修改：${conflicts.slice(0, 3).join('、')}`,
       };
@@ -679,6 +760,7 @@ export class CheckpointManager {
         sessionId,
         turnId: protectionId,
         createdAt: Date.now(),
+        ...(manifest.executionRootId ? { executionRootId: manifest.executionRootId } : {}),
         files: protectionEntries,
       };
       this.ensureDirs(sessionId);

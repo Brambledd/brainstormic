@@ -1,81 +1,73 @@
-﻿import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium } from 'playwright-core';
+import { appendFile, writeFile } from 'node:fs/promises';
+import { withFixture, runBrowser, fixtureInput } from './e2e-fixture.mjs';
 
-const manual = process.argv.includes('--serve');
-const cwd = await mkdtemp(join(tmpdir(), 'brainstormic-e2e-'));
-const agents = ['甲方', '乙方'].map((name, i) => ({
-  id: i ? 'beta' : 'alpha',
-  name,
-  aliases: ['@' + name],
-  color: '#fbbf24',
-  avatar: '🦊',
-  enabled: true,
-  adapter: 'custom-cli',
-  command: process.execPath,
-  extraArgs: [
-    ...(process.allowedNodeEnvironmentFlags.has('--permission') ? ['--permission'] : []),
-    '-e',
-    `
-    const fs = require('node:fs');
-    const prompt = fs.readFileSync(0, 'utf8');
-    if (!prompt.trim()) process.exit(1);
-    const isBeta = ${JSON.stringify(Boolean(i))};
-    if (prompt.includes('立即纠偏')) {
-      console.log('收到纠偏，已按新方向处理');
-      process.exit(0);
-    }
-    if (prompt.includes('补充纸条')) {
-      console.log('收到普通纸条接力完成');
-      process.exit(0);
-    }
-    if (prompt.includes('跨页观察')) {
-      setTimeout(() => console.log('后台任务独立完成'), 3500);
-    } else if (prompt.includes('旁路长任务')) {
-      setTimeout(() => console.log('旁路任务正常完成'), 900);
-    } else if (prompt.includes('慢任务')) {
-      setTimeout(() => console.log('慢任务超时前未中止'), 1500);
-    } else if (prompt.includes('长消息测试')) {
-      const lines = Array.from({ length: 28 }, (_, idx) => '- 第 ' + (idx + 1) + ' 条结构化分析要点：用于验证全景导航条与滚动阅读保护。');
-      console.log((isBeta ? '乙方长回复' : '甲方长回复') + '\\n' + lines.join('\\n'));
-      process.exit(0);
-    } else if (prompt.includes('阶段3·扇入综合') || prompt.includes('扇入综合与收敛')) {
-      console.log([
-        '### 核心共识',
-        '- 坚持零外部数据库',
-        '### 保留的分歧',
-        '- 缓存策略待压测（推翻条件：会话超过50MB）',
-        '### 行动项',
-        '- 完成 E2E 全流程验收',
-      ].join('\\n'));
-    } else if (isBeta && prompt.includes('触发缺席') && prompt.includes('交叉质询')) {
-      process.stderr.write('simulated node offline');
-      process.exit(1);
-    } else {
-      console.log(${JSON.stringify(i ? '乙方收到接力 [VOTE:A]' : '甲方已确认 [VOTE:A]\n@乙方 请复核')});
-    }
-  `,
-  ],
-}));
+await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal }) => {
+  const manual = process.argv.includes('--serve');
+  const cwd = dir('repo');
+  await writeFile(join(cwd, '示例 1.txt'), '<script>throw Error()</script>\n第二行\n第三行');
+  await writeFile(join(cwd, 'preview.png'), Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'));
 
-async function verify(url) {
-  const executablePath = process.env.E2E_BROWSER_PATH;
-  const browser = await chromium.launch(
-    executablePath ? { executablePath } : process.platform === 'win32' ? { channel: 'msedge' } : {},
-  );
-  try {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    const page = await context.newPage();
-    page.setDefaultTimeout(10000);
-    const errors = [];
-    page.on('pageerror', (e) => errors.push(e.message));
-    await page.route('**/*', (route) =>
-      new URL(route.request().url()).origin === url ? route.continue() : route.abort(),
-    );
+  const agents = ['甲方', '乙方'].map((name, i) => ({
+    id: i ? 'beta' : 'alpha',
+    name,
+    aliases: ['@' + name],
+    color: '#fbbf24',
+    avatar: '🦊',
+    enabled: true,
+    adapter: 'custom-cli',
+    command: process.execPath,
+    extraArgs: [
+      ...(process.allowedNodeEnvironmentFlags.has('--permission') ? ['--permission', '--allow-fs-read=' + gates] : []),
+      '-e',
+      `
+      ${fixtureInput}
+      ${waitForSignal}
+      const isBeta = ${JSON.stringify(Boolean(i))};
+      if (prompt.includes('立即纠偏')) {
+        console.log('收到纠偏，已按新方向处理');
+        process.exit(0);
+      }
+      if (prompt.includes('补充纸条')) {
+        console.log('收到普通纸条接力完成');
+        process.exit(0);
+      }
+      if (prompt.includes('串行长任务')) {
+        waitForSignal('serial', () => console.log('串行长任务完成'));
+      } else if (prompt.includes('跨页观察')) {
+        waitForSignal(prompt.includes('三室') ? 'three' : 'watch', () => console.log('后台任务独立完成'));
+      } else if (prompt.includes('旁路长任务')) {
+        waitForSignal('side', () => console.log('旁路任务正常完成'));
+      } else if (prompt.includes('慢任务')) {
+        if (prompt.includes('等候纸条')) waitForSignal('note', () => console.log('慢任务超时前未中止'));
+        else setTimeout(() => console.log('慢任务超时前未中止'), 1500);
+      } else if (prompt.includes('长消息测试')) {
+        const lines = Array.from({ length: 28 }, (_, idx) => '- 第 ' + (idx + 1) + ' 条结构化分析要点：用于验证全景导航条与滚动阅读保护。');
+        console.log((isBeta ? '乙方长回复' : '甲方长回复') + '\\n' + lines.join('\\n'));
+        process.exit(0);
+      } else if (input.includes('阶段3·扇入综合') || input.includes('扇入综合与收敛')) {
+        console.log([
+          '### 核心共识',
+          '- 坚持零外部数据库',
+          '### 保留的分歧',
+          '- 缓存策略待压测（推翻条件：会话超过50MB）',
+          '### 行动项',
+          '- 完成 E2E 全流程验收',
+        ].join('\\n'));
+      } else if (isBeta && input.includes('触发缺席') && input.includes('交叉质询')) {
+        process.stderr.write('simulated node offline');
+        process.exit(1);
+      } else {
+        console.log(${JSON.stringify(i ? '乙方收到接力 [VOTE:A]' : '甲方已确认 [VOTE:A]\n[查看示例](示例%201.txt#L2-L3) `示例 1.txt` preview.png docs/示例.md 示例.md\n@乙方 请复核')});
+      }
+    `,
+    ],
+  }));
+
+  await runBrowser({ shotsDir, cwd, registry: dir('registry'), manual, readOnly: true, agents }, async ({ url, context, page, errors }) => {
     await page.goto(url);
     await page.locator('#btn-copy-session-id').waitFor();
     const state = async () => (await page.request.get(url + '/api/state')).json();
@@ -177,6 +169,26 @@ async function verify(url) {
     assert.match(traceText, /排队 \d+ms/);
     console.log('PASS 中文点名、CLI 接力与 Prompt Inspector TRACE');
 
+    await firstCard.getByRole('button', { name: '查看示例' }).press('Enter');
+    await page.locator('#file-content mark').waitFor();
+    assert.equal(await page.locator('#file-content mark').textContent(), '第二行\n第三行');
+    assert.equal(await page.locator('#file-content script').count(), 0);
+    const agentMessage = (await state()).messages.find(m => m.role === 'agent');
+    const unrelated = await page.request.post(url + '/api/files/preview', {
+      data: { messageId: agentMessage.id, reference: 'unrelated.txt' },
+    });
+    assert.equal(unrelated.status(), 403);
+    await page.locator('#file-back').click();
+    assert.equal(await page.locator('#file-list button').count(), 4);
+    await page.locator('#file-list [data-file-ref="示例.md"]').click();
+    await page.locator('#file-content [data-file-ref="docs/示例.md"]').waitFor();
+    await page.locator('#file-back').click();
+    await page.locator('#file-list button').filter({ hasText: 'preview.png' }).click();
+    await page.waitForFunction(() => document.querySelector('#file-content img')?.naturalWidth === 1);
+    await page.locator('#file-back').press('Escape');
+    await page.locator('#btn-toggle-right[aria-expanded="false"]').waitFor();
+    console.log('PASS 文件链接、行号定位、文件列表去重与图片预览');
+
     // 2. 双成员投票与结果展示
     await page.locator('#msg-input').fill('/vote');
     await page.locator('#msg-input').press('Enter');
@@ -198,6 +210,7 @@ async function verify(url) {
     const previous = page.locator('.session-item:not(.active)').first();
     await previous.waitFor();
     assert.notEqual((await state()).sessionId, initial.sessionId);
+    assert.equal(await page.locator('#file-content img, #file-list button').count(), 0);
     await previous.click();
     await reply.waitFor();
     await page.reload();
@@ -205,6 +218,9 @@ async function verify(url) {
     const restored = await state();
     assert.equal(restored.sessionId, initial.sessionId);
     assert.deepEqual(restored.messages, voted.messages);
+    await page.locator('#timeline .file-ref').first().click();
+    await page.locator('#file-content mark').waitFor();
+    await page.locator('#btn-close-inspector').click();
     console.log('PASS 新建、重载、刷新及历史消息一致性');
 
     // 3b. 新建讨论室勾选部分成员 & 室内编辑智能体增删成员
@@ -270,7 +286,7 @@ async function verify(url) {
     await delay(100);
     let stopRequests = 0;
     page.on('request', r => { if (r.url() === url + '/api/stop') stopRequests++; });
-    await page.locator('#msg-input').fill('@甲方 执行慢任务');
+    await page.locator('#msg-input').fill('@甲方 执行慢任务 等候纸条');
     assert.match(await page.locator('#draft-target').textContent(), /甲方/);
     await page.locator('#btn-primary-action').dblclick();
     await page.locator('#live-bay').waitFor({ state: 'visible' });
@@ -295,6 +311,7 @@ async function verify(url) {
     const noteBody = await noteRes.json();
     assert.equal(noteBody.mode, 'auto');
     assert.equal(noteBody.steered, false);
+    await release('note');
     await page.locator('#timeline').getByText('收到普通纸条接力完成').first().waitFor();
     const afterNote = await idle();
     assert.ok(afterNote.messages.some((m) => m.senderId === 'alpha' && m.content.includes('慢任务超时前未中止')));
@@ -342,6 +359,7 @@ async function verify(url) {
     assert.equal(targetedRes.status(), 202);
     const targetedBody = await targetedRes.json();
     assert.equal(targetedBody.mode, 'steer');
+    await release('side');
     assert.equal(targetedBody.steered, true);
     await page.locator('#timeline').getByText('旁路任务正常完成').first().waitFor();
     const afterTargeted = await idle();
@@ -409,14 +427,20 @@ async function verify(url) {
     const afterJumpTop = await page.evaluate(() => document.getElementById('timeline-scroll').scrollTop);
     assert.ok(afterJumpTop < 150, `Expected jump near top, got ${afterJumpTop}`);
 
-    // 草稿保护 + 引用式追问
+    // 引用只附上来源和摘录，不插入点名或预设问题。
     await page.locator('#msg-input').fill('保留草稿内容');
     const firstAgentCard = page.locator('.msg-card.role-agent').first();
-    await firstAgentCard.locator('[data-hover="followup"]').click();
+    const quoteButton = firstAgentCard.getByRole('button', { name: '引用', exact: true });
+    assert.equal(await quoteButton.count(), 1);
+    assert.equal(await firstAgentCard.getByRole('button', { name: /让队友反驳|追问/ }).count(), 0);
+    await quoteButton.click();
     await page.locator('#composer-quote').waitFor({ state: 'visible' });
-    const draftAfterFollowup = await page.locator('#msg-input').inputValue();
-    assert.ok(draftAfterFollowup.includes('保留草稿内容'), `Draft lost: ${draftAfterFollowup}`);
+    assert.match(await page.locator('#composer-quote-title').innerText(), /甲方 #\d+/);
+    assert.match(await page.locator('#composer-quote-body').innerText(), /甲方长回复/);
+    assert.equal(await page.locator('#msg-input:focus').inputValue(), '保留草稿内容');
     await page.locator('#btn-clear-quote').click();
+    assert.equal(await page.locator('#composer-quote').isVisible(), false);
+    assert.equal(await page.locator('#msg-input').inputValue(), '保留草稿内容');
     await page.locator('#msg-input').fill('');
 
     // 会话内搜索
@@ -433,12 +457,27 @@ async function verify(url) {
     const stageWidth = await page.evaluate(() => document.getElementById('timeline-scroll').clientWidth);
     assert.ok(stageWidth > 300, `Expected mobile timeline width > 300px, got ${stageWidth}`);
 
+    await quoteButton.press('Enter');
+    assert.equal(await page.locator('#msg-input:focus').inputValue(), '');
+    await page.locator('#msg-input').fill('@乙方 长消息测试 引用甲方');
+    const [quotedRequest] = await Promise.all([
+      page.waitForRequest(r => r.url() === url + '/api/message' && r.method() === 'POST'),
+      page.locator('#btn-primary-action').click(),
+    ]);
+    const quotedBody = quotedRequest.postDataJSON();
+    assert.equal(quotedBody.text, '@乙方 长消息测试 引用甲方');
+    assert.equal(quotedBody.quote.senderId, 'alpha');
+    assert.match(quotedBody.quote.excerpt, /甲方长回复/);
+    await page.locator('.msg-card.role-user .msg-quote-ref', { hasText: '引用 甲方' }).first().waitFor();
+    await idle();
+    assert.equal(await page.locator('#composer-quote').isVisible(), false);
+
     await page.locator('#btn-toggle-left').click();
     await createNewSession(page, { checkIds: ['alpha', 'beta'] });
     await page.locator('.starter-card').first().waitFor();
     await page.locator('#drawer-backdrop').waitFor({ state: 'hidden' });
     await page.locator('#btn-toggle-right').click();
-    for (const tab of ['rules', 'memory', 'checks']) {
+    for (const tab of ['rules', 'memory', 'checks', 'files']) {
       await page.locator('#tab-' + tab).click();
       assert.ok(await page.locator('#panel-' + tab).evaluate(el => el.scrollWidth <= el.clientWidth));
     }
@@ -516,7 +555,6 @@ async function verify(url) {
     // Two browser documents share the server and workspace, not their selection.
     const other = await page.context().newPage();
     other.setDefaultTimeout(10000);
-    other.on('pageerror', e => errors.push(e.message));
     await other.goto(url);
     await other.locator('.session-item.active').waitFor();
     await createNewSession(page, { checkIds: ['alpha', 'beta'] });
@@ -537,6 +575,7 @@ async function verify(url) {
     await other.locator('#live-bay').waitFor({ state: 'hidden' });
     await page.reload();
     await page.locator(watching + '.active').waitFor();
+    await release('watch');
     await page.locator('#timeline').getByText('后台任务独立完成').first().waitFor();
     await other.locator(watching + ' .session-activity.completed').waitFor();
     assert.doesNotMatch(await other.locator('#timeline').innerText(), /跨页观察|后台任务独立完成/);
@@ -571,55 +610,79 @@ async function verify(url) {
     await other.close();
     assert.deepEqual(errors, []);
     console.log('PASS 双标签页独立导航、进度恢复、停止隔离和后台完成通知');
-  } finally {
-    await browser.close();
-  }
-}
 
-let child, exited;
-try {
-  await writeFile(join(cwd, 'brainstormic.config.json'), JSON.stringify({ agents, permissionMode: 'read-only' }));
-  child = fork(new URL('./e2e-server.mjs', import.meta.url), [], {
-    cwd,
-    execArgv: ['--import', import.meta.resolve('tsx')],
-    windowsHide: true,
+    // 9. P1-B 同工作区并发：三室共享并行、并行重叠禁回滚、串行排队等待与取消
+    await page.setViewportSize({ width: 1440, height: 900 });
+    // Elevate permission to full and choose shared concurrency via UI
+    await page.locator('#btn-perm-trigger').click();
+    await page.locator('#perm-popover').waitFor({ state: 'visible' });
+    await page.locator('#perm-popover .pop-item', { hasText: '全自动' }).click();
+    await page.locator('#perm-trigger-label').getByText('全自动').waitFor();
+    if (await page.locator('#workspace.right-collapsed').count()) {
+      await page.locator('#btn-toggle-right').click();
+    }
+    await page.locator('#tab-rules').click();
+    await page.locator('#cfg-concurrency').selectOption('shared');
+    await page.locator('#btn-close-inspector').click();
+
+    const tab2 = await page.context().newPage();
+    const tab3 = await page.context().newPage();
+    tab2.setDefaultTimeout(10000);
+    tab3.setDefaultTimeout(10000);
+    await tab2.goto(url);
+    await tab3.goto(url);
+    await createNewSession(page, { checkIds: ['alpha', 'beta'] });
+    await createNewSession(tab2, { checkIds: ['alpha', 'beta'] });
+    await createNewSession(tab3, { checkIds: ['alpha', 'beta'] });
+
+    await page.locator('#msg-input').fill('@甲方 跨页观察 三室');
+    await page.locator('#btn-primary-action').click();
+    await tab2.locator('#msg-input').fill('@乙方 跨页观察 三室');
+    await tab2.locator('#btn-primary-action').click();
+    await tab3.locator('#msg-input').fill('@甲方 跨页观察 三室');
+    await tab3.locator('#btn-primary-action').click();
+
+    await page.locator('#live-bay').waitFor({ state: 'visible' });
+    await tab2.locator('#live-bay').waitFor({ state: 'visible' });
+    await tab3.locator('#live-bay').waitFor({ state: 'visible' });
+    await page.locator('#concurrency-strip').getByText('同目录另有').waitFor();
+    await page.locator('[data-conc-toggle]').click();
+    await page.locator('.conc-peer-list').waitFor({ state: 'visible' });
+    await page.screenshot({ path: join(shotsDir, 'shared-3-rooms.png') });
+    await page.keyboard.press('Escape');
+    await release('three');
+
+    await page.locator('#timeline').getByText('后台任务独立完成').first().waitFor({ timeout: 10000 });
+    await tab2.locator('#timeline').getByText('后台任务独立完成').first().waitFor({ timeout: 10000 });
+    await tab3.locator('#timeline').getByText('后台任务独立完成').first().waitFor({ timeout: 10000 });
+    await idle();
+    await page.locator('.turn-delta-unattributable').getByText('执行期间有其他讨论室可写，无法单独回滚').first().waitFor();
+    assert.equal(await page.locator('.msg-card.role-agent [data-hover="rollback"]').count(), 0);
+    await page.screenshot({ path: join(shotsDir, 'shared-unattributable.png') });
+
+    // Switch to serial mode via settings UI and verify cross-room waiting + cancel wait
+    if (await page.locator('#workspace.right-collapsed').count()) {
+      await page.locator('#btn-toggle-right').click();
+    }
+    await page.locator('#tab-rules').click();
+    await page.locator('#cfg-concurrency').selectOption('serial');
+    await page.locator('#btn-close-inspector').click();
+
+    await page.locator('#msg-input').fill('@甲方 串行长任务');
+    await page.locator('#btn-primary-action').click();
+    await page.locator('#live-bay').waitFor({ state: 'visible' });
+    await tab2.locator('#msg-input').fill('@乙方 慢任务');
+    await tab2.locator('#btn-primary-action').click();
+    await tab2.locator('#concurrency-strip').getByText('释放写锁').waitFor();
+    await tab2.screenshot({ path: join(shotsDir, 'serial-waiting.png') });
+    await tab2.locator('[data-conc-cancel-wait]').click();
+    await tab2.locator('#concurrency-strip').getByText('释放写锁').waitFor({ state: 'hidden' });
+    await release('serial');
+    await page.locator('#timeline').getByText('串行长任务完成').first().waitFor({ timeout: 12000 });
+    await idle();
+    await tab2.close();
+    await tab3.close();
+    assert.deepEqual(errors, []);
+    console.log('PASS P1-B 三室共享并行、重叠禁回滚、串行排队等待与取消');
   });
-  exited = new Promise((resolve) => child.once('exit', resolve));
-  for (const signal of ['SIGINT', 'SIGTERM']) {
-    process.once(signal, () => {
-      if (child.connected) child.disconnect();
-    });
-  }
-  const { url } = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('E2E server startup timed out')), 15000);
-    child.once('message', (msg) => {
-      clearTimeout(timer);
-      resolve(msg);
-    });
-    child.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    exited.then((code) => {
-      clearTimeout(timer);
-      reject(new Error('E2E server exited: ' + code));
-    });
-  });
-  assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
-  assert.notEqual(new URL(url).port, '3737');
-  console.log('E2E', url, 'PID', child.pid, cwd);
-  if (manual) {
-    console.log('本地模拟成员 @甲方 和 @乙方，Ctrl+C 结束并清理临时会话。');
-    process.exitCode = (await exited) ?? 0;
-  } else {
-    await verify(url);
-  }
-} finally {
-  if (child?.pid) {
-    if (child.connected) child.disconnect();
-    const timer = setTimeout(() => child.kill(), 3000);
-    await exited;
-    clearTimeout(timer);
-  }
-  await rm(cwd, { recursive: true, force: true, maxRetries: 4 });
-}
+});

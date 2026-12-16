@@ -73,8 +73,9 @@ export class TurnInboxManager {
       readonly agentName: string;
       readonly items: readonly InboxItem[];
     }) => void,
+    runtimeBaseDir?: string,
   ) {
-    this.runtimeDir = resolve(cwd, '.brainstormic', 'runtime');
+    this.runtimeDir = resolve(runtimeBaseDir ?? cwd, '.brainstormic', 'runtime');
     this.hookScriptPath = resolveHookScriptPath();
     this.onDelivered = onDelivered;
   }

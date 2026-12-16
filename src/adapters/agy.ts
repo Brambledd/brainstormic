@@ -5,24 +5,26 @@ import { formatAdapterTimeoutError, probeCliVersionAsync, spawnNdjsonCli } from 
 function parseAgyUsage(raw: unknown): TokenUsage | undefined {
   const u = asRecord(raw);
   if (!u) return undefined;
-  const input =
-    (typeof u.input_tokens === 'number' ? u.input_tokens : 0) +
-    (typeof u.cache_read_tokens === 'number' ? u.cache_read_tokens : 0);
+  const input = typeof u.input_tokens === 'number' ? u.input_tokens : 0;
+  const cached = typeof u.cache_read_tokens === 'number' ? u.cache_read_tokens : 0;
   const output = typeof u.output_tokens === 'number' ? u.output_tokens : 0;
   const thinking = typeof u.thinking_tokens === 'number' ? u.thinking_tokens : 0;
   const total = typeof u.total_tokens === 'number' ? u.total_tokens : input + output;
-  if (total === 0 && input === 0 && output === 0) return undefined;
+  if (total === 0 && input === 0 && output === 0 && cached === 0) return undefined;
   return {
     inputTokens: input,
     outputTokens: output,
+    ...(cached > 0 ? { cachedInputTokens: cached } : {}),
     ...(thinking > 0 ? { thinkingTokens: thinking } : {}),
     totalTokens: total,
+    cumulative: true,
   };
 }
 
 export interface AgyParseState {
   sessionEmitted: boolean;
   emittedTools: Set<string>;
+  pendingTools: Map<number, string>;
   emittedAnyDelta: boolean;
 }
 
@@ -30,6 +32,7 @@ export function createAgyParseState(): AgyParseState {
   return {
     sessionEmitted: false,
     emittedTools: new Set(),
+    pendingTools: new Map(),
     emittedAnyDelta: false,
   };
 }
@@ -79,10 +82,21 @@ export function parseAgyNdjsonEvent(raw: unknown, state: AgyParseState): AgentEv
     const stepIndex = typeof step.step_index === 'number' ? step.step_index : -1;
     const stepType = typeof step.step_type === 'string' ? step.step_type : '';
     const toolName = typeof step.tool_name === 'string' ? step.tool_name : undefined;
+    // Some CLI versions emit only a name. Never infer completion from the next step
+    // (parallel tools) or charge a result-only event as a zero-duration call.
+    const status = step.status ?? step.step_status;
+    const terminal = typeof status === 'string' && /^(?:completed|done|failed|cancelled|canceled|error)$/i.test(status);
+    const pending = state.pendingTools.get(stepIndex);
+    if (terminal && pending && (!toolName || pending === `${stepIndex}:${toolName}`)) {
+      state.pendingTools.delete(stepIndex);
+      events.push({ type: 'tool_end', callId: pending });
+    }
     if (toolName) {
       const toolKey = `${stepIndex}:${toolName}`;
       if (!state.emittedTools.has(toolKey)) {
         state.emittedTools.add(toolKey);
+        const callId = !terminal && stepIndex >= 0 && !pending ? toolKey : undefined;
+        if (callId) state.pendingTools.set(stepIndex, callId);
         const toolInfo = asRecord(step.tool_info);
         const rawSummary =
           typeof toolInfo?.summary === 'string'
@@ -92,6 +106,7 @@ export function parseAgyNdjsonEvent(raw: unknown, state: AgyParseState): AgentEv
               : undefined;
         events.push({
           type: 'tool_use',
+          ...(callId ? { callId } : {}),
           toolName,
           summary: rawSummary ? rawSummary.replace(/\s+/g, ' ').trim().slice(0, 72) : undefined,
         });

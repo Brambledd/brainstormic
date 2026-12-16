@@ -13,6 +13,12 @@ export type ActiveProtocol = 'roundtable' | 'vote';
 
 export type FallbackTargetPolicy = 'last-responder' | 'all' | 'first';
 
+export type WorkspaceConcurrencyMode = 'shared' | 'serial';
+
+export type TurnWriteScope = 'none' | 'room' | 'workspace';
+
+export type TurnAttribution = 'exclusive' | 'shared' | 'unknown';
+
 /**
  * 3-tier execution permission policy for local headless Agent CLIs:
  * - 'read-only': read workspace + harmless read-only git inspection; no edits or arbitrary shell
@@ -68,7 +74,10 @@ export interface VerificationReport {
   readonly executedAt: number;
   readonly summary: string;
   readonly outputExcerpt: string;
+  readonly hadConcurrentWriters?: boolean;
+  readonly directoryChangeGen?: number;
   stale?: boolean;
+  staleReason?: string;
 }
 
 export interface BrainstormConfig {
@@ -76,6 +85,8 @@ export interface BrainstormConfig {
   defaultMode: RoomMode;
   fallbackTarget: FallbackTargetPolicy;
   permissionMode: PermissionMode;
+  /** Workspace concurrency mode across rooms in the same directory ('shared' | 'serial'). */
+  workspaceConcurrency?: WorkspaceConcurrencyMode;
   /** @deprecated Kept for backward compatibility; mirrored from permissionMode !== 'read-only'. */
   allowEdit: boolean;
   maxAutoHops: number;
@@ -83,6 +94,8 @@ export interface BrainstormConfig {
   maxMentionsPerMessage: number;
   turnTimeoutMs: number;
   contextBudgetChars: number;
+  /** Enable SHA-256 static prompt deduplication on verified resumed native CLI sessions (default false). */
+  nativeContextDedup?: boolean;
   /** Max agent turns dispatched within a single wave (0 = unlimited). */
   maxTurnsPerWave?: number;
   /** Max cumulative tokens consumed within a single wave (0 = unlimited). */
@@ -118,8 +131,11 @@ export interface Message {
 export interface TokenUsage {
   readonly inputTokens?: number;
   readonly outputTokens?: number;
+  readonly cachedInputTokens?: number;
   readonly thinkingTokens?: number;
   readonly totalTokens?: number;
+  /** True when reported counts are cumulative for the active native thread rather than single-turn deltas. */
+  readonly cumulative?: boolean;
 }
 
 export interface ModelTokenBreakdown {
@@ -131,12 +147,15 @@ export interface ModelTokenBreakdown {
   readonly turns: number;
   readonly inputTokens: number;
   readonly outputTokens: number;
+  readonly cachedInputTokens: number;
   readonly thinkingTokens: number;
   readonly totalTokens: number;
   readonly durationMs: number;
   readonly avgTtftMs?: number;
   readonly hasUsage: boolean;
 }
+
+export type StaticAction = 'full' | 'skip' | 'refresh' | 'disabled';
 
 export interface TurnPromptSummary {
   readonly scenario: string;
@@ -149,8 +168,16 @@ export interface TurnPromptSummary {
   readonly contextMode: 'native-delta' | 'full-window' | 'structured-http';
   readonly budgetChars: number;
   readonly hasPinnedBrief: boolean;
+  readonly pinnedBriefChars?: number;
   readonly sessionState: 'fresh' | 'resumed' | 'unbound';
   readonly sessionIdPreview?: string;
+  readonly staticAction?: StaticAction;
+  readonly staticReason?: string;
+  readonly staticCharsSent?: number;
+  readonly savedChars?: number;
+  readonly attemptCount?: number;
+  readonly totalPromptChars?: number;
+  readonly totalSavedChars?: number;
 }
 
 export interface TurnDiagnostics {
@@ -163,10 +190,14 @@ export interface TurnDiagnostics {
   readonly configuredPermissionMode?: PermissionMode;
   readonly effectivePermissionMode?: PermissionMode;
   readonly hasWriteLease?: boolean;
+  readonly writeScope?: TurnWriteScope;
+  readonly attribution?: TurnAttribution;
+  readonly attributionReason?: string;
   readonly exitCode?: number | null;
   readonly stderr?: string;
   readonly toolsUsed?: readonly string[];
   readonly promptSummary?: TurnPromptSummary;
+  readonly promptAttempts?: readonly TurnPromptSummary[];
 }
 
 export type ThinkingChannel = 'reasoning' | 'reasoning_summary';
@@ -402,9 +433,15 @@ export type TurnStatus = 'completed' | 'failed' | 'canceled';
  * (see `SessionStore.appendTurn` / `rebuildTurns`).
  */
 export interface TurnRecord {
+  /** Schema version for turn attribution/concurrency semantics (2 = coordinator-aware). */
+  readonly recordVersion?: number;
   /** Additional inbox requests answered by this completed turn. */
   consumedMessageSeqs?: number[];
   effectivePermissionMode?: PermissionMode;
+  readonly writeScope?: TurnWriteScope;
+  attribution?: TurnAttribution;
+  attributionReason?: string;
+  overlapped?: boolean;
   /** `turnId` */
   readonly id: string;
   readonly waveId: string;
@@ -443,6 +480,8 @@ export interface ActiveTurnSnapshot {
   readonly startedAt: number;
   readonly effectivePermissionMode?: PermissionMode;
   readonly hasWriteLease?: boolean;
+  readonly writeScope?: TurnWriteScope;
+  readonly overlapped?: boolean;
   readonly pendingInboxCount?: number;
   readonly deliveredInboxCount?: number;
   readonly hookSupported?: boolean;
@@ -479,8 +518,19 @@ export type RoomEvent =
       readonly configuredPermissionMode?: PermissionMode;
       readonly effectivePermissionMode?: PermissionMode;
       readonly hasWriteLease?: boolean;
+      readonly writeScope?: TurnWriteScope;
+      readonly overlapped?: boolean;
       readonly hookSupported?: boolean;
       readonly hookStatus?: CodexHookStatus;
+    }
+  | {
+      readonly type: 'turn_concurrency';
+      readonly turnId: string;
+      readonly agentId: string;
+      readonly writeScope: TurnWriteScope;
+      readonly attribution: TurnAttribution;
+      readonly overlapped: boolean;
+      readonly reason?: string;
     }
   | {
       readonly type: 'thinking_delta';
@@ -565,6 +615,21 @@ export interface NativeSessionBinding {
   readonly apiBaseUrl?: string;
   readonly cwd: string;
   readonly permissionMode: PermissionMode;
+  readonly executionRootId?: string;
+  readonly bindingRevision?: number;
+}
+
+export const VERIFIED_NATIVE_DEDUP_ADAPTERS: ReadonlySet<AdapterKind> = new Set(['codex', 'agy']);
+
+export interface StaticDeliveryRecord {
+  readonly sessionId: string;
+  readonly digest: string;
+  readonly skips: number;
+  readonly hadProjectMemory?: boolean;
+  readonly hadPinnedBrief?: boolean;
+  readonly hadCompaction?: boolean;
+  /** Cleared only after a turn completes cleanly with confirmed native session delivery. */
+  readonly invalidated?: boolean;
 }
 
 export interface AgentSessionSlot {
@@ -573,6 +638,11 @@ export interface AgentSessionSlot {
   sessionId?: string;
   lastSeenSeq: number;
   binding?: NativeSessionBinding;
+  /** Latest cumulative usage baseline for this native session ID, converted into per-turn deltas. */
+  lastCumulativeSessionId?: string;
+  lastCumulativeUsage?: TokenUsage;
+  /** Confirmed static prompt section delivery state for native session deduplication. */
+  staticDelivery?: StaticDeliveryRecord;
 }
 
 export interface AgentRuntimeState extends AgentSessionSlot {
@@ -591,6 +661,10 @@ export interface SessionMeta {
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly cwd: string;
+  /** Execution directory identifier (`'primary'` or a managed worktree ID `'wt-...'`). */
+  executionRootId?: string;
+  /** Monotonically bumped when directory binding changes or a worktree is claimed. */
+  bindingRevision?: number;
   title?: string;
   /** True when explicitly renamed by the user so auto-titling never overwrites it. */
   titlePinned?: boolean;
@@ -620,6 +694,9 @@ export interface TurnWorkspaceChangeSummary {
   readonly deletions: number;
   readonly skippedLargeOrBinary?: readonly string[];
   readonly skippedReason?: string;
+  readonly writeScope?: TurnWriteScope;
+  readonly attribution?: TurnAttribution;
+  readonly attributionReason?: string;
 }
 
 export interface SessionCompaction {

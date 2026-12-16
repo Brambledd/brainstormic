@@ -13,7 +13,8 @@ export class TurnTiming {
   private longestGapMs = 0;
   private toolCount = 0;
   private timedTools = 0;
-  private readonly starts = new Map<string, number>();
+  private readonly starts = new Map<string, { ms: number; name: string }>();
+  private readonly tools = new Map<string, { calls: number; timed: number; sumMs: number }>();
   private readonly intervals: [number, number][] = [];
 
   constructor(private readonly queuedAt: number, private readonly startedAt: number) {}
@@ -36,12 +37,19 @@ export class TurnTiming {
     if (event.type === 'tool_use') {
       this.toolCount++;
       this.firstToolMs ??= ms;
-      if (event.callId) this.starts.set(event.callId, ms);
+      const name = event.toolName;
+      const group = this.tools.get(name) ?? { calls: 0, timed: 0, sumMs: 0 };
+      group.calls++;
+      this.tools.set(name, group);
+      if (event.callId) this.starts.set(event.callId, { ms, name });
     } else if (event.type === 'tool_end') {
       const start = this.starts.get(event.callId);
       if (start === undefined) return;
       this.starts.delete(event.callId);
-      this.intervals.push([start, ms]);
+      const group = this.tools.get(start.name)!;
+      group.timed++;
+      group.sumMs += Math.max(0, ms - start.ms);
+      this.intervals.push([start.ms, ms]);
       this.timedTools++;
     } else if (!text && !(event.type === 'thinking_delta' && event.text)) {
       return;
@@ -64,6 +72,9 @@ export class TurnTiming {
       firstActivityMs: this.firstActivityMs, firstToolMs: this.firstToolMs, firstTextMs: this.firstTextMs,
       longestGapMs: Math.max(this.longestGapMs, now - this.startedAt - this.lastActivityMs),
       toolCount: this.toolCount, timedTools: this.timedTools,
+      tools: Array.from(this.tools, ([name, g]) => ({
+        name, calls: g.calls, timed: g.timed, ...(g.timed ? { sumMs: g.sumMs } : {}),
+      })),
       toolWallMs: this.timedTools ? wall : undefined,
     };
   }

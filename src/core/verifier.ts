@@ -29,6 +29,11 @@ const CANDIDATE_SCRIPTS: ReadonlyArray<{
   { script: 'check:web', id: 'check:web', name: '前端语法检查 (check:web)', readOnly: true },
   { script: 'lint', id: 'lint', name: '代码规范检查 (lint)', readOnly: true },
   { script: 'test', id: 'test', name: '单元测试 (test)', readOnly: true },
+  { script: 'verify:quick', id: 'verify:quick', name: '快速检查 (L0)', readOnly: true },
+  { script: 'verify:unit', id: 'verify:unit', name: '定向测试 (L1)', readOnly: true },
+  { script: 'verify:changed', id: 'verify:changed', name: '变更验收 (L2)', readOnly: true },
+  { script: 'verify:failed', id: 'verify:failed', name: '复测失败项', readOnly: true },
+  { script: 'verify', id: 'verify', name: '全量验收 (L3)', readOnly: true },
   { script: 'build', id: 'build', name: '构建检查 (build)', readOnly: false },
 ];
 
@@ -42,13 +47,18 @@ export function discoverDefaultVerifiers(cwd: string): VerifierConfig[] {
       const scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
       const runner = detectNodeRunner(cwd);
       for (const item of CANDIDATE_SCRIPTS) {
+        // Other projects may use "verify" for arbitrary work. Only advertise the
+        // levels supplied by this runner under these names.
+        if (item.script.startsWith('verify') &&
+            scripts[item.script] !== `node scripts/verify.mjs ${item.script.split(':')[1] ?? 'full'}`) continue;
         if (typeof scripts[item.script] === 'string' && scripts[item.script]) {
           found.push({
             id: item.id,
             name: item.name,
             command: runner === 'npm run' ? `npm run ${item.script}` : `${runner} ${item.script}`,
             readOnly: item.readOnly,
-            timeoutMs: DEFAULT_VERIFIER_TIMEOUT_MS,
+            timeoutMs: item.script === 'test' ? 300_000
+              : item.script.startsWith('verify') ? 900_000 : DEFAULT_VERIFIER_TIMEOUT_MS,
           });
         }
       }
@@ -106,9 +116,10 @@ export function clipVerificationOutput(raw: string, maxChars = MAX_EXCERPT_CHARS
 
 export function formatVerificationMessageMarkdown(report: VerificationReport): string {
   const statusTag = report.ok ? '✅ 验证通过' : report.timedOut ? '⏱️ 验证超时' : '❌ 验证失败';
+  const concurrentTag = report.hadConcurrentWriters ? ' · [验证时目录有并行任务]' : '';
   const staleTag = report.stale ? ' · [STALE 已过时]' : '';
   return [
-    `**[${statusTag}${staleTag}] ${report.name}** (\`${report.command}\`) · ${report.summary}`,
+    `**[${statusTag}${concurrentTag}${staleTag}] ${report.name}** (\`${report.command}\`) · ${report.summary}`,
     '',
     '```text',
     report.outputExcerpt,

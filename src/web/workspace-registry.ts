@@ -15,7 +15,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { GitDriver } from '../core/git/driver.js';
 import { resolveGitCommonDir } from '../core/hooks.js';
-import type { FallbackTargetPolicy, PermissionMode } from '../core/types.js';
+import type { FallbackTargetPolicy, PermissionMode, WorkspaceConcurrencyMode } from '../core/types.js';
 
 export interface WorkspaceFsIdentity {
   readonly dev: string;
@@ -24,6 +24,8 @@ export interface WorkspaceFsIdentity {
 
 export interface WorkspacePreferences {
   permissionMode: PermissionMode;
+  workspaceConcurrency?: WorkspaceConcurrencyMode;
+  workspaceConcurrencyExplicit?: boolean;
   fallbackTarget: FallbackTargetPolicy;
   maxAutoHops: number;
   maxTurnsPerWave?: number;
@@ -261,6 +263,8 @@ export function resolveWorkspaceRegistryPath(startupRoot: string, customDir?: st
 function defaultAttachedPreferences(): WorkspacePreferences {
   return {
     permissionMode: 'read-only',
+    workspaceConcurrency: 'shared',
+    workspaceConcurrencyExplicit: true,
     fallbackTarget: 'last-responder',
     maxAutoHops: 6,
     turnTimeoutMs: 900_000,
@@ -375,6 +379,12 @@ export class WorkspaceRegistry {
         collapsed: Boolean(item.collapsed),
         preferences: {
           permissionMode,
+          workspaceConcurrency:
+            prefs.workspaceConcurrency === 'shared' || prefs.workspaceConcurrency === 'serial'
+              ? prefs.workspaceConcurrency
+              : 'serial',
+          workspaceConcurrencyExplicit:
+            prefs.workspaceConcurrency === 'shared' || prefs.workspaceConcurrency === 'serial',
           fallbackTarget:
             prefs.fallbackTarget === 'all' || prefs.fallbackTarget === 'first' ? prefs.fallbackTarget : 'last-responder',
           maxAutoHops: typeof prefs.maxAutoHops === 'number' && Number.isInteger(prefs.maxAutoHops) ? prefs.maxAutoHops : 6,

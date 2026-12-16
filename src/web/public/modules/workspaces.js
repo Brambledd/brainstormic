@@ -245,14 +245,47 @@ export function renderWorkspaceRecoveryBanner() {
   if (!el.wsRecoveryBanner) return;
   const removed = state.removedWorkspace;
   const unavailable = !removed && state.workspaceAvailability && state.workspaceAvailability !== 'ready';
+  const worktreeUnavailable =
+    !removed && !unavailable && state.executionRootId && state.executionRootId !== 'primary' && state.executionAvailable === false;
 
-  if (!removed && !unavailable) {
+  if (!removed && !unavailable && !worktreeUnavailable) {
     el.wsRecoveryBanner.classList.add('hidden');
     el.wsRecoveryBanner.innerHTML = '';
     return;
   }
 
   el.wsRecoveryBanner.classList.remove('hidden');
+  if (worktreeUnavailable) {
+    const wt = state.worktree;
+    const isRemoved = wt?.state === 'removed';
+    const branchLabel = wt?.branch ? `分支 ${escapeAttr(wt.branch)}` : escapeAttr(state.executionRootId);
+    el.wsRecoveryBanner.innerHTML = `
+      <div class="ws-recovery-text">
+        <strong>${isRemoved ? '该讨论室绑定的独立工作树已清理' : '独立工作树不可用 · 已冻结写入与执行'}（${branchLabel}）</strong>
+        <span>${escapeAttr(state.executionUnavailableReason || '聊天记录与历史差异快照已保留为只读；主工作区未受影响。')}</span>
+      </div>
+      <div class="ws-recovery-actions">
+        ${!isRemoved ? '<button type="button" class="top-btn" id="btn-wt-recheck">重新检测</button>' : ''}
+        <button type="button" class="btn-primary-act" id="btn-wt-open-primary">回到主目录讨论</button>
+      </div>
+    `;
+    el.wsRecoveryBanner
+      .querySelector('#btn-wt-recheck')
+      ?.addEventListener('click', () => void selectWorkspace(state.workspaceId, state.sessionId || null));
+    el.wsRecoveryBanner
+      .querySelector('#btn-wt-open-primary')
+      ?.addEventListener('click', async () => {
+        try {
+          await apiFetch('/api/sessions/new', {
+            method: 'POST',
+            body: JSON.stringify({ targetWorkspaceId: state.workspaceId, directoryMode: 'primary' }),
+          });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    return;
+  }
   if (removed) {
     el.wsRecoveryBanner.innerHTML = `
       <div class="ws-recovery-text">
@@ -313,7 +346,14 @@ export function renderWorkspaceGroupedList({ renderSessionCard }) {
     for (const s of rawSessions) {
       seen.add(s.id);
       if (isCurrentWs && s.id === state.sessionId) {
-        list.push({ ...s, displayTitle: state.sessionTitle || s.displayTitle || '新讨论室' });
+        list.push({
+          ...s,
+          displayTitle: state.sessionTitle || s.displayTitle || '新讨论室',
+          executionRootId: state.executionRootId || s.executionRootId,
+          ...(state.worktree
+            ? { worktreeBranch: state.worktree.branch, worktreeAvailable: state.worktree.available }
+            : {}),
+        });
       } else {
         list.push(s);
       }
@@ -326,6 +366,10 @@ export function renderWorkspaceGroupedList({ renderSessionCard }) {
         messageCount: state.messages.length,
         participants: [],
         updatedAt: Date.now(),
+        executionRootId: state.executionRootId || 'primary',
+        ...(state.worktree
+          ? { worktreeBranch: state.worktree.branch, worktreeAvailable: state.worktree.available }
+          : {}),
       });
     }
 

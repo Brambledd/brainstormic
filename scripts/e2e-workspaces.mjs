@@ -1,120 +1,86 @@
 import assert from 'node:assert/strict';
-import { execFileSync, fork } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
-import { chromium } from 'playwright-core';
+import { withFixture, runBrowser, fixtureInput, runGit } from './e2e-fixture.mjs';
 
-const tmpRoot = await mkdtemp(join(tmpdir(), 'brainstormic-e2e-ws-'));
-const registryDir = join(tmpRoot, 'registry');
-const dirA = join(tmpRoot, 'alpha', 'app');
-const dirB = join(tmpRoot, 'beta', 'app');
-const bareA = join(tmpRoot, 'bare-a.git');
-const bareB = join(tmpRoot, 'bare-b.git');
-const shotsDir = join(process.cwd(), '.brainstormic', 'workspaces-deliverable');
-mkdirSync(registryDir, { recursive: true });
-mkdirSync(dirA, { recursive: true });
-mkdirSync(dirB, { recursive: true });
-mkdirSync(shotsDir, { recursive: true });
-
-const gitEnv = {
-  ...process.env,
-  GIT_AUTHOR_NAME: 'E2E User',
-  GIT_AUTHOR_EMAIL: 'e2e@example.com',
-  GIT_COMMITTER_NAME: 'E2E User',
-  GIT_COMMITTER_EMAIL: 'e2e@example.com',
-  GIT_CONFIG_NOSYSTEM: '1',
-};
-
-function gitSync(args, dir) {
-  return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
-    cwd: dir,
-    env: gitEnv,
-    encoding: 'utf-8',
-    windowsHide: true,
-  }).trim();
-}
-
-function initRepo(dir, bareDir, branch, files) {
-  mkdirSync(bareDir, { recursive: true });
-  gitSync(['init', '--bare', '-b', branch], bareDir);
-  gitSync(['init', '-b', branch], dir);
-  gitSync(['config', 'user.name', 'E2E User'], dir);
-  gitSync(['config', 'user.email', 'e2e@example.com'], dir);
-  writeFileSync(join(dir, '.gitignore'), '.brainstormic/\nbrainstormic.config*.json\n', 'utf-8');
-  for (const [rel, content] of Object.entries(files)) {
-    writeFileSync(join(dir, rel), content, 'utf-8');
+await withFixture('workspaces', async ({ shotsDir, root: tmpRoot, waitForSignal, release }) => {
+  const registryDir = join(tmpRoot, 'registry');
+  const dirA = join(tmpRoot, 'alpha', 'app');
+  const dirB = join(tmpRoot, 'beta', 'app');
+  const bareA = join(tmpRoot, 'bare-a.git');
+  const bareB = join(tmpRoot, 'bare-b.git');
+  mkdirSync(registryDir, { recursive: true });
+  mkdirSync(dirA, { recursive: true });
+  mkdirSync(dirB, { recursive: true });
+  const gitSync = (args, repo) => runGit(repo, args);
+  function initRepo(dir, bareDir, branch, files) {
+    mkdirSync(bareDir, { recursive: true });
+    gitSync(['init', '--bare', '-b', branch], bareDir);
+    gitSync(['init', '-b', branch], dir);
+    gitSync(['config', 'user.name', 'E2E User'], dir);
+    gitSync(['config', 'user.email', 'e2e@example.com'], dir);
+    writeFileSync(join(dir, '.gitignore'), '.brainstormic/\nbrainstormic.config*.json\n', 'utf-8');
+    for (const [rel, content] of Object.entries(files)) {
+      writeFileSync(join(dir, rel), content, 'utf-8');
+    }
+    gitSync(['add', '.gitignore', ...Object.keys(files)], dir);
+    gitSync(['commit', '-m', `init ${branch}`], dir);
+    gitSync(['remote', 'add', 'origin', bareDir], dir);
+    gitSync(['push', '-u', 'origin', branch], dir);
   }
-  gitSync(['add', '.gitignore', ...Object.keys(files)], dir);
-  gitSync(['commit', '-m', `init ${branch}`], dir);
-  gitSync(['remote', 'add', 'origin', bareDir], dir);
-  gitSync(['push', '-u', 'origin', branch], dir);
-}
 
-initRepo(dirA, bareA, 'master', {
-  'alpha.ts': 'export const project = "alpha";\n',
-  'README.md': '# Alpha App\n',
-});
-initRepo(dirB, bareB, 'feature/ws-b', {
-  'beta.ts': 'export const project = "beta";\n',
-  'README.md': '# Beta App\n',
-});
+  initRepo(dirA, bareA, 'master', {
+    'alpha.ts': 'export const project = "alpha";\n',
+    'README.md': '# Alpha App\n',
+  });
+  initRepo(dirB, bareB, 'feature/ws-b', {
+    'beta.ts': 'export const project = "beta";\n',
+    'README.md': '# Beta App\n',
+  });
 
-// Leave a modified file in alpha/app so initial Git badge distinguishes alpha from beta cleanly
-writeFileSync(join(dirA, 'alpha.ts'), 'export const project = "alpha-dirty";\n', 'utf-8');
+  // Leave a modified file in alpha/app so initial Git badge distinguishes alpha from beta cleanly
+  writeFileSync(join(dirA, 'alpha.ts'), 'export const project = "alpha-dirty";\n', 'utf-8');
 
-const agents = [
-  {
-    id: 'writer',
-    name: 'Writer',
-    aliases: ['@writer'],
-    enabled: true,
-    adapter: 'custom-cli',
-    command: process.execPath,
-    extraArgs: [
-      '-e',
-      `
-      const fs = require('node:fs');
-      const path = require('node:path');
-      const prompt = fs.readFileSync(0, 'utf8');
-      if (!prompt.trim()) process.exit(1);
-      if (prompt.includes('SLOW_BG_TASK')) {
-        setTimeout(() => {
-          console.log('ALPHA_BG_DONE cwd=' + path.basename(path.dirname(process.cwd())) + '/' + path.basename(process.cwd()));
-        }, 1800);
-      } else {
-        console.log('REPLY_FROM cwd=' + path.basename(path.dirname(process.cwd())) + '/' + path.basename(process.cwd()));
-      }
-      `,
-    ],
-  },
-  {
-    id: 'reviewer',
-    name: 'Reviewer',
-    aliases: ['@reviewer'],
-    enabled: true,
-    adapter: 'custom-cli',
-    command: process.execPath,
-    extraArgs: ['-e', 'console.log("REVIEW_OK");'],
-  },
-];
+  const agents = [
+    {
+      id: 'writer',
+      name: 'Writer',
+      aliases: ['@writer'],
+      enabled: true,
+      adapter: 'custom-cli',
+      command: process.execPath,
+      extraArgs: [
+        '-e',
+        `
+        ${fixtureInput}
+        const path = require('node:path');
+        ${waitForSignal}
+        if (prompt.includes('SERIAL_HOLD_TASK')) {
+          waitForSignal('serial', () => {
+            console.log('ALPHA_SERIAL_DONE');
+          });
+        } else if (prompt.includes('SLOW_BG_TASK')) {
+          waitForSignal(prompt.includes('SHARED') ? 'shared' : 'bg', () => {
+            console.log('ALPHA_BG_DONE cwd=' + path.basename(path.dirname(process.cwd())) + '/' + path.basename(process.cwd()));
+          });
+        } else {
+          console.log('REPLY_FROM cwd=' + path.basename(path.dirname(process.cwd())) + '/' + path.basename(process.cwd()));
+        }
+        `,
+      ],
+    },
+    {
+      id: 'reviewer',
+      name: 'Reviewer',
+      aliases: ['@reviewer'],
+      enabled: true,
+      adapter: 'custom-cli',
+      command: process.execPath,
+      extraArgs: ['-e', 'console.log("REVIEW_OK");'],
+    },
+  ];
 
-async function verify(url) {
-  const executablePath = process.env.E2E_BROWSER_PATH;
-  const browser = await chromium.launch(
-    executablePath ? { executablePath } : process.platform === 'win32' ? { channel: 'msedge' } : {},
-  );
-  try {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    const page = await context.newPage();
-    page.setDefaultTimeout(15000);
-    const errors = [];
-    page.on('pageerror', (e) => errors.push(e.message));
-    await page.route('**/*', (route) =>
-      new URL(route.request().url()).origin === url ? route.continue() : route.abort(),
-    );
-
+  await runBrowser({ shotsDir, cwd: dirA, registry: registryDir, folder: dirB, timeout: 15000, agents }, async ({ url, context, page, errors }) => {
     await page.goto(url);
     await page.locator('#btn-add-workspace').waitFor();
     await page.locator('#btn-toggle-git').waitFor();
@@ -221,6 +187,7 @@ async function verify(url) {
     // Screenshot desktop multi-workspace with background running indicator on alpha & Git following beta
     await page.screenshot({ path: join(shotsDir, 'desktop-multi.png') });
 
+    await release('bg');
     // Wait for alpha background task to finish while still browsing beta
     await alphaGroup.locator('.ws-activity-badge.running').waitFor({ state: 'hidden' });
     await alphaGroup.locator('.session-activity.completed').waitFor();
@@ -285,10 +252,53 @@ async function verify(url) {
     // Confirm beta config never leaked to disk or touched alpha's sessions
     assert.equal(existsSync(join(dirB, 'brainstormic.config.json')), false);
 
+    // 5b. Dual-tab concurrency inside alpha (legacy serial wait -> switch to shared -> concurrent execution)
+    const concTab = await context.newPage();
+    concTab.setDefaultTimeout(15000);
+    await concTab.route('**/*', (route) =>
+      new URL(route.request().url()).origin === url ? route.continue() : route.abort(),
+    );
+    await concTab.goto(url);
+    await concTab.locator('#btn-new-session').click();
+    await concTab.locator('#btn-confirm-new-session').click();
+    await concTab.locator('#git-branch-name').getByText('master').waitFor();
+    await page.locator('.ws-group[data-workspace-id="ws-startup"] .ws-name-btn').click();
+    await page.locator('#git-branch-name').getByText('master').waitFor();
+
+    // Legacy config lacks workspaceConcurrency -> defaults to serial
+    await page.locator('#msg-input').fill('@writer SERIAL_HOLD_TASK');
+    await page.locator('#btn-primary-action').click();
+    await page.locator('#live-bay').waitFor({ state: 'visible' });
+    await concTab.locator('#msg-input').fill('@writer wait serial');
+    await concTab.locator('#btn-primary-action').click();
+    await concTab.locator('#concurrency-strip').getByText('释放写锁').waitFor();
+    await concTab.locator('[data-conc-cancel-wait]').click();
+    await concTab.locator('#concurrency-strip').getByText('释放写锁').waitFor({ state: 'hidden' });
+    await release('serial');
+    await page.locator('#live-bay').waitFor({ state: 'hidden' });
+
+    // Switch alpha to shared via Rules tab and run two rooms in alpha concurrently
+    if (await page.locator('#btn-toggle-right[aria-expanded="false"]').count()) {
+      await page.locator('#btn-toggle-right').click();
+    }
+    await page.locator('#tab-rules').click();
+    await page.locator('#cfg-concurrency').selectOption('shared');
+    await page.locator('#btn-close-inspector').click();
+
+    await page.locator('#msg-input').fill('@writer SLOW_BG_TASK SHARED');
+    await page.locator('#btn-primary-action').click();
+    await concTab.locator('#msg-input').fill('@writer SLOW_BG_TASK SHARED');
+    await concTab.locator('#btn-primary-action').click();
+    await page.locator('#concurrency-strip').getByText('同目录另有 1 室可写').waitFor();
+    await concTab.locator('#concurrency-strip').getByText('同目录另有 1 室可写').waitFor();
+    await release('shared');
+    await page.locator('#live-bay').waitFor({ state: 'hidden' });
+    await concTab.locator('#live-bay').waitFor({ state: 'hidden' });
+    await concTab.close();
+
     // 6. Multi-tab removal recovery + disk preservation + re-add
     const page2 = await context.newPage();
     page2.setDefaultTimeout(15000);
-    page2.on('pageerror', (e) => errors.push(e.message));
     await page2.route('**/*', (route) =>
       new URL(route.request().url()).origin === url ? route.continue() : route.abort(),
     );
@@ -388,52 +398,5 @@ async function verify(url) {
 
     assert.deepEqual(errors, []);
     console.log('PASS 多工作区 E2E 全流程（同名区分、草稿/Git跟随、跨区新建、后台续跑、移除恢复、重加读回与 390/320px 响应式）');
-  } finally {
-    await browser.close();
-  }
-}
-
-let child;
-let exited;
-try {
-  await writeFile(
-    join(dirA, 'brainstormic.config.json'),
-    JSON.stringify({ agents, permissionMode: 'full', allowEdit: true }),
-  );
-  child = fork(new URL('./e2e-server.mjs', import.meta.url), [], {
-    cwd: dirA,
-    env: {
-      ...process.env,
-      BRAINSTORMIC_WORKSPACES_DIR: registryDir,
-      BRAINSTORMIC_E2E_FOLDER: dirB,
-    },
-    execArgv: ['--import', import.meta.resolve('tsx')],
-    windowsHide: true,
   });
-  exited = new Promise((resolve) => child.once('exit', resolve));
-  const { url } = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('E2E Workspaces server startup timed out')), 15000);
-    child.once('message', (msg) => {
-      clearTimeout(timer);
-      resolve(msg);
-    });
-    child.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    exited.then((code) => {
-      clearTimeout(timer);
-      reject(new Error('E2E Workspaces server exited: ' + code));
-    });
-  });
-
-  await verify(url);
-} finally {
-  if (child?.pid) {
-    if (child.connected) child.disconnect();
-    const timer = setTimeout(() => child.kill(), 3000);
-    await exited;
-    clearTimeout(timer);
-  }
-  await rm(tmpRoot, { recursive: true, force: true, maxRetries: 4 });
-}
+});

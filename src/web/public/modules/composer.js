@@ -5,10 +5,12 @@ import {
   EFFORT_LABELS,
   el,
   escapeAttr,
+  formatTokenCount,
   getNodeColor,
   getRoomAgents,
   isAgentInRoom,
   PERM_META,
+  resetAgentNativeContext,
   scopeKey,
   state,
   toast,
@@ -178,6 +180,12 @@ export function renderMembersPopover() {
       const checked = roomIds.has(agent.id);
       const agentBusy = state.activeTurns.has(agent.id);
       const locked = protocolLocked || (checked && agentBusy);
+      const nativeInfo = state.nativeSessions?.[agent.id];
+      const nativeBound = Boolean(nativeInfo?.bound);
+      const nativeHeavy = (nativeInfo?.cumulativeTokens || 0) >= 500_000;
+      const nativeTip = nativeInfo?.cumulativeTokens
+        ? `（当前线程累计 ${formatTokenCount(nativeInfo.cumulativeTokens)}）`
+        : '';
 
       const row = document.createElement('div');
       row.className = `picker-row ${locked ? 'disabled' : ''}`;
@@ -189,7 +197,12 @@ export function renderMembersPopover() {
           <span class="picker-row-meta">${escapeAttr(agent.model || agent.adapter)}</span>
         </label>
         ${agentBusy ? '<span class="picker-row-tag">思考中</span>' : ''}
-        <button type="button" class="picker-row-config" title="配置 ${escapeAttr(visual.name)}" aria-label="配置 ${escapeAttr(visual.name)}">
+        ${
+          nativeBound && !agentBusy
+            ? `<button type="button" class="picker-row-config picker-row-reset ${nativeHeavy ? 'is-heavy' : ''}" title="重置 ${escapeAttr(visual.name)} 原生上下文${escapeAttr(nativeTip)}，下轮轻装开启新线程" aria-label="重置 ${escapeAttr(visual.name)} 原生上下文"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>`
+            : ''
+        }
+        <button type="button" class="picker-row-config" data-act="config" title="配置 ${escapeAttr(visual.name)}" aria-label="配置 ${escapeAttr(visual.name)}">
           <svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg>
         </button>
       `;
@@ -212,7 +225,20 @@ export function renderMembersPopover() {
         }
       });
 
-      row.querySelector('.picker-row-config').addEventListener('click', (e) => {
+      row.querySelector('.picker-row-reset')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          await resetAgentNativeContext(agent.id, visual.name);
+          if (state.activePopover === 'members') renderMembersPopover();
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message, 'error');
+        }
+      });
+
+      row.querySelector('[data-act="config"]').addEventListener('click', (e) => {
         e.stopPropagation();
         closeAllPopovers(false);
         void hooks.openNodeStudio(agent.id);
