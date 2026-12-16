@@ -1711,6 +1711,18 @@ export function setTokenPopoverOpen(open) {
   }
 }
 
+function formatCacheHitRate(row) {
+  const { inputTokens, cachedInputTokens: cached } = row;
+  if (!row.hasUsage || !Number.isFinite(cached) || cached < 0 || !Number.isFinite(inputTokens) || inputTokens < 0) return '';
+  const adapter = state.config?.agents?.find((agent) => agent.id === row.senderId)?.adapter;
+  if (cached === 0 && adapter !== 'agy' && adapter !== 'codex') return '';
+  // AGY reports cache reads separately. Codex already includes them in input.
+  const separate = adapter === 'agy' || (!adapter && cached > inputTokens);
+  const totalInput = separate ? inputTokens + cached : inputTokens;
+  if (!totalInput || cached > totalInput) return '';
+  return `缓存命中率 ${Math.round(1000 * cached / totalInput) / 10}%`;
+}
+
 export function renderTokenPopover() {
   if (!el.tokenPopover) return;
   const rows = state.tokenBreakdown || [];
@@ -1740,7 +1752,6 @@ export function renderTokenPopover() {
       const subParts = [];
       if (r.hasUsage) {
         subParts.push(`IN ${formatTokenCount(r.inputTokens)}`);
-        if ((r.cachedInputTokens || 0) > 0) subParts.push(`CACHE ${formatTokenCount(r.cachedInputTokens)}`);
         subParts.push(`OUT ${formatTokenCount(r.outputTokens)}`);
         if (r.thinkingTokens > 0) subParts.push(`THINK ${formatTokenCount(r.thinkingTokens)}`);
       } else {
@@ -1751,7 +1762,8 @@ export function renderTokenPopover() {
       const nativeInfo = state.nativeSessions?.[r.senderId];
       const canResetNative = Boolean(nativeInfo?.bound) && !state.activeTurns.has(r.senderId);
       const isHeavyNative = (nativeInfo?.cumulativeTokens || 0) >= 500_000;
-      const cacheTip = r.cachedInputTokens ? ` / 缓存 ${r.cachedInputTokens.toLocaleString()}` : '';
+      const cacheRate = formatCacheHitRate(r);
+      const cacheTip = cacheRate ? ` / ${cacheRate}` : '';
 
       return `
         <div class="tok-row" style="--node-color:${color}" title="合计 ${r.totalTokens.toLocaleString()} tokens (输入 ${r.inputTokens.toLocaleString()}${cacheTip} / 输出 ${r.outputTokens.toLocaleString()}${r.thinkingTokens ? ` / 思考 ${r.thinkingTokens.toLocaleString()}` : ''})">
@@ -1765,6 +1777,7 @@ export function renderTokenPopover() {
           <div class="tok-bar-track"><div class="tok-bar-fill" style="width:${r.hasUsage ? Math.max(pct, r.totalTokens > 0 ? 4 : 0) : 0}%"></div></div>
           <div class="tok-row-sub">
             <span>${escapeAttr(subParts.join(' · '))}</span>
+            ${cacheRate ? `<span>${cacheRate}</span>` : ''}
             <span>${r.turns} 轮${ttftText ? ` · ${ttftText}` : ''}${durText ? ` · ${durText}` : ''}${
               canResetNative
                 ? ` · <button type="button" class="mini-link tok-reset-btn" data-reset-agent="${escapeAttr(r.senderId)}" data-reset-name="${escapeAttr(visual.name)}" title="清空该成员原生 CLI 线程绑定，下轮轻装开启新线程（保留本讨论室消息）">${isHeavyNative ? '线程较重·重置' : '重置线程'}</button>`

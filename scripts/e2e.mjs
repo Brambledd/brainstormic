@@ -684,5 +684,29 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await tab3.close();
     assert.deepEqual(errors, []);
     console.log('PASS P1-B 三室共享并行、重叠禁回滚、串行排队等待与取消');
+
+    // Same counters, different adapter semantics. Include an AGY cache larger than its fresh input.
+    await page.evaluate(async () => {
+      const { state } = await import('/modules/state.js');
+      state.config.agents = ['codex', 'agy', 'custom-cli'].map(adapter => ({ id: adapter, name: adapter, adapter }));
+      const row = (senderId, inputTokens, cachedInputTokens) => ({
+        senderId, inputTokens, cachedInputTokens, outputTokens: 100, totalTokens: inputTokens + 100,
+        hasUsage: true, turns: 2,
+      });
+      state.tokenBreakdown = [row('codex', 10000, 8000), row('agy', 10000, 8000), row('agy', 1000, 8000),
+        row('codex', 1000, 0), row('codex', 0, 0), row('custom-cli', 1000, 0)];
+    });
+    await page.locator('#btn-token-breakdown').click();
+    const breakdown = page.locator('#token-popover .tok-row');
+    const rates = ['80%', '44.4%', '88.9%', '0%', null, null];
+    assert.equal(await breakdown.count(), rates.length);
+    for (const [index, rate] of rates.entries()) {
+      const row = breakdown.nth(index);
+      for (const text of [await row.innerText(), await row.getAttribute('title')]) {
+        assert.doesNotMatch(text, /CACHE|缓存\s*\d|NaN|Infinity/);
+        assert.equal(text.match(/缓存命中率 ([\d.]+%)/)?.[1] ?? null, rate);
+      }
+    }
+    console.log('PASS Token 明细与悬浮提示按适配器显示缓存命中率');
   });
 });
