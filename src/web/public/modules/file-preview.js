@@ -3,6 +3,7 @@ import { apiFetch, el, state } from './state.js';
 const byId = id => document.getElementById(id);
 const entries = new Map();
 let pending;
+let previewRequest;
 let objectUrl;
 let selected;
 
@@ -40,6 +41,8 @@ export function registerFileReferences(card, messageId) {
 
 function clearReader() {
   pending?.abort();
+  byId('file-render').hidden = true;
+  byId('file-render').onclick = null;
   if (objectUrl) URL.revokeObjectURL(objectUrl);
   objectUrl = null;
   byId('file-download').hidden = true;
@@ -52,6 +55,8 @@ function clearReader() {
 }
 
 export function resetFilePreview() {
+  byId('html-preview').close();
+  clearHtmlPreview();
   clearReader();
   entries.clear();
   selected = null;
@@ -83,7 +88,73 @@ function showText(text, line, end) {
   content.scrollTop = Math.max(0, mark.offsetTop - content.clientHeight / 3);
 }
 
-async function preview({ messageId, fileRef, line, end }) {
+function readFile({ messageId, fileRef }, signal) {
+  return apiFetch('/api/files/preview', {
+    method: 'POST', signal, body: JSON.stringify({ messageId, reference: fileRef }),
+  });
+}
+
+function previewError(error) {
+  return error.status === 405
+    ? '当前服务尚未支持文件预览，请在任务结束后重启 Web 服务。' : error.message;
+}
+
+function clearHtmlPreview() {
+  previewRequest?.abort();
+  byId('html-preview-body').replaceChildren();
+  byId('html-preview-path').textContent = '';
+}
+
+async function openHtmlPreview(ref, blob) {
+  clearHtmlPreview();
+  previewRequest = new AbortController();
+  const { signal } = previewRequest;
+  const path = displayPath(ref.fileRef);
+  const body = byId('html-preview-body');
+  const status = document.createElement('p');
+  status.setAttribute('role', 'status');
+  status.textContent = '正在读取…';
+  body.append(status);
+  byId('html-preview-path').textContent = path;
+  byId('html-preview').showModal();
+  try {
+    const file = blob ?? await readFile(ref, signal);
+    const html = await file.text();
+    if (signal.aborted) return;
+    if (!html.trim() || html.includes('\0')) {
+      status.textContent = '无法预览空文件或二进制文件。';
+      return;
+    }
+    // An opaque origin keeps inline prototype scripts separate from the room.
+    // Install the policy before any markup from the workspace is parsed.
+    const frame = document.createElement('iframe');
+    frame.title = path;
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.referrerPolicy = 'no-referrer';
+    frame.srcdoc = `<!doctype html><meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'">
+      <meta name="referrer" content="no-referrer">
+      <script>
+        window.addEventListener('keydown', event => {
+          if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) {
+            parent.postMessage('close-html-preview', '*');
+          }
+        });
+      </script>${html}`;
+    // Keyboard events inside the sandbox do not bubble to the native dialog.
+    window.addEventListener('message', event => {
+      if (event.source === frame.contentWindow && event.data === 'close-html-preview') {
+        byId('html-preview').close();
+      }
+    }, { signal });
+    body.replaceChildren(frame);
+  } catch (error) {
+    if (!signal.aborted) status.textContent = previewError(error);
+  }
+}
+
+async function preview(ref) {
+  const { fileRef, line, end } = ref;
   clearReader();
   pending = new AbortController();
   const { signal } = pending;
@@ -97,9 +168,7 @@ async function preview({ messageId, fileRef, line, end }) {
   const content = byId('file-content');
   content.scrollTop = 0;
   try {
-    const blob = await apiFetch('/api/files/preview', {
-      method: 'POST', signal, body: JSON.stringify({ messageId, reference: fileRef }),
-    });
+    const blob = await readFile(ref, signal);
     if (signal.aborted) return;
     const download = byId('file-download');
     objectUrl = URL.createObjectURL(blob);
@@ -131,12 +200,16 @@ async function preview({ messageId, fileRef, line, end }) {
       status.textContent += ' · 此格式请下载查看';
       return;
     }
+    if (/\.html?$/i.test(path)) {
+      const render = byId('file-render');
+      render.hidden = false;
+      render.onclick = () => openHtmlPreview(ref, blob);
+    }
     if (blob.size > limit) status.textContent += ' · 仅显示前 512 KiB';
     showText(text, Number(line), Number(end));
   } catch (error) {
     if (signal.aborted) return;
-    status.textContent = error.status === 405
-      ? '当前服务尚未支持文件预览，请在任务结束后重启 Web 服务。' : error.message;
+    status.textContent = previewError(error);
     if (error.status === 404) {
       const matches = [...entries].filter(([other]) => other.endsWith('/' + path));
       if (matches.length) status.textContent += ' 本次讨论还提到以下同名文件。';
@@ -146,9 +219,21 @@ async function preview({ messageId, fileRef, line, end }) {
 }
 
 export function bindFilePreview(openPanel) {
+  const dialog = byId('html-preview');
+  byId('html-preview-close').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => {
+    if (!dialog.open) clearHtmlPreview();
+  });
+  dialog.addEventListener('keydown', event => {
+    if (event.key === 'Escape') event.stopPropagation();
+  });
   el.timeline.addEventListener('click', event => {
     const link = event.target.closest('[data-file-ref]');
     if (!link || !state.sessionId) return;
+    if (link.dataset.interactive) {
+      void openHtmlPreview(link.dataset);
+      return;
+    }
     openPanel();
     void preview(link.dataset);
   });

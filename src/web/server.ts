@@ -580,7 +580,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const { messageId, reference } = await readBody(false);
         const message = room.getMessages().find(m => m.id === messageId && m.role === 'agent');
         if (!message || typeof reference !== 'string' || !reference || reference.length > 4096 ||
-            !message.content.includes(reference)) {
+            // Visualization metadata quotes paths as JSON, escaping Windows separators.
+            (!message.content.includes(reference) && !message.content.includes(JSON.stringify(reference)))) {
           throw new RequestError(403, '请从当前讨论室的智能体回复中选择文件。');
         }
         const targetRoot = runtime.getRoomExecutionRootState(room, true);

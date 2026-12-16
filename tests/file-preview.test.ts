@@ -7,6 +7,24 @@ import { readPreviewFile } from '../src/web/file-preview.js';
 import { renderMarkdown } from '../src/web/public/markdown.js';
 
 describe('agent file references', () => {
+  it('turns visualization markers into opt-in HTML previews only in agent prose', () => {
+    const marker = (path: string) => `\uE200visualize\uE202${JSON.stringify({ path, mode: 'wide' })}\uE201`;
+    const path = 'E:/brainstormic/.brainstormic/flow-preview/workflow-studio.html';
+    const source = marker(path);
+    const render = (s: string) => renderMarkdown(s, { files: true });
+    const html = render('原型' + source + '。');
+    expect(html).toContain(`data-file-ref="${path}" data-interactive="true"`);
+    expect(html).toContain('交互预览 · workflow-studio.html');
+    expect(html).not.toContain('visualize');
+    expect(html).not.toContain('<iframe');
+    expect(render(marker('目录/示例 1 & 2.htm'))).toContain('示例 1 &amp; 2.htm');
+    expect(renderMarkdown(source)).not.toContain('data-file-ref');
+    for (const s of ['`' + source + '`', '```\n' + source + '\n```', marker('https://example.org/a.html'),
+      marker('file.txt'), marker('"><img src=x>.html'), '\uE200visualize\uE202{bad json}\uE201']) {
+      expect(render(s)).not.toMatch(/data-file-ref|<img/);
+    }
+  });
+
   it('keeps source locations, spaces, quotes and escaped paths intact', () => {
     const html = renderMarkdown([
       '**[源文件](file:///E:/demo/src/a.ts#L53-L60)**、`src/a.ts:12:3`',

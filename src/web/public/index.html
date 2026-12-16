@@ -334,6 +334,7 @@
             <section id="file-reader" hidden>
               <div class="file-toolbar">
                 <button type="button" id="file-back">返回文件列表</button>
+                <button type="button" id="file-render" aria-haspopup="dialog" aria-controls="html-preview" hidden>交互预览</button>
                 <a id="file-download" hidden>下载</a>
               </div>
               <h3 id="file-path"></h3>
@@ -482,6 +483,19 @@
         </aside>
       </div>
     </div>
+
+    <dialog id="html-preview" class="git-dialog" aria-labelledby="html-preview-title">
+      <div class="git-dialog-head">
+        <div class="git-dialog-title-wrap">
+          <h2 id="html-preview-title">交互预览</h2>
+          <p id="html-preview-path" class="git-dialog-context"></p>
+        </div>
+        <button type="button" id="html-preview-close" class="icon-btn" aria-label="关闭预览" title="关闭 (Esc)" autofocus>
+          <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <div id="html-preview-body" class="git-dialog-body"></div>
+    </dialog>
 
     <!-- ── Git Diff & Commit Review Dialog ───────────────────────────────── -->
     <dialog id="git-dialog" class="git-dialog" aria-label="Git 审查与本地提交">

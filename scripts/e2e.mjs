@@ -8,6 +8,12 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
   const manual = process.argv.includes('--serve');
   const cwd = dir('repo');
   await writeFile(join(cwd, '示例 1.txt'), '<script>throw Error()</script>\n第二行\n第三行');
+  await writeFile(join(cwd, '原型.html'), `<button>运行</button><script>
+    document.querySelector('button').onclick = event => { event.target.textContent = '完成'; };
+  </script>`);
+  const visualization = '\uE200visualize\uE202' + JSON.stringify({
+    path: join(cwd, '原型.html'), mode: 'wide',
+  }) + '\uE201';
   await writeFile(join(cwd, 'preview.png'), Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'));
 
@@ -61,7 +67,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
         process.stderr.write('simulated node offline');
         process.exit(1);
       } else {
-        console.log(${JSON.stringify(i ? '乙方收到接力 [VOTE:A]' : '甲方已确认 [VOTE:A]\n[查看示例](示例%201.txt#L2-L3) `示例 1.txt` preview.png docs/示例.md 示例.md\n@乙方 请复核')});
+        console.log(${JSON.stringify(i ? '乙方收到接力 [VOTE:A]' : '甲方已确认 [VOTE:A]\n[查看示例](示例%201.txt#L2-L3) `示例 1.txt` preview.png docs/示例.md 示例.md\n' + visualization + '\n@乙方 请复核')});
       }
     `,
     ],
@@ -169,6 +175,17 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     assert.match(traceText, /排队 \d+ms/);
     console.log('PASS 中文点名、CLI 接力与 Prompt Inspector TRACE');
 
+    const frame = page.locator('#html-preview iframe');
+    assert.equal(await frame.count(), 0);
+    await firstCard.getByRole('button', { name: '交互预览 · 原型.html' }).press('Enter');
+    await frame.waitFor();
+    assert.equal(await frame.getAttribute('sandbox'), 'allow-scripts');
+    assert.equal(await frame.evaluate(el => el.contentDocument), null);
+    const prototype = page.frameLocator('#html-preview iframe');
+    await prototype.getByRole('button', { name: '运行' }).press('Enter');
+    await prototype.getByText('完成').waitFor();
+    await page.keyboard.press('Escape');
+    await frame.waitFor({ state: 'detached' });
     await firstCard.getByRole('button', { name: '查看示例' }).press('Enter');
     await page.locator('#file-content mark').waitFor();
     assert.equal(await page.locator('#file-content mark').textContent(), '第二行\n第三行');
@@ -179,7 +196,15 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     });
     assert.equal(unrelated.status(), 403);
     await page.locator('#file-back').click();
-    assert.equal(await page.locator('#file-list button').count(), 4);
+    assert.equal(await page.locator('#file-list button').count(), 5);
+    await page.locator('#file-list button').filter({ hasText: '原型.html' }).click();
+    await page.locator('#file-content pre').waitFor();
+    assert.equal(await frame.count(), 0);
+    await page.locator('#file-render').click();
+    await prototype.getByText('运行').waitFor();
+    await page.locator('#html-preview-close').click();
+    await frame.waitFor({ state: 'detached' });
+    await page.locator('#file-back').click();
     await page.locator('#file-list [data-file-ref="示例.md"]').click();
     await page.locator('#file-content [data-file-ref="docs/示例.md"]').waitFor();
     await page.locator('#file-back').click();
@@ -187,7 +212,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.waitForFunction(() => document.querySelector('#file-content img')?.naturalWidth === 1);
     await page.locator('#file-back').press('Escape');
     await page.locator('#btn-toggle-right[aria-expanded="false"]').waitFor();
-    console.log('PASS 文件链接、行号定位、文件列表去重与图片预览');
+    console.log('PASS 文件链接、行号定位、文件列表去重、图片和沙箱 HTML 交互预览');
 
     // 2. 双成员投票与结果展示
     await page.locator('#msg-input').fill('/vote');

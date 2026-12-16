@@ -2387,6 +2387,17 @@ button:disabled { cursor: default; }
   overflow-wrap: anywhere;
 }
 .file-ref { display: inline; border-radius: 2px; }
+.file-ref[data-interactive] {
+  padding: 6px 12px;
+  border: 1px solid var(--border-mid);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  text-decoration: none;
+}
+.file-ref[data-interactive]:hover { border-color: currentColor; }
+#html-preview { width: min(1240px, 96vw); height: 92dvh; }
+#html-preview-body iframe { display: block; border: 0; width: 100%; height: 100%; background: white; }
+#html-preview-body p { padding: 16px; }
 .file-ref:hover, .file-toolbar :hover { text-decoration-color: currentColor; }
 #panel-files:not([hidden]), #file-reader:not([hidden]) {
   display: flex;

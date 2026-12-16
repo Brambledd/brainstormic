@@ -17,7 +17,7 @@ function escapeHtml(raw) {
 const fileName = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|css|scss|less|jsonl?|json5|ya?ml|toml|xml|sql|graphql|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|bat|ps1|mdx?|txt|log|diff|patch|csv|tsv|pdf|docx?|xlsx?|pptx?|zip|tar|gz|7z|png|jpe?g|gif|webp|bmp|svg|avif|ico|mp[34]|wav|webm|lock|ini|conf)$/i;
 const locationSuffix = /(?:#L(\d+)(?:C\d+)?(?:-L?(\d+))?|:(\d+)(?::\d+)?)$/i;
 
-function fileButton(raw, label, explicit = false) {
+function fileButton(raw, label, { explicit = false, interactive = false } = {}) {
   const suffix = locationSuffix.exec(raw);
   const path = suffix ? raw.slice(0, suffix.index) : raw;
   if (!path || /^(?:[\\/]{2}|#)|[\x00-\x1f<>"|?*]/.test(path) ||
@@ -30,22 +30,37 @@ function fileButton(raw, label, explicit = false) {
   const line = suffix?.[1] || suffix?.[3] || '';
   const end = suffix?.[2] || line;
   const safe = escapeHtml(path);
+  if (interactive) {
+    return `<button type="button" class="file-ref" data-file-ref="${safe}" data-interactive="true" title="在沙箱中预览 ${safe}" aria-haspopup="dialog" aria-controls="html-preview">${escapeHtml(label)}</button>`;
+  }
   return `<button type="button" class="file-ref" data-file-ref="${safe}" data-line="${line}" data-end="${end}" title="在侧边栏打开 ${escapeHtml(raw)}" aria-controls="panel-files">${escapeHtml(label || raw)}</button>`;
+}
+
+function visualizationButton(payload) {
+  let path;
+  try { path = JSON.parse(payload)?.path; } catch { return null; }
+  if (typeof path !== 'string' || !/\.html?$/i.test(path)) return null;
+  const name = path.split(/[\\/]/).pop();
+  return fileButton(path, `交互预览 · ${name}`, { explicit: true, interactive: true });
 }
 
 function renderInline(text, files) {
   // Keep generated markup out of the emphasis and mention passes.
   const parts = [];
   const hold = html => `\u0000CODE${parts.push(html) - 1}\u0000`;
-  let out = text.replace(/\0/g, '').replace(/!?\[([^[\]\n]*)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)|`([^`\n]+)`/g,
-    (match, label, target, code) => {
+  let out = text.replace(/\0/g, '').replace(/!?\[([^[\]\n]*)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)|`([^`\n]+)`|\uE200visualize\uE202([^\uE201\n]*)\uE201/g,
+    (match, label, target, code, visualization) => {
+      if (visualization !== undefined) {
+        const button = files && visualizationButton(visualization);
+        return hold(button || escapeHtml(match));
+      }
       if (code !== undefined) {
         const content = files && fileButton(code, code);
         return hold(`<code class="inline-code">${content || escapeHtml(code)}</code>`);
       }
       if (!files) return match;
       const path = target.trim().replace(/^<(.+)>$/, '$1');
-      return hold(fileButton(path, label.replace(/^`(.+)`$/, '$1'), true) || escapeHtml(match));
+      return hold(fileButton(path, label.replace(/^`(.+)`$/, '$1'), { explicit: true }) || escapeHtml(match));
     });
   if (files) {
     out = out.replace(/(^|[\s(（【「，。、：；"'*])([^\s\x00`<>"'()（）【】「」，。、：；！？*]+)/gu,
