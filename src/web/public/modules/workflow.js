@@ -1,4 +1,5 @@
 import { apiFetch, el, escapeAttr, getNodeColor, scopeKey, state, toast } from './state.js';
+import { openRules, ruleLabel } from './workflow-rules.js';
 
 const dialog = document.getElementById('workflow-dialog');
 const field = key => document.getElementById('wf-' + key);
@@ -8,6 +9,7 @@ const width = 232, height = 96;
 const drafts = new Map();
 let scope, items, members, presets, flow, selected, dirty, pending, source, drag;
 let monitorId = null;
+let edgeRules = false;
 let scaleX = 1;
 let originX = 0;
 const xOf = n => (n.x - originX) * scaleX;
@@ -50,7 +52,9 @@ function layers() {
   return result;
 }
 
-const order = () => layers().flat();
+const isolated = n => !flow.edges.some(e => e.from === n.id || e.to === n.id);
+// Keep the numbers on existing paths stable while placing disconnected cards.
+const order = () => layers().flat().sort((a, b) => Number(isolated(a)) - Number(isolated(b)));
 
 function arrange() {
   const rows = layers();
@@ -70,21 +74,28 @@ function refreshStatus() {
   field('remove').hidden = !flow.id;
   const full = flow.nodes.length >= 24;
   const collector = flow.nodes.some(n => n.kind === 'collect');
-  field('add').disabled = !members.length || full || collector;
-  field('add').textContent = leaves().length > 1 ? '＋ 综合节点' : '＋ 添加节点';
-  field('collect').hidden = leaves().length < 2 || collector;
+  field('add').disabled = full;
+  field('merge').hidden = field('collect').hidden = leaves().length < 2 || collector;
+  field('merge').disabled = full || !members.length;
   field('collect').disabled = full;
-  field('parallel').disabled = !members.length || !selected || full || selected.kind === 'collect';
+  const fallback = selected && parents(selected.id).some(e => e.when === 'otherwise');
+  field('parallel').hidden = !selected || selected.kind === 'collect';
+  field('parallel').disabled = !members.length || !selected || full || selected.kind === 'collect' || fallback;
+  field('parallel').title = fallback ? '不能复制「否则」分支，请添加独立节点后连线' : '与选中节点共享上下游，独立执行';
   const routed = selected && (children(selected.id).some(e => e.when) || dispatchModes[selected.output]);
   field('insert').disabled = field('parallel').disabled || routed;
   field('insert').title = routed ? '此节点按条件选择下游，请在具体分支上插入' : '';
   field('arrange').disabled = !flow.nodes.length;
+  const outgoing = selected ? children(selected.id).length : 0;
+  field('branches').hidden = !outgoing;
+  field('branches').textContent = outgoing > 1 ? '设置 ' + outgoing + ' 条下游连线' : '设置下游连线';
   if (!members.length) return status('当前讨论室没有支持只读执行的成员，请先编辑成员。', true);
-  if (source) return status('请选择下一个节点的顶部圆点，按 Esc 取消连线。');
+  if (source) return status('点击高亮节点完成连线。点击空白处或按 Esc 取消。');
   if (!flow.nodes.length) return status('工作流保存在当前工作区，可在不同讨论室复用。');
   if (remaining) return status('还有 ' + remaining + ' 个节点待选成员。点击节点，在「执行成员」中选择。');
   if (flow.nodes.some(n => !canRun(n))) return status('存在不可用的成员，请重新选择。', true);
-  if (leaves().length > 1) return status('分支未连通。添加综合节点交给成员处理，或选择「汇集结果」直接交付。', true);
+  if (leaves().length > 1) return status(collector ? '仍有独立末端，请连到已有流程或汇集节点。'
+    : '节点未连通。用底部圆点连接下游，或选择「综合节点」「汇集结果」合并末端。');
   const busyMember = layers().some(row => new Set(row.map(n => n.agentId)).size < row.length);
   const count = flow.nodes.reduce((sum, n) => {
     if (n.kind === 'collect') return sum;
@@ -93,7 +104,7 @@ function refreshStatus() {
     return sum + 1 + 2 * (n.revisions || 0) - Math.max(0, exclusive - (limit || 0));
   }, 0);
   status('共 ' + flow.nodes.length + ' 步 · 最多调用 ' + count + ' 次　' +
-    (busyMember ? '同一成员的并行节点会排队。' : '拖动卡片调整布局，点击上下圆点连线。'));
+    (busyMember ? '同一成员的并行节点会排队。' : flow.edges.length ? '点击连线设置传递条件。' : '拖动卡片调整布局，点击上下圆点连线。'));
 }
 
 function drawLines(cursor) {
@@ -101,7 +112,10 @@ function drawLines(cursor) {
   board.style.width = Math.max(0, ...flow.nodes.map(n => xOf(n) + w + 20)) + 'px';
   board.style.height = Math.max(0, ...flow.nodes.map(n => n.y + height + 35)) + 'px';
   let svg = '<defs><marker id="wf-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#617990"/></marker></defs>';
-  function line(from, x, y, temporary, when, earlyExit = false) {
+  const sorted = order();
+  function line(from, x, y, edge, index, earlyExit = false) {
+    const temporary = !edge;
+    const when = edge?.when;
     const a = xOf(from) + w / 2, b = from.y + height + 6;
     const bend = Math.max(24, Math.abs(b - y) * .45);
     // Route a backward connection around the cards instead of underneath them.
@@ -111,22 +125,42 @@ function drawLines(cursor) {
       : y > b + 12 || temporary
       ? 'M' + a + ' ' + b + ' C' + a + ' ' + (b + bend) + ' ' + x + ' ' + (y - bend) + ' ' + x + ' ' + y
       : 'M' + a + ' ' + b + 'v16 H' + side + ' V' + (y - 16) + ' H' + x + ' V' + y;
-    const color = when === 'pass' ? '#34755d' : when === 'revise' ? '#a36629' : '#617990';
+    const color = when === 'revise' || when === 'otherwise' ? '#a36629' : when ? '#34755d' : '#617990';
+    const editable = !monitorId && !temporary && !cursor;
+    const text = when ? ruleLabel(when) : earlyExit ? '自行交付' : dispatchModes[from.output] ? '按分派' : '始终';
+    if (editable) {
+      const label = '设置连线 ' + (sorted.indexOf(from) + 1) + ' → ' + (sorted.indexOf(findNode(edge.to)) + 1) + ' · ' + text;
+      svg += '<g class="wf-line" tabindex="0" role="button" data-edge="' + index + '" aria-label="' + escapeAttr(label) +
+        '"><title>' + escapeAttr(label) + '</title><path d="' + path + '" fill="none" stroke="transparent" stroke-width="22"/>';
+    }
     svg += '<path fill="none" d="' + path + '" stroke="' + color + '" stroke-width="1.7" marker-end="url(#wf-arrow)" ' +
       (temporary || earlyExit ? 'stroke-dasharray="5 4"' : '') + '/>';
-    if (when && y > b + 12) {
-      const left = a * .32 + x * .68, top = b + (y - b) * .6;
-      svg += '<text x="' + left + '" y="' + (top + 4) + '" fill="' + color +
-        '" text-anchor="middle" stroke="var(--bg-input)" stroke-width="6" paint-order="stroke" font-size="12">' +
-        escapeAttr(decisions[when]) + '</text>';
+    if (!temporary && !earlyExit && (when || editable)) {
+      const left = y > b + 12 ? (a + x) / 2 : (a + side) / 2;
+      const top = y > b + 12 ? (y + b) / 2 : b + 16;
+      const max = Math.max(48, w / 2 - 12);
+      const chars = Array.from(text);
+      const widths = chars.map(c => c.charCodeAt(0) > 127 ? 12 : 7);
+      let length = widths.reduce((a, b) => a + b, 0);
+      const clipped = length > max;
+      if (clipped) length += 12;
+      while (length > max) { length -= widths.pop(); chars.pop(); }
+      const short = chars.join('') + (clipped ? '…' : '');
+      const size = length + 16;
+      const optional = !when && (children(from.id).length === 1 || dispatchModes[from.output]);
+      svg += '<g class="wf-edge-label' + (optional ? ' wf-on-hover' : '') + '" transform="translate(' + left + ',' + top +
+        ')"><rect x="' + (-size / 2) + '" y="-11" width="' + size + '" height="22" rx="7" stroke="' + color +
+        '" fill="var(--bg-panel)"/><text y="4" fill="' + color + '" text-anchor="middle" font-size="12">' +
+        escapeAttr(short) + '</text></g>';
     }
+    if (editable) svg += '</g>';
   }
-  for (const edge of flow.edges) {
+  for (const [index, edge] of flow.edges.entries()) {
     const to = findNode(edge.to);
     const from = findNode(edge.from);
-    line(from, xOf(to) + w / 2, to.y - 8, false, edge.when, to.kind === 'collect' && !!dispatchModes[from.output]);
+    line(from, xOf(to) + w / 2, to.y - 8, edge, index, to.kind === 'collect' && !!dispatchModes[from.output]);
   }
-  if (cursor) line(cursor.node, cursor.x, cursor.y, true);
+  if (cursor) line(cursor.node, cursor.x, cursor.y);
   field('lines').innerHTML = svg;
 }
 
@@ -146,6 +180,12 @@ function drawCards() {
   field('empty').hidden = !!flow.nodes.length;
   canvas.replaceChildren();
   const sorted = order();
+  const blocked = new Set();
+  if (source) {
+    blocked.add(source.id);
+    for (const n of [...sorted].reverse()) if (blocked.has(n.id)) parents(n.id).forEach(e => blocked.add(e.from));
+    children(source.id).forEach(e => blocked.add(e.to));
+  }
   for (const node of flow.nodes) {
     const name = stepName(node);
     const idx = sorted.indexOf(node) + 1;
@@ -153,6 +193,7 @@ function drawCards() {
     group.className = 'wf-node';
     group.id = 'wf-card-' + node.id;
     group.dataset.node = node.id;
+    if (source && !blocked.has(node.id)) group.classList.add('wf-connectable');
     group.style.left = xOf(node) + 'px';
     group.style.top = node.y + 'px';
     const color = node.kind === 'collect' ? 'var(--accent-ink)' : unassigned(node) ? 'var(--text-muted)'
@@ -162,7 +203,7 @@ function drawCards() {
     const count = parents(node.id).length;
     const mode = dispatchModes[node.output]?.[0] ||
       (node.revisions ? '返工 ≤ ' + node.revisions : node.output === 'decision' ? '评审' : node.output === 'json' ? 'JSON' : '');
-    const role = [mode, node.approval && '审批'].filter(Boolean).join(' · ') ||
+    const role = !monitorId && isolated(node) ? '未连接' : [mode, node.approval && '审批'].filter(Boolean).join(' · ') ||
       (count > 1 ? joinName(node) : !count ? '输入' : !children(node.id).length ? '输出' : '处理');
     group.innerHTML = '<button class="wf-card" aria-pressed="' + (selected === node) + '"><b><span>' + label +
       '</span><small>' + escapeAttr(role) + '</small></b><em>' + escapeAttr(node.task || '填写本步任务') + '</em></button>';
@@ -205,36 +246,21 @@ function render() {
   field('format-note').textContent = dispatchModes[selected.output]?.[2] ||
     (selected.output === 'json' ? '任务中写明所需字段。仅校验输出是 JSON 对象。'
     : selected.revisions ? '只允许一个专属上游。评审通过后传递通过稿和评语，超限则本步失败。'
-    : '系统校验 decision 和 feedback。选中下游节点，可设置通过或需修改时才传递。');
+    : '系统校验 decision 和 feedback。点击连线可按评审结果分流。');
   const label = n => (sorted.indexOf(n) + 1) + ' · ' + stepName(n) + ' ' + n.task.slice(0, 14);
-  const choices = sorted.filter(n => n !== selected && n.kind !== 'collect' && !inputs.some(e => e.from === n.id));
+  const descendants = new Set([selected.id]);
+  for (const n of sorted) if (descendants.has(n.id)) children(n.id).forEach(e => descendants.add(e.to));
+  const choices = sorted.filter(n => !descendants.has(n.id) && n.kind !== 'collect' && !inputs.some(e => e.from === n.id));
   options(field('parent'), [['', inputs.length ? '断开全部上游' : '无上游 · 直接接收原题'],
     ...inputs.map(e => [e.from, label(findNode(e.from))]), ...choices.map(n => [n.id, '＋ ' + label(n)])]);
   field('parent').value = inputs[0]?.from || '';
   field('parents').replaceChildren();
-  field('conditions').replaceChildren();
   for (const edge of inputs) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.textContent = label(findNode(edge.from)) + ' ×';
-    btn.setAttribute('aria-label', '断开 ' + label(findNode(edge.from)));
-    btn.onclick = () => { flow.edges = flow.edges.filter(e => e !== edge); change(); };
+    btn.textContent = label(findNode(edge.from)) + ' · ' + (edge.when ? ruleLabel(edge.when) : '设置连线');
+    btn.onclick = () => editConnections(findNode(edge.from), edge);
     field('parents').append(btn);
-    const upstream = findNode(edge.from);
-    if (upstream.output === 'decision' && !upstream.revisions) {
-      const row = document.createElement('label');
-      row.textContent = '来自节点 ' + (sorted.indexOf(upstream) + 1) + ' 的交付';
-      const choice = document.createElement('select');
-      options(choice, [['', '始终传递'], ['pass', '仅通过时传递'], ['revise', '仅需修改时传递']]);
-      choice.value = edge.when || '';
-      choice.onchange = () => {
-        if (choice.value) edge.when = choice.value;
-        else delete edge.when;
-        change();
-      };
-      row.append(choice);
-      field('conditions').append(row);
-    }
   }
   field('join-label').hidden = inputs.length < 2;
   field('join').value = selected.join || 'all';
@@ -243,7 +269,8 @@ function render() {
   field('min').value = String(selected.minimum || inputs.length);
   field('context-label').hidden = !inputs.length || collector;
   field('input-note').hidden = !!inputs.length && !collector;
-  field('input-note').textContent = collector ? '直接列出成功回答，不调用模型。' : '首步接收用户原题';
+  field('input-note').textContent = collector ? '直接列出成功回答，不调用模型。'
+    : isolated(selected) ? '无上游、无下游。拖动底部圆点到目标节点即可连线。' : '首步接收用户原题';
   field('context').value = inputs[0]?.includeTopic ? 'both' : 'previous';
 }
 
@@ -296,6 +323,43 @@ function change() {
   render();
 }
 
+function editConnections(from, current) {
+  if (monitorId || !from || !children(from.id).length) return;
+  const sorted = order();
+  const label = n => (sorted.indexOf(n) + 1) + ' · ' + stepName(n);
+  const branches = children(from.id).map(edge => {
+    const to = findNode(edge.to);
+    return { edge, target: label(to) + '　' + to.task.slice(0, 22) };
+  });
+  openRules({
+    source: from, label: label(from), branches, current, post, supported: edgeRules,
+    locked: dispatchModes[from.output]?.[2] || (from.revisions && '此节点已开启自动返工，通过后才传递。请先关闭返工再设置条件。'),
+    apply(output, kept) {
+      assertScope();
+      if (output !== (from.output || 'text')) from.output = output;
+      const retained = new Set(kept.map(r => r.edge));
+      flow.edges = flow.edges.filter(e => e.from !== from.id || retained.has(e));
+      for (const { edge, when } of kept) {
+        if (when) edge.when = when;
+        else delete edge.when;
+      }
+      change();
+      card(selected)?.querySelector('.wf-card').focus({ preventScroll: true });
+    },
+  });
+}
+
+field('branches').onclick = () => editConnections(selected);
+field('lines').onclick = field('lines').onkeydown = event => {
+  if (monitorId || source || drag) return;
+  if (event.type === 'keydown' && !['Enter', ' '].includes(event.key)) return;
+  const hit = event.target.closest('[data-edge]');
+  if (!hit) return;
+  event.preventDefault();
+  const edge = flow.edges[Number(hit.dataset.edge)];
+  editConnections(findNode(edge.from), edge);
+};
+
 function connect(from, to) {
   source = null;
   selected = to;
@@ -315,6 +379,9 @@ function connect(from, to) {
     }
   }
   change();
+  if (from && children(from.id).length > 1 && !dispatchModes[from.output]) {
+    status('已连接多个下游。点击任一连线，可一起设置各分支的条件。');
+  }
 }
 
 function newNode(collector = false) {
@@ -338,16 +405,44 @@ function appendOutput(collector) {
   const tails = leaves();
   const node = newNode(collector);
   for (const n of tails) flow.edges.push({ from: n.id, to: node.id, includeTopic: !collector });
-  const last = tails[0];
-  if (last) { node.x = last.x; node.y = Math.min(10000, last.y + 154); }
-  add(node, tails.length !== 1);
+  add(node);
 }
 
-field('add').onclick = () => appendOutput(false);
+// Reserve space beside the connected graph, away from its paths and labels.
+function addIndependentNode() {
+  source = drag = null;
+  const node = newNode();
+  const viewportWidth = field('viewport').clientWidth;
+  const center = Math.max(20, Math.round((viewportWidth - width) / 2));
+  const connected = flow.nodes.filter(n => !isolated(n));
+  const stride = width + 32;
+  let columns = [center, center + stride];
+  if (connected.length) {
+    const xs = connected.map(n => n.x);
+    // Same-row links wrap 17 screen pixels around a card even at minimum zoom.
+    const right = Math.max(...xs) + width + 46;
+    const left = Math.min(...xs) - width - 46;
+    if (right + width + 20 <= viewportWidth) columns = [right];
+    else if (left >= 20) columns = [left];
+    else if (right <= 10000) columns = [right];
+  }
+  for (let row = 0; row <= 2 * flow.nodes.length; row++) {
+    const y = 36 + row * 154;
+    for (const x of columns) {
+      if (flow.nodes.some(n => Math.abs(n.x - x) < width + 24 && Math.abs(n.y - y) < height + 40)) continue;
+      node.x = x;
+      node.y = y;
+      add(node, false);
+      return;
+    }
+  }
+}
+field('add').onclick = addIndependentNode;
+field('merge').onclick = () => appendOutput(false);
 field('collect').onclick = () => appendOutput(true);
 field('parallel').onclick = () => {
   const node = newNode();
-  if (children(selected.id).some(e => e.when)) node.output = 'decision';
+  if (children(selected.id).some(e => e.when)) node.output = selected.output;
   for (const e of parents(selected.id)) flow.edges.push({ ...e, to: node.id });
   for (const e of children(selected.id)) flow.edges.push({ ...e, from: node.id });
   add(node);
@@ -368,8 +463,8 @@ field('delete').onclick = () => {
   const before = parents(selected.id), after = children(selected.id);
   flow.edges = flow.edges.filter(e => e.to !== selected.id && e.from !== selected.id);
   // A linear removal bridges its neighbours. Never introduce new cross-branch data flows.
-  if (before.length === 1 && after.length === 1 && !after[0].when && !parents(after[0].to).length) {
-    flow.edges.push({ ...after[0], from: before[0].from, when: before[0].when });
+  if (before.length === 1 && after.length === 1 && !after[0].when && !before[0].when && !parents(after[0].to).length) {
+    flow.edges.push({ ...after[0], from: before[0].from });
   }
   flow.nodes.splice(flow.nodes.indexOf(selected), 1);
   selected = findNode(after[0]?.to) || findNode(before[0]?.from) || flow.nodes[0];
@@ -378,9 +473,9 @@ field('delete').onclick = () => {
 
 field('member').onchange = e => { selected.agentId = e.target.value; change(); };
 function updateOutput(output, revisions) {
-  if ((output !== 'decision' || revisions) && children(selected.id).some(e => e.when)) {
+  if ((output !== (selected.output || 'text') || revisions) && children(selected.id).some(e => e.when)) {
     render();
-    return status('请先将下游的条件连线改为始终传递。', true);
+    return status('已有条件。请点击连线一起修改输出格式与传递条件。', true);
   }
   selected.output = output;
   if (revisions) selected.revisions = revisions;
@@ -408,6 +503,13 @@ field('task').oninput = e => {
 function nodeAt(target) {
   return findNode(target?.closest('.wf-node')?.dataset.node);
 }
+
+board.addEventListener('click', e => {
+  if (source && !nodeAt(e.target)) {
+    source = null;
+    render();
+  }
+});
 
 canvas.onclick = e => {
   const node = nodeAt(e.target);
@@ -614,6 +716,7 @@ export function openWorkflow() {
       }
     }
     ({ items, members, presets = [] } = result);
+    edgeRules = !!result.edgeRules;
     for (const option of field('format').options) {
       if (dispatchModes[option.value]) option.disabled = !presets.length;
     }
@@ -699,13 +802,14 @@ export function syncWorkflowMonitor() {
   const used = step?.inputs?.map(id => stepName(findNode(id))) || [];
   const panel = field('detail');
   const draft = n.revisions && msg && replies.find(r => r.seq === msg.meta.parentSeqs?.[0]);
-  const routes = inputs.filter(e => e.when).map(e => stepName(findNode(e.from)) + ' · ' + decisions[e.when]);
+  const routes = inputs.filter(e => e.when).map(e => stepName(findNode(e.from)) + ' · ' + ruleLabel(e.when));
   const parts = [
     stepName(n) + ' · ' + statuses[code] + (step?.attempt > 1 ? ' · 第 ' + step.attempt + ' 轮' : ''),
     n.task,
     routes.length && '接收条件 · ' + routes.join('、'),
     step?.decision && '评审决策 · ' + decisions[step.decision],
-    step?.targets && '分派去向 · ' + step.targets.map(id => {
+    step?.targets && !step.targets.length && '没有命中任何连线',
+    step?.targets?.length && (dispatchModes[n.output] ? '分派去向 · ' : '命中连线 · ') + step.targets.map(id => {
       const target = findNode(id);
       return target.kind === 'collect' ? '自行交付' : (flow.nodes.indexOf(target) + 1) + ' · ' + stepName(target);
     }).join('、'),

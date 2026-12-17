@@ -1,4 +1,4 @@
-import { dispatchLimit, type Decision, type Workflow, type WorkflowNode } from './workflow.js';
+import { dispatchLimit, matchingTargets, type Decision, type Workflow, type WorkflowNode } from './workflow.js';
 
 export type StepStatus = 'waiting' | 'ready' | 'running' | 'approval' | 'completed' | 'failed' | 'canceled' | 'skipped';
 
@@ -20,6 +20,8 @@ export interface WorkflowProgress {
 }
 
 interface StepResult<T> {
+  content?: string;
+  fields?: Record<string, unknown>;
   status: 'completed' | 'failed' | 'canceled';
   value?: T;
   reason?: string;
@@ -59,9 +61,7 @@ export async function scheduleWorkflow<T>(flow: Workflow, options: ScheduleOptio
     const incoming = edges.filter(e => e.to === node.id);
     const parents = incoming.flatMap(edge => {
       const parent = steps.get(edge.from)!;
-      if (parent.inactive || (parent.status === 'completed' && (
-        (edge.when && parent.decision !== edge.when) || (parent.targets && !parent.targets.includes(node.id))
-      ))) return [];
+      if (parent.inactive || (parent.status === 'completed' && parent.targets && !parent.targets.includes(node.id))) return [];
       return [parent];
     });
     // A branch excluded by a decision is neutral at a later join. A failed
@@ -117,6 +117,8 @@ export async function scheduleWorkflow<T>(flow: Workflow, options: ScheduleOptio
       if (dispatchLimit(node)) {
         if (!result.targets?.length) throw new Error('分派节点未返回有效的目标。');
         step.targets = [...result.targets];
+      } else {
+        step.targets = matchingTargets(edges.filter(e => e.from === node.id), result);
       }
       step.decision = result.decision;
       if (node.revisions && result.decision === 'revise') {

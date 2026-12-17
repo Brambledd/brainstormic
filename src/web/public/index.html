@@ -548,14 +548,15 @@
         <div class="wf-left">
           <div class="wf-row wf-toolbar">
             <select id="wf-agent" aria-label="添加讨论室成员"></select>
-            <button id="wf-add">＋ 添加节点</button>
-            <button id="wf-parallel" title="与选中节点共享上下游，独立执行">＋ 并行分支</button>
+            <button id="wf-add" title="无上游、无下游，添加后自行连线">＋ 添加独立节点</button>
+            <button id="wf-parallel" title="与选中节点共享上下游，独立执行">并行分支</button>
+            <button id="wf-merge" title="连接所有末端，由所选成员综合" hidden>综合节点</button>
             <button id="wf-collect" title="汇集所有末端回答，不再调用模型" hidden>汇集结果</button>
             <button id="wf-arrange">自动排列</button>
           </div>
           <div id="wf-viewport">
             <div id="wf-board" aria-label="工作流画布">
-              <svg id="wf-lines" aria-hidden="true"></svg>
+              <svg id="wf-lines" aria-label="工作流连线"></svg>
               <div id="wf-nodes"></div>
               <div id="wf-empty">
                 <svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>
@@ -571,6 +572,7 @@
           <div class="wf-row wf-info"><span id="wf-version"></span><button id="wf-remove">删除工作流</button></div>
           <section id="wf-properties" hidden>
             <div class="wf-row"><strong id="wf-step">节点设置</strong><button id="wf-delete">移除节点</button></div>
+            <button id="wf-branches" hidden></button>
             <label>执行成员<select id="wf-member"></select></label>
             <label>本步任务<textarea id="wf-task" maxlength="4000" rows="4" placeholder="本步需要完成什么？"></textarea></label>
             <div id="wf-delivery">
@@ -594,7 +596,6 @@
             </div>
             <label id="wf-parent-label">上游节点<select id="wf-parent"></select></label>
             <div id="wf-parents"></div>
-            <div id="wf-conditions"></div>
             <label id="wf-join-label" hidden>汇聚条件
               <select id="wf-join">
                 <option value="all">全部成功</option>
@@ -606,7 +607,7 @@
             <label id="wf-min-label" hidden>至少成功数<select id="wf-min"></select></label>
             <label id="wf-context-label">传递内容<select id="wf-context"><option value="both">用户原题和上游回答</option><option value="previous">仅上游回答</option></select></label>
             <div id="wf-input-note">首步接收用户原题</div>
-            <button id="wf-insert">＋ 在此节点后插入一步</button>
+            <button id="wf-insert">在此节点后插入并连线</button>
           </section>
           <div class="wf-info">每步独立只读，只接收指定输入。不同成员最多 4 路并发，同一成员排队执行。满足汇聚条件后会停止不再需要的分支。</div>
         </aside>
@@ -630,6 +631,34 @@
           <textarea id="wf-topic" rows="2" maxlength="24000" aria-label="本次任务" placeholder="输入本次任务，结果将显示在当前讨论室"></textarea>
           <button id="wf-run">运行工作流</button>
         </div>
+      </footer>
+    </dialog>
+    <dialog id="wf-rules" aria-labelledby="wf-rules-title">
+      <header class="wf-rule-row">
+        <strong id="wf-rules-title">连线条件</strong>
+        <button id="wf-rules-close" aria-label="关闭连线条件"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div id="wf-rules-body">
+        <div id="wf-rule-source"></div>
+        <label id="wf-rule-output-label">上游输出格式
+          <select id="wf-rule-output">
+            <option value="text">自由文本</option>
+            <option value="json">JSON 对象</option>
+            <option value="decision">评审决策</option>
+          </select>
+        </label>
+        <p id="wf-rule-help"></p>
+        <div id="wf-rule-list"></div>
+        <details id="wf-trial">
+          <summary>试分流 · 不调用模型</summary>
+          <textarea id="wf-sample" rows="3" maxlength="24000" aria-label="示例输出"></textarea>
+          <button id="wf-test">测试示例</button>
+          <div id="wf-result" role="status"></div>
+        </details>
+      </div>
+      <footer>
+        <div id="wf-rule-error" role="alert"></div>
+        <div class="wf-rule-row"><button id="wf-cancel">取消</button><button id="wf-apply">应用条件</button></div>
       </footer>
     </dialog>
     <dialog id="wf-gallery" aria-labelledby="wf-gallery-title">

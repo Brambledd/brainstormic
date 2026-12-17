@@ -8,7 +8,7 @@ import { sanitizeAgentForClient } from '../core/config.js';
 import { loadProjectMemory, saveProjectMemory } from '../core/memory.js';
 import { TaskNotAcceptedError } from '../core/room.js';
 import { SessionStore } from '../core/store.js';
-import { WorkflowLibrary, WorkflowError } from '../core/workflow.js';
+import { WorkflowLibrary, WorkflowError, previewBranches } from '../core/workflow.js';
 import { workflowPresets } from '../core/workflow-presets.js';
 import type {
   AdapterKind,
@@ -900,6 +900,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
             launch: room.getMessages().findLast(m => m.phase === 'workflow:call' && m.meta?.runId === progress.runId),
           } : {}),
           workflowVersion: 2,
+          edgeRules: true,
           items: new WorkflowLibrary(runtime.cwd).list(),
           members, presets: workflowPresets(),
         });
@@ -908,7 +909,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       if (pathname === '/api/workflows' && method === 'POST') {
         const body = await readBody(true);
         const library = new WorkflowLibrary(runtime.cwd);
-        if (body.action === 'decide') {
+        if (body.action === 'preview') {
+          sendJson(res, 200, { targets: previewBranches(body) });
+        } else if (body.action === 'decide') {
           room.decideWorkflow(body);
           sendJson(res, 200, { ok: true });
         } else if (body.action === 'run') {

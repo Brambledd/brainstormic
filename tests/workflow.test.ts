@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_CONFIG } from '../src/core/config.js';
 import { BrainstormRoom } from '../src/core/room.js';
-import { compileWorkflow, WorkflowLibrary, type WorkflowNode } from '../src/core/workflow.js';
+import { compileWorkflow, previewBranches, WorkflowLibrary, type WorkflowNode } from '../src/core/workflow.js';
 import { scheduleWorkflow } from '../src/core/workflow-runner.js';
 import { workflowPresets } from '../src/core/workflow-presets.js';
 import type { AdapterInvokeRequest, AgentAdapter } from '../src/core/types.js';
@@ -407,6 +407,36 @@ describe('七种编排预设', () => {
 });
 
 describe('决策和返工', () => {
+  it.each([
+    ['text', '需要人工介入', { op: 'contains', value: '人工' }, 'B'],
+    ['text', '正常交付', { op: 'contains', value: '人工' }, 'C'],
+    ['json', '{"score":80}', { op: 'gte', field: 'score', value: 80 }, 'B'],
+    ['json', '{"score":"80"}', { op: 'gte', field: 'score', value: 80 }, 'C'],
+    ['json', '{"urgent":false}', { op: 'eq', field: 'urgent', value: false }, 'B'],
+    ['json', '{}', { op: 'eq', field: 'type', value: 'bug' }, 'C'],
+  ] as const)('连线规则 %s %s，试分流和真实运行结果一致', async (output, content, when, chosen) => {
+    const flow = { ...saved, nodes: [{ ...node('A'), output }, node('B'), node('C'), node('D')],
+      edges: [{ ...edge('A','B'), when }, { ...edge('A','C'), when: 'otherwise' as const }, edge('B','D'), edge('C','D')] };
+    const { room, calls } = setup(false, [content]);
+    const store = new WorkflowLibrary(fixture());
+    const item = store.save({ ...flow, id: undefined });
+    await room.runWorkflow(store.get(item.id, item.revision), '原题');
+    expect(calls).toHaveLength(3);
+    expect(calls[1]!.prompt).toContain('task-' + chosen);
+    expect(calls[2]!.prompt).toContain('task-D');
+    expect(previewBranches({ output, rules: [when,'otherwise'], content })).toEqual([chosen === 'B' ? '0' : '1']);
+  });
+
+  it('始终传递独立于兜底，多重匹配全部传递，错误输出不能触发兜底', () => {
+    const rules = [null, { op: 'contains', value: 'A' }, { op: 'contains', value: 'B' }, 'otherwise'];
+    expect(previewBranches({ output: 'text', rules, content: 'AB' })).toEqual(['0','1','2']);
+    expect(previewBranches({ output: 'text', rules, content: 'C' })).toEqual(['0','3']);
+    expect(() => previewBranches({ output: 'json', rules: [{ op: 'lt', field: 'x', value: 0 }, 'otherwise'], content: 'bad' })).toThrow(/JSON/);
+    expect(() => previewBranches({ output: 'text', rules: [...rules,'otherwise'], content: 'A' })).toThrow(/一条/);
+    for (const when of ['otherwise', { op:'contains', value:' ' }, {op:'eq', field:'a', value:'b'}, {op:'eval'}]) {
+      expect(() => compileWorkflow({ ...chain, edges: [{...edge('A','B'), when}, edge('B','C')] })).toThrow();
+    }
+  });
   it.each([[pass, 'B'], [revise, 'C']])('条件分流 %s 只运行命中路径，未命中路径不阻塞严格汇聚', async (answer, chosen) => {
     const { room, calls } = setup(false, [answer]);
     await room.runWorkflow({ ...saved, nodes: [{ ...node('A'), output: 'decision' }, node('B'), node('C'), node('D'), node('E')],

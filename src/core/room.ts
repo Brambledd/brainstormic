@@ -3761,6 +3761,7 @@ export class BrainstormRoom {
             if (outcome.status === 'completed' && outcome.message?.content.trim()) {
               const checked = checkOutput(node, outcome.message.content, children);
               return { status: 'completed', decision: checked.decision, feedback: checked.feedback,
+                content: outcome.message.content, fields: checked.fields,
                 targets: checked.dispatch?.map(d => d.to),
                 value: { ...outcome, dispatch: checked.dispatch, draft: node.revisions ? parents[0]!.message : undefined } };
             }

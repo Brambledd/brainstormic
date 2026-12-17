@@ -20,10 +20,13 @@ export interface WorkflowNode {
 export interface Workflow {
   name: string;
   nodes: WorkflowNode[];
-  edges: { from: string; to: string; includeTopic: boolean; when?: Decision }[];
+  edges: { from: string; to: string; includeTopic: boolean; when?: EdgeRule }[];
 }
 
 export type Decision = 'pass' | 'revise';
+export type EdgeRule = Decision | 'otherwise'
+  | { op: 'contains'; value: string }
+  | { op: 'eq' | 'gt' | 'gte' | 'lt' | 'lte'; field: string; value: string | number | boolean };
 
 export interface Dispatch {
   to: string;
@@ -32,6 +35,7 @@ export interface Dispatch {
 
 interface CheckedOutput {
   decision?: Decision;
+  fields?: Record<string, unknown>;
   feedback?: string;
   dispatch?: Dispatch[];
 }
@@ -74,7 +78,7 @@ export function checkOutput(node: WorkflowNode, content: string, children: Workf
   let parsed;
   try { parsed = JSON.parse(content); } catch { throw new WorkflowError('输出不是有效 JSON。'); }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new WorkflowError('输出必须是 JSON 对象。');
-  if (node.output === 'json') return {};
+  if (node.output === 'json') return { fields: parsed };
   const limit = dispatchLimit(node);
   if (limit) {
     const exit = children.find(n => n.kind === 'collect');
@@ -130,6 +134,68 @@ function required(value: unknown, label: string, max: number): string {
   return value.trim();
 }
 
+function parseRule(source: WorkflowNode, rule: EdgeRule): EdgeRule {
+  if (dispatchLimit(source) || source.revisions) throw new WorkflowError('动态分派和自动返工节点不能另设连线条件。');
+  if (rule === 'otherwise') return rule;
+  if (source.output === 'decision' && (rule === 'pass' || rule === 'revise')) return rule;
+  if (rule && typeof rule === 'object' && !Array.isArray(rule)) {
+    const { op, value } = rule;
+    if (op === 'contains' && (!source.output || source.output === 'text')) {
+      return { op, value: required(value, '匹配文字', 200) };
+    }
+    if (source.output === 'json' && op !== 'contains' && ['eq', 'gt', 'gte', 'lt', 'lte'].includes(op)) {
+      const field = required(rule.field, 'JSON 字段', 100);
+      if (Number.isFinite(value) || (op === 'eq' && (typeof value === 'boolean' ||
+          (typeof value === 'string' && value.length <= 200)))) return { op, field, value };
+      throw new WorkflowError('字段比较值无效，大小比较只支持有限数字。');
+    }
+  }
+  throw new WorkflowError('连线条件与上游输出格式不匹配。');
+}
+
+type Branch = { to: string; when?: EdgeRule };
+
+function validateFallback(branches: Branch[]) {
+  const defaults = branches.filter(b => b.when === 'otherwise');
+  if (defaults.length > 1) throw new WorkflowError('同一上游只能设置一条「否则」连线。');
+  if (defaults.length && !branches.some(b => b.when && b.when !== 'otherwise')) {
+    throw new WorkflowError('使用「否则」前，请先给同一上游的其他连线设置条件。');
+  }
+}
+
+// Evaluate once per successful delivery. Always-on links are independent of fallback.
+export function matchingTargets(branches: Branch[], result: CheckedOutput & { content?: string }): string[] | undefined {
+  if (!branches.some(b => b.when)) return;
+  const matches = branches.filter(({ when }) => {
+    if (!when || when === 'otherwise') return false;
+    if (typeof when === 'string') return result.decision === when;
+    if (when.op === 'contains') return result.content?.includes(when.value);
+    if (!result.fields || !Object.hasOwn(result.fields, when.field)) return false;
+    const actual = result.fields[when.field];
+    const expected = when.value;
+    if (when.op === 'eq') return actual === expected;
+    if (typeof actual !== 'number' || !Number.isFinite(actual) || typeof expected !== 'number') return false;
+    switch (when.op) {
+      case 'gt': return actual > expected;
+      case 'gte': return actual >= expected;
+      case 'lt': return actual < expected;
+      case 'lte': return actual <= expected;
+    }
+  });
+  return branches.filter(b => !b.when || matches.includes(b) || (!matches.length && b.when === 'otherwise')).map(b => b.to);
+}
+
+export function previewBranches(input: Record<string, unknown>) {
+  const { output, rules } = input;
+  if ((output !== 'text' && output !== 'json' && output !== 'decision') ||
+      !Array.isArray(rules) || !rules.length || rules.length > 23) throw new WorkflowError('试分流参数无效。');
+  const node: WorkflowNode = { id: 'preview', agentId: '', task: '', x: 0, y: 0, output };
+  const branches = rules.map((rule, i) => ({ to: String(i), when: rule === null ? undefined : parseRule(node, rule) }));
+  validateFallback(branches);
+  const content = required(input.content, '示例输出', 24000);
+  return matchingTargets(branches, { ...checkOutput(node, content, []), content }) ?? branches.map(b => b.to);
+}
+
 function position(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 10000) {
     throw new WorkflowError('节点位置超出画布范围。');
@@ -178,13 +244,8 @@ export function compileWorkflow(input: unknown): Workflow {
     const parents = incoming.get(edge.to) ?? [];
     if (parents.some(e => e.from === edge.from)) throw new WorkflowError('不能重复连接同一对节点。');
     if (parents.some(e => e.includeTopic !== edge.includeTopic)) throw new WorkflowError('同一汇聚节点的原题设置须一致。');
-    if (edge.when !== undefined) {
-      const source = pending.get(edge.from)!;
-      if (source.output !== 'decision' || !['pass', 'revise'].includes(edge.when) || source.revisions) {
-        throw new WorkflowError('条件连线需要上游输出评审决策，且未开启自动返工。');
-      }
-    }
-    parents.push({ from: edge.from, to: edge.to, includeTopic: edge.includeTopic, ...(edge.when ? { when: edge.when } : {}) });
+    const when = edge.when === undefined ? undefined : parseRule(pending.get(edge.from)!, edge.when);
+    parents.push({ from: edge.from, to: edge.to, includeTopic: edge.includeTopic, ...(when ? { when } : {}) });
     incoming.set(edge.to, parents);
     sources.add(edge.from);
   }
@@ -215,6 +276,7 @@ export function compileWorkflow(input: unknown): Workflow {
     }
   }
   if (sources.size !== nodes.length - 1) throw new WorkflowError('节点未连通，请把所有分支汇聚到同一个输出节点。');
+  for (const id of sources) validateFallback(edges.filter(e => e.from === id));
   for (const node of nodes.filter(dispatchLimit)) {
     const children = downstream({ name, nodes, edges }, node);
     if (!children.some(n => n.kind !== 'collect')) throw new WorkflowError('分派节点需要连接至少一个候选成员。');
@@ -249,7 +311,8 @@ export class WorkflowLibrary {
     try {
       // Older compilers silently drop unknown fields. Never let them run a
       // guarded workflow as a plain sequence after a downgrade.
-      const version = items.some(flow => flow.nodes.some(n => n.approval || (n.output && n.output !== 'text'))) ? 2 : 1;
+      const version = items.some(flow => flow.edges.some(e => e.when) ||
+        flow.nodes.some(n => n.approval || (n.output && n.output !== 'text'))) ? 2 : 1;
       writeFileSync(tmp, JSON.stringify({ version, items }), { flag: 'wx', mode: 0o600 });
       renameSync(tmp, this.file);
     } finally {
