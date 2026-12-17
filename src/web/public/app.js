@@ -3,7 +3,6 @@ import {
   closeAllPopovers,
   initComposer,
   insertIntoComposer,
-  openBriefPopover,
   openEffortPopover,
   openMembersPopover,
   setComposerMode,
@@ -21,7 +20,6 @@ import {
 import {
   bindInspectorEvents,
   initInspector,
-  openRolePresets,
   renderNodesAndInspector,
   restoreLayout,
   runDoctorCheck,
@@ -30,7 +28,7 @@ import {
 import { connectSse } from './modules/sse.js';
 import { openWorkflow, openWorkflowRun } from './modules/workflow.js';
 import { getRoomAgents, state, toast } from './modules/state.js';
-import { bindStudioEvents, closeNodeStudio, initStudio, openNodeStudio } from './modules/studio.js';
+import { bindStudioEvents, closeNodeStudio, initStudio, openNodeStudio, openRolePresets } from './modules/studio.js';
 import {
   bindTimelineEvents,
   initTimeline,
@@ -69,7 +67,6 @@ initGitPanel({
 });
 
 initTimeline({
-  openBriefPopover,
   openWorkflowRun,
   setComposerMode,
   updatePrimaryButton,

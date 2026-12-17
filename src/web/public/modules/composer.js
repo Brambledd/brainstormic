@@ -53,6 +53,46 @@ export function renderComposerQuote() {
   }
   const seqStr = q.seq != null ? ` #${String(q.seq).padStart(3, '0')}` : '';
   el.composerQuoteTitle.textContent = `↩ 引用 ${q.senderName || ''}${seqStr}`.trim();
+  if (q.kind === 'abstraction') el.composerQuoteTitle.textContent = '工作流提炼 · ' + q.sources.length + ' 条回答（按预算分配）';
+  else if (q.kind === 'note') el.composerQuoteTitle.textContent = '递给 ' + q.senderName;
+  else if (q.kind) el.composerQuoteTitle.textContent += q.kind === 'full' ? ' · 完整回答（超预算时截断）' :
+    q.kind === 'receipt' ? ' · 跨室回执' : ' · 用户摘录';
+  const actions = document.getElementById('quote-actions');
+  actions.replaceChildren();
+  function action(label, run) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.onclick = run;
+    actions.append(button);
+  }
+  if (q.messageId && q.kind !== 'receipt') action('定位原文', () => {
+    const card = el.timeline.querySelector('[data-msg-id="' + CSS.escape(q.messageId) + '"]');
+    if (card) {
+      card.classList.add('density-open');
+      card.scrollIntoView({ block: 'center' });
+    }
+    else toast('原消息已失效，请重新选择');
+  });
+  if (q.expectedAgentId) {
+    el.composerQuoteTitle.textContent += q.expectedTurnId ? ' · 本轮纸条' : ' · 定向';
+    action('转为普通追问', () => {
+      if (q.kind === 'note') { clearComposerQuote(); updatePrimaryButton(); return; }
+      delete q.expectedAgentId;
+      delete q.expectedTurnId;
+      renderComposerQuote();
+      updatePrimaryButton();
+    });
+    for (const [label, intent] of Object.entries({
+      找漏洞: '请找出这段观点的漏洞和反例。', 给替代方案: '请给出替代方案并说明取舍。',
+      验证可行性: '请评估可行性并列出验证步骤。', 补充: '请补充遗漏的关键点。',
+    })) action(label, () => {
+      el.msgInput.value += (/\s$/.test(el.msgInput.value) ? '' : ' ') + intent;
+      resizeComposerInput();
+      updatePrimaryButton();
+      el.msgInput.focus();
+    });
+  }
   el.composerQuoteTitle.style.color = q.color || 'var(--accent-ink)';
   el.composerQuoteBody.textContent = `「${q.excerpt}」`;
   el.composerQuote.style.setProperty('--quote-color', q.color || 'var(--accent-ink)');
@@ -620,13 +660,10 @@ function openVerifyPopover() {
 
 const briefDrafts = new Map();
 
-export function openBriefPopover(excerpt = '') {
+function openBriefPopover() {
   closeAllPopovers();
   state.activePopover = 'brief';
-  const key = scopeKey();
-  const current = briefDrafts.get(key) ?? state.pinnedBrief ?? '';
-  if (excerpt) briefDrafts.set(key, [current, excerpt].filter(Boolean).join('\n'));
-  el.briefInput.value = briefDrafts.get(key) ?? current;
+  el.briefInput.value = briefDrafts.get(scopeKey()) ?? state.pinnedBrief ?? '';
   el.briefPopover.classList.remove('hidden');
   requestAnimationFrame(() => el.briefInput.focus());
 }
@@ -670,7 +707,7 @@ const ALL_MENTION_RE =
   /(?:^|[\s,.:;!?()[\]{}<>，。！？、：；（）【】《》「」『』〈〉])@(?:all|全体)(?=$|[\s,.:;!?()[\]{}<>，。！？、：；（）【】《》「」『』〈〉]|[^a-z0-9_.-])/iu;
 
 function stripFencedCodeBlocks(text) {
-  return String(text || '').replace(/(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g, '$1');
+  return String(text || '').replace(/(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g, block => ' '.repeat(block.length));
 }
 
 function endsOnBoundary(segment, patternLength) {
@@ -680,11 +717,54 @@ function endsOnBoundary(segment, patternLength) {
   return TOKEN_BOUNDARY_RE.test(nextChar) || !HANDLE_CONTINUATION_RE.test(nextChar);
 }
 
-function resolveDraftTargets(text) {
+export function prepareDirectedQuote(quote, agent, turnId) {
+  const initial = el.msgInput.value;
+  const owner = scopeKey();
+  const ranges = [];
+  const parsed = resolveDraftTargets(initial, ranges);
+  function apply(choice) {
+    if (owner !== scopeKey() || initial !== el.msgInput.value) return;
+    let next = initial;
+    if (choice === 'replace') {
+      for (const [i, length] of ranges.slice().reverse()) next = next.slice(0, i) + next.slice(i + length);
+    }
+    if (choice === 'replace' || (choice !== 'keep' && !parsed.targets.some(a => a.id === agent.id))) {
+      next = '@' + agent.id + ' ' + next.trimStart();
+    }
+    if (choice === 'replace' || choice === 'direct') {
+      if ((state.activeTurns.get(agent.id)?.turnId || undefined) !== turnId || !isAgentInRoom(agent.id)) {
+        return toast('成员状态已变化，请重新选择');
+      }
+      quote.expectedAgentId = agent.id;
+      quote.expectedTurnId = turnId;
+    }
+    if (!setComposerQuote(quote)) return;
+    el.msgInput.value = next;
+    resizeComposerInput();
+    setComposerMode('free');
+  }
+  if (!ranges.length || (!parsed.absentNames.length && parsed.targets.length === 1 && parsed.targets[0].id === agent.id)) {
+    return apply('direct');
+  }
+  const dialog = document.getElementById('pass-conflict');
+  dialog.querySelector('[value=keep]').hidden = quote.kind === 'note';
+  dialog.querySelector('[value=replace]').textContent = '改为仅发给 ' + agent.name;
+  const both = dialog.querySelector('[value=both]');
+  both.hidden = Boolean(turnId || parsed.targets.some(a => a.id === agent.id) || parsed.absentNames.length);
+  both.textContent = '同时询问 ' + agent.name;
+  dialog.returnValue = '';
+  dialog.onclose = () => {
+    if (['keep', 'replace', 'both'].includes(dialog.returnValue)) apply(dialog.returnValue);
+  };
+  dialog.showModal();
+}
+
+function resolveDraftTargets(text, ranges) {
   const agents = getRoomAgents();
   const allAgents = state.config?.agents || [];
   const cleaned = stripFencedCodeBlocks(text);
-  if (ALL_MENTION_RE.test(cleaned)) {
+  const all = ALL_MENTION_RE.test(cleaned);
+  if (all && !ranges) {
     return { targets: agents, absentNames: [] };
   }
 
@@ -702,6 +782,7 @@ function resolveDraftTargets(text) {
       handles.push({ agent: a, pattern });
     }
   }
+  if (all) handles.push({ pattern: '@all' }, { pattern: '@全体' });
   handles.sort((a, b) => b.pattern.length - a.pattern.length);
 
   const lower = cleaned.toLowerCase();
@@ -717,7 +798,8 @@ function resolveDraftTargets(text) {
       (candidate) => segment.startsWith(candidate.pattern) && endsOnBoundary(segment, candidate.pattern.length),
     );
     if (!hit) continue;
-    if (!seenAgent.has(hit.agent.id)) {
+    ranges?.push([i, hit.pattern.length]);
+    if (hit.agent && !seenAgent.has(hit.agent.id)) {
       seenAgent.add(hit.agent.id);
       if (isAgentInRoom(hit.agent.id)) {
         matched.push(hit.agent);
@@ -728,6 +810,7 @@ function resolveDraftTargets(text) {
     i += hit.pattern.length - 1;
   }
 
+  if (ranges) return { targets: all ? agents : matched, absentNames };
   if (absentNames.length > 0) return { targets: matched, absentNames };
   if (matched.length > 0) return { targets: matched, absentNames: [] };
   if (agents.length === 0) return { targets: [], absentNames: [] };
@@ -750,6 +833,21 @@ function setDirectedAction(action, recipient) {
   const detail = document.createElement('span');
   detail.textContent = ' ' + recipient;
   el.btnPrimaryAction.replaceChildren(action, detail);
+}
+
+function directedDraftIssue(text) {
+  const quote = state.activeQuote;
+  if (state.composerMode !== 'free' || !quote?.expectedAgentId) return '';
+  const { expectedAgentId, expectedTurnId } = quote;
+  if (state.activeTurns.get(expectedAgentId)?.turnId !== expectedTurnId) {
+    return expectedTurnId ? '原任务已结束' : '成员已开始新任务';
+  }
+  const ranges = [];
+  const { targets, absentNames } = resolveDraftTargets(text, ranges);
+  if (!ranges.length || absentNames.length || targets.length !== 1 || targets[0].id !== expectedAgentId) {
+    return '接收人已变化';
+  }
+  return '';
 }
 
 export function updatePrimaryButton() {
@@ -789,7 +887,8 @@ export function updatePrimaryButton() {
     chip.title = names + ' · ' + routing + '（点击写入点名）';
   }
   const curScope = scopeKey();
-  if (text && !chip.hidden && absentNames.length === 0 && routePreview?.session === curScope &&
+  const issue = directedDraftIssue(text);
+  if (!issue && text && !chip.hidden && absentNames.length === 0 && routePreview?.session === curScope &&
       routePreview.text === text && routePreview.routing !== routing) toast('目标状态已变化，当前将' + routing);
   routePreview = { text, routing, session: curScope };
   const blockedByWorkspace = Boolean(state.removedWorkspace || (state.workspaceAvailability && state.workspaceAvailability !== 'ready'));
@@ -801,11 +900,21 @@ export function updatePrimaryButton() {
   const isVote = state.activeProtocol === 'vote';
   const allTargetsRunningAside =
     targets.length > 0 && targets.every((a) => state.activeTurns.get(a.id)?.isAside);
-  const canForceSteer = busy && hasText && !isVote && !workflow && (!isRoundtable || allTargetsRunningAside);
+  const canForceSteer = !state.activeQuote?.expectedAgentId && busy && hasText && !isVote && !workflow && (!isRoundtable || allTargetsRunningAside);
   if (el.btnForceSteer) {
     el.btnForceSteer.classList.toggle('hidden', !canForceSteer);
   }
 
+  if (issue) {
+    chip.hidden = false;
+    chip.classList.add('warn');
+    chip.textContent = issue;
+    chip.title = '请核对接收人，或在引用栏转为普通追问';
+    el.btnPrimaryAction.disabled = true;
+    el.btnPrimaryAction.textContent = '未发送';
+    el.btnPrimaryAction.title = chip.title;
+    return;
+  }
   if (busy) {
     if (hasText) {
       if (workflow) {
@@ -877,6 +986,10 @@ async function submitComposer(forceMode) {
   if (state.workspaceAvailability && state.workspaceAvailability !== 'ready') {
     return toast(state.workspaceAvailabilityReason || '工作区目录不可用，请先重新检测或返回启动项目。', 'error');
   }
+  const issue = directedDraftIssue(text);
+  if (issue) return toast(issue + '，请核对接收人或转为普通追问。');
+  if (forceMode === 'steer' && state.activeQuote?.expectedAgentId) return toast('请先转为普通追问。');
+  if (forceMode === 'steer' && !confirm('确认中断当前任务并按新消息重跑？')) return;
   const sentWorkspaceId = state.workspaceId;
   const sentSessionId = state.sessionId;
   const sentScope = scopeKey(sentWorkspaceId, sentSessionId);
@@ -956,7 +1069,7 @@ async function submitComposer(forceMode) {
   const clientRequestId = retryDraft?.signature === signature ? retryDraft.clientRequestId : (crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-'));
   retryDraft = undefined;
   try {
-    await apiFetch('/api/message', {
+    const receipt = await apiFetch('/api/message', {
       method: 'POST',
       body: JSON.stringify({
         text,
@@ -965,7 +1078,12 @@ async function submitComposer(forceMode) {
         mode,
         ...(sentQuote
           ? {
-              quote: {
+              expectedAgentId: sentQuote.expectedAgentId,
+              expectedTurnId: sentQuote.expectedTurnId,
+              quote: sentQuote.kind === 'note' ? undefined : {
+                messageId: sentQuote.messageId,
+                kind: sentQuote.kind,
+                sources: sentQuote.sources,
                 seq: sentQuote.seq,
                 senderId: sentQuote.senderId,
                 senderName: sentQuote.senderName,
@@ -975,6 +1093,7 @@ async function submitComposer(forceMode) {
           : {}),
       }),
     });
+    if (receipt.quoteTruncated && sentScope === scopeKey()) toast('引文超出上下文预算，已保留首尾并标注省略');
   } catch (err) {
     if (scopeKey() === sentScope) {
       if (!el.msgInput.value.trim() && submitVersion === sentToken) {
@@ -1053,7 +1172,7 @@ export function bindComposerEvents() {
       await apiFetch('/api/stop', { method: 'POST', body: '{}' });
     } catch (err) { toast(err.message, 'error'); }
   });
-  el.btnClearQuote?.addEventListener('click', clearComposerQuote);
+  el.btnClearQuote?.addEventListener('click', () => { clearComposerQuote(); updatePrimaryButton(); });
 
   el.msgInput.addEventListener('input', () => {
     resizeComposerInput();

@@ -1,6 +1,8 @@
+import { prepareDirectedQuote } from './composer.js';
+import { decorateDiscussionCard, syncDiscussion } from './discussion.js';
 import { bindMessageTools, registerMessageTools, resetMessageTools } from './message-tools.js';
 import { renderMarkdown } from '../markdown.js';
-import { openMail } from './room-mail.js';
+import { bindReceiptQuote, openMail, renderReceipts } from './room-mail.js';
 import { registerFileReferences, resetFilePreview } from './file-preview.js';
 import { minimap } from './minimap.js';
 import { scrollController } from './scroll-controller.js';
@@ -85,19 +87,12 @@ export function renderConcurrencyStrip() {
     return;
   }
 
-  const showEnablePrompt = Boolean(
-    waiting &&
-      !state.workspaceConcurrencyExplicit &&
-      state.workspaceConcurrency === 'serial' &&
-      !state.concurrencyPromptDismissed,
-  );
   const stripKey = JSON.stringify({
     waiting,
     blockerSessionId: wInfo?.blockerSessionId || '',
     blockerAgentName: wInfo?.blockerAgentName || '',
     blockerSessionTitle: wInfo?.blockerSessionTitle || '',
     queuedAt: Number(wInfo?.queuedAt || 0),
-    showEnablePrompt,
     expanded: Boolean(state.concurrencyExpanded),
     peers: activePeers.map((w) => [w.sessionId, w.agentName, w.sessionTitle || '', w.startedAt]),
   });
@@ -124,19 +119,12 @@ export function renderConcurrencyStrip() {
       wInfo?.blockerSessionId && wInfo.blockerSessionId !== state.sessionId
         ? `<button type="button" class="btn-util-act" data-conc-jump="${escapeAttr(wInfo.blockerSessionId)}">查看持锁室</button>`
         : '';
-    const enableSharedBtn =
-      !state.workspaceConcurrencyExplicit &&
-      state.workspaceConcurrency === 'serial' &&
-      !state.concurrencyPromptDismissed
-        ? `<button type="button" class="btn-util-act" data-conc-enable-shared="1">启用共享并行</button><button type="button" class="mini-link" data-conc-dismiss="1" title="暂不提示">×</button>`
-        : '';
     parts.push(`
       <div class="conc-row conc-row-waiting">
         <span class="conc-msg">⏳ 等待 <strong>${escapeAttr(blockerLabel)}</strong>${wInfo?.blockerSessionTitle ? `（${escapeAttr(wInfo.blockerSessionTitle)}）` : ''} 释放写锁${elapsedHtml}</span>
         <div class="conc-actions">
           ${jumpBtn}
           <button type="button" class="btn-util-act" data-conc-cancel-wait="1">取消等待</button>
-          ${enableSharedBtn}
         </div>
       </div>
     `);
@@ -211,34 +199,6 @@ export function renderConcurrencyStrip() {
     }
   });
 
-  el.concurrencyStrip.querySelector('[data-conc-enable-shared]')?.addEventListener('click', async () => {
-    if (
-      !window.confirm(
-        '开启「共享并行」后，同一工作区下的不同讨论室可以同时执行并直接读写同一个目录，可能互相覆盖改动。\n\n并行重叠期间的回合将自动禁用单独回滚。确定要开启吗？',
-      )
-    ) {
-      return;
-    }
-    try {
-      await apiFetch('/api/config', {
-        method: 'PATCH',
-        body: JSON.stringify({ workspaceConcurrency: 'shared' }),
-      });
-      state.workspaceConcurrency = 'shared';
-      state.workspaceConcurrencyExplicit = true;
-      renderConcurrencyStrip();
-      hooks.renderNodesAndInspector();
-      toast('已开启共享并行');
-    } catch (err) {
-      toast(err.message, 'error');
-    }
-  });
-
-  el.concurrencyStrip.querySelector('[data-conc-dismiss]')?.addEventListener('click', () => {
-    state.concurrencyPromptDismissed = true;
-    renderConcurrencyStrip();
-  });
-
   syncConcurrencyClock();
 }
 
@@ -289,7 +249,7 @@ export function renderHeaderAndConsole() {
     }
   }
   if (state.worktree) {
-    el.cwdDisplay.textContent = `${state.worktree.branch} (${state.worktree.available ? '独立工作树' : '已移除·只读'})`;
+    el.cwdDisplay.textContent = `${state.worktree.available ? '独立工作树' : '已移除·只读'} · ${state.worktree.branch}`;
     el.cwdDisplay.title = state.worktree.rootPath || state.cwd;
   } else {
     el.cwdDisplay.textContent = getActiveWorkspaceLabel(state.cwd);
@@ -738,6 +698,7 @@ export function appendMessageCard(msg, scroll = true) {
 
   const card = document.createElement('article');
   card.dataset.msgSeq = String(msg.seq);
+  card.dataset.msgId = msg.id;
   card.dataset.senderId = msg.senderId || '';
   const isAsideMsg = msg.phase === 'roundtable:aside' || Boolean(msg.meta?.aside);
   const turnStatus = msg.meta?.status;
@@ -828,7 +789,7 @@ export function appendMessageCard(msg, scroll = true) {
   const quoteData = msg.meta?.quote;
   const quoteHtml =
     quoteData && quoteData.excerpt
-      ? `<div class="msg-quote-block"><span class="msg-quote-ref">↩ 引用${quoteData.senderName ? ` ${escapeAttr(quoteData.senderName)}` : ''}${quoteData.seq != null ? ` #${String(quoteData.seq).padStart(3, '0')}` : ''}</span><span class="msg-quote-text">「${escapeAttr(quoteData.excerpt)}」</span></div>`
+      ? `<div class="msg-quote-block"><span class="msg-quote-ref">↩ 引用${quoteData.senderName ? ` ${escapeAttr(quoteData.senderName)}` : ''}${quoteData.seq != null ? ` #${String(quoteData.seq).padStart(3, '0')}` : ''}${quoteData.kind === 'selection' ? ' · 用户摘录' : quoteData.kind === 'receipt' ? ' · 跨室回执' : ''}${quoteData.truncated ? ' · 已按预算截断' : ''}</span><span class="msg-quote-text">「${escapeAttr(quoteData.excerpt.slice(0, 300))}」</span></div>`
       : '';
 
   const proc = msg.meta?.process;
@@ -878,31 +839,27 @@ export function appendMessageCard(msg, scroll = true) {
 
   const isIncompleteTurn = turnStatus === 'failed' || turnStatus === 'canceled';
   const senderExistsGlobally = (state.config?.agents || []).some((a) => a.id === msg.senderId);
-  const forward = '<button type="button" class="hover-act" data-hover="mail">跨室转发</button>';
+  const canQuote = msg.role === 'agent' && !isIncompleteTurn;
+  const passLabel = canQuote ? '拖动或点击选择接收对象' : '拖动或点击选择其他讨论室';
   const forkBtnHtml = `<button type="button" class="hover-act" data-hover="fork" title="从本条消息处分叉创建新会话">⑂ 分叉</button>`;
   const hoverBarHtml =
     msg.role === 'agent'
       ? `
         <div class="msg-hover-bar">
-          <button type="button" class="hover-act" data-hover="quote">引用</button>
           <button type="button" class="hover-act" data-hover="copy">复制</button>
-          <button type="button" class="hover-act msg-more" aria-expanded="false" aria-label="更多消息操作">更多</button>
-          <div class="msg-secondary" role="group" aria-label="更多消息操作">
-            ${isIncompleteTurn && senderExistsGlobally ? '<button type="button" class="hover-act hover-act-retry" data-hover="retry">继续 / 重试</button>' : ''}
-            ${forward}
-            <button type="button" class="hover-act" data-hover="pin">钉为约束…</button>
-            ${forkBtnHtml}
-            ${diag ? '<button type="button" class="hover-act" data-hover="trace">TRACE</button>' : ''}
-          </div>
+          ${isIncompleteTurn && senderExistsGlobally ? '<button type="button" class="hover-act hover-act-retry" data-hover="retry">继续 / 重试</button>' : ''}
+          ${canQuote && state.forkedFrom && msg.seq > state.forkedFrom.seq ? '<button type="button" class="hover-act" data-hover="return">回传结论</button>' : ''}
+          ${forkBtnHtml}
         </div>
       `
       : msg.role === 'user'
-        ? `<div class="msg-hover-bar">${forward}${forkBtnHtml}</div>`
+        ? `<div class="msg-hover-bar">${forkBtnHtml}</div>`
         : '';
 
   card.innerHTML = `
     <div class="msg-head">
       <div class="msg-head-left">
+        ${msg.role === 'agent' || msg.role === 'user' ? `<button type="button" class="pass-handle" aria-label="${passLabel}" title="${passLabel}">⠿</button>` : ''}
         <span class="msg-seq">${seqText}</span>
         <span class="msg-sender">${escapeAttr(visual.name)}</span>
         ${modelBadge}
@@ -933,6 +890,7 @@ export function appendMessageCard(msg, scroll = true) {
     button.addEventListener('click', () => hooks.openWorkflowRun(msg.meta.runId, msg.meta.approvalNode));
     card.append(button);
   }
+  if (msg.role !== 'system') renderReceipts(card);
   if (msg.role === 'agent') registerFileReferences(card, msg.id);
   const collapseBtn = card.querySelector('.msg-collapse-btn');
   const expandFooter = card.querySelector('.msg-expand-footer');
@@ -979,29 +937,17 @@ export function appendMessageCard(msg, scroll = true) {
   });
 
   const hoverBar = card.querySelector('.msg-hover-bar');
-  hoverBar?.querySelector('[data-hover="mail"]')?.addEventListener('click', () => openMail({ original: msg }));
+  if (hoverBar) registerMessageTools(card, msg, canQuote ? visual : null);
   if (msg.role === 'agent') {
-    let tracePanel = null;
-
-    function quote(selected) {
-      const sender = resolveAgentVisual(msg.senderId, { senderName: msg.senderName });
-      if (!hooks.setComposerQuote({
-        seq: msg.seq,
-        senderId: msg.senderId,
-        senderName: sender.name,
-        color: sender.color,
-        excerpt: (selected || msg.content).replace(/\s+/g, ' ').trim().slice(0, selected ? 300 : 120),
-      })) return;
-      if (selected.length > 300) toast('引用最多 300 字，请核对输入框上方的预览');
-      hooks.setComposerMode('free');
-    }
-
-    function pin(selected) {
-      const firstLine = msg.content.split('\n').find(l => l.trim()) || msg.content;
-      const excerpt = selected || firstLine.replace(/^#+\s*/, '').trim().slice(0, 140);
-      hooks.openBriefPopover('[' + visual.name + '] ' + excerpt);
-    }
-    registerMessageTools(card, { quote, pin });
+    hoverBar.querySelector('[data-hover="return"]')?.addEventListener('click', () => {
+      const parent = state.forkedFrom;
+      if (!parent || !state.sessions.some(s => s.id === parent.sessionId && s.worktreeAvailable !== false)) {
+        return toast('原讨论室已不可用');
+      }
+      openMail({ branchReturn: true, original: msg, to: parent.sessionId,
+        text: '分叉点 #' + parent.seq + ' · 结论来源 #' + msg.seq + '\n\n验证结果\n' + msg.content +
+          '\n\n修正的假设\n\n待确认的问题\n' });
+    });
 
     const copyBtn = hoverBar?.querySelector('[data-hover="copy"]');
     copyBtn?.addEventListener('click', async () => {
@@ -1025,64 +971,6 @@ export function appendMessageCard(msg, scroll = true) {
       } catch (err) {
         toast(err.message, 'error');
       }
-    });
-
-    const traceBtn = hoverBar?.querySelector('[data-hover="trace"]');
-    traceBtn?.addEventListener('click', () => {
-      if (tracePanel) {
-        scrollController.preserveAnchor(() => {
-          tracePanel.remove();
-          tracePanel = null;
-          traceBtn.classList.remove('open');
-        });
-        minimap.scheduleRefresh();
-        return;
-      }
-      tracePanel = document.createElement('pre');
-      tracePanel.className = 'trace-panel';
-      const ps = diag.promptSummary;
-      const t = diag.timing;
-      const ms = (value) => (value == null ? '—' : value + 'ms');
-      const effPerm = diag.effectivePermissionMode || diag.permissionMode || 'n/a';
-      const cfgPerm = diag.configuredPermissionMode;
-      const permLabel =
-        cfgPerm && cfgPerm !== effPerm
-          ? `${effPerm} (room: ${cfgPerm} · 只读参谋)`
-          : diag.hasWriteLease
-            ? `${effPerm} [工作区写锁]`
-            : diag.writeScope === 'room'
-              ? `${effPerm} [${diag.attribution === 'shared' ? '并行共享·不可回滚' : diag.attribution === 'unknown' ? '归属未知·不可回滚' : '本室可写'}]`
-              : effPerm;
-      const lines = [
-        `CMD   : ${diag.command} ${(diag.args || []).join(' ')}`,
-        `PERM  : ${permLabel} | EXIT: ${diag.exitCode ?? 'n/a'} | ${typeof diag.ttftMs === 'number' ? `TTFT: ${diag.ttftMs}ms | ` : ''}TIME: ${diag.durationMs}ms`,
-        ...(t
-          ? [
-              `耗时  : 排队 ${ms(t.queueMs)} · 执行 ${ms(diag.durationMs)} · 合计 ${ms(t.totalMs)} · 调用 ${t.attempts} 次`,
-              `进程  : 首次启动 ${ms(t.spawnMs)} · 首事件 ${ms(t.firstEventMs)} · 首次活动 ${ms(t.firstActivityMs)}`,
-              `进度  : 首工具 ${ms(t.firstToolMs)} · 首正文 ${ms(t.firstTextMs)} · 最长无活动 ${ms(t.longestGapMs)}`,
-              `工具  : ${t.toolCount} 次 · 已配对 ${t.timedTools} 次 · 已知区间去重耗时 ${ms(t.toolWallMs)}`,
-              ...(t.tools || []).map(g => `  ${g.name} × ${g.calls} · ${g.timed ? `已配对 ${g.timed} 次，累计 ${ms(g.sumMs)}` : '无结束时间'}`),
-            ]
-          : []),
-        ...(ps
-          ? [
-              `PROMPT: ${ps.scenario} | mode=${ps.contextMode} | session=${ps.sessionState}${ps.sessionIdPreview ? ` (${ps.sessionIdPreview})` : ''}${ps.staticAction ? ` | static=${ps.staticAction}${ps.staticReason ? `(${ps.staticReason})` : ''}` : ''}`,
-              `WINDOW: ${ps.promptChars}/${ps.budgetChars} chars | msgs=${ps.includedMessages}/${ps.candidateMessages} (total ${ps.totalMessages}, drop ${ps.droppedMessages}, trunc ${ps.truncatedMessages}) | brief=${ps.hasPinnedBrief ? `yes(${ps.pinnedBriefChars ?? '?'})` : 'no'}${typeof ps.savedChars === 'number' ? ` | saved=${ps.savedChars}` : ''}${ps.attemptCount && ps.attemptCount > 1 ? ` | attempts=${ps.attemptCount} total=${ps.totalPromptChars}` : ''}`,
-            ]
-          : []),
-        ...(!t?.tools?.length && diag.toolsUsed?.length ? [`TOOLS : ${diag.toolsUsed.join(', ')}`] : []),
-        ...(msg.meta?.process?.steps || [])
-          .filter((s) => s.offsetMs != null)
-          .map((s) => `  +${ms(s.offsetMs)}  ${s.name}`),
-        ...(diag.stderr ? [`STDERR:\n${diag.stderr}`] : []),
-      ];
-      tracePanel.textContent = lines.join('\n');
-      scrollController.preserveAnchor(() => {
-        card.appendChild(tracePanel);
-        traceBtn.classList.add('open');
-      });
-      minimap.scheduleRefresh();
     });
   }
 
@@ -1125,8 +1013,10 @@ export function appendMessageCard(msg, scroll = true) {
     });
   });
 
+  decorateDiscussionCard(card, msg, isMessageMilestone(msg));
   el.timeline.appendChild(card);
   if (scroll) {
+    syncDiscussion();
     scrollController.onContentAppended({
       isMessage: true,
       senderId: msg.senderId,
@@ -1188,6 +1078,7 @@ export function appendVoteCard(result) {
 
 export function renderTimelineFull() {
   resetMessageTools();
+  syncDiscussion();
   resetFilePreview();
   el.timeline.innerHTML = '';
   state.renderedMessageIds.clear();
@@ -1200,6 +1091,7 @@ export function renderTimelineFull() {
   for (const msg of state.messages) {
     appendMessageCard(msg, false);
   }
+  syncDiscussion();
   minimap.scheduleRefresh();
 }
 
@@ -1261,9 +1153,9 @@ export function markInboxDeliveredOnCard(seqs, agentName, deliveryState = 'hook_
 }
 
 function triggerWhisperForTurn(turn) {
-  const handle = resolveAgentHandle(turn.agentId);
-  hooks.setComposerMode('free');
-  hooks.insertIntoComposer(handle, { focus: true });
+  const agent = getRoomAgents().find(a => a.id === turn.agentId);
+  if (!agent || !turn.turnId) return toast('回合信息尚未同步');
+  prepareDirectedQuote({ kind: 'note', senderName: agent.name, excerpt: '仅投递给当前运行中的任务' }, agent, turn.turnId);
 }
 
 function getIdleEnabledAgents() {
@@ -1305,6 +1197,8 @@ function createLiveCardDom(turn) {
   const color = visual.color;
   const card = document.createElement('div');
   card.className = 'live-card';
+  card.dataset.passAgent = turn.agentId;
+  card.dataset.passTurn = turn.turnId;
   card.style.setProperty('--node-color', color);
   const subtitle = [turn.phase, turn.fromName ? `← ${turn.fromName}` : ''].filter(Boolean).join(' · ');
 
@@ -1376,6 +1270,8 @@ function renderLiveCompactBar() {
     const visual = resolveAgentVisual(turn.agentId, { senderName: turn.agentName });
     const chip = document.createElement('div');
     chip.className = 'live-compact-chip';
+    chip.dataset.passAgent = turn.agentId;
+    chip.dataset.passTurn = turn.turnId;
     chip.style.setProperty('--node-color', visual.color);
     const toolLabel = turn.tool ? ` · ${turn.tool}` : '';
     chip.innerHTML = `
@@ -1959,6 +1855,9 @@ export function toggleTimelineSearch(forceOpen) {
 
 export function bindTimelineEvents() {
   bindMessageTools();
+  bindReceiptQuote(quote => {
+    if (hooks.setComposerQuote(quote)) hooks.setComposerMode('free');
+  });
   el.btnTimelineSearch?.addEventListener('click', () => toggleTimelineSearch());
   el.btnSearchClose?.addEventListener('click', () => toggleTimelineSearch(false));
 

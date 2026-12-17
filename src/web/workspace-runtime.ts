@@ -1087,6 +1087,7 @@ export class WorkspaceRuntime {
       workspaces: extra.workspaces,
       sessionId: room.sessionId,
       sessionTitle: room.getTitle(),
+      forkedFrom: room.forkedFrom,
       ...(sessionCwdMismatch ? { sessionCwdMismatch: true, sessionOriginCwd: sessionMetaCwd } : {}),
       cwd: roomCwd,
       isBusy: this.busy(room),

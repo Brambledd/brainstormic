@@ -101,10 +101,19 @@ await withFixture('workspaces', async ({ shotsDir, root: tmpRoot, waitForSignal,
           search.clientWidth >= search.placeholder.length * parseFloat(getComputedStyle(search).fontSize);
       });
       assert.ok(fits, 'New room and session search text need horizontal and vertical clearance');
+      const footer = await page.locator('.rail-footer').evaluate(node => {
+        const tools = [...node.querySelectorAll('.rail-tools button')].map(b => b.getBoundingClientRect());
+        return {
+          height: node.getBoundingClientRect().height,
+          sameRow: tools.length === 3 && tools.every(b => b.top === tools[0].top && b.height >= 40),
+          fits: node.scrollWidth <= node.clientWidth && node.querySelector('#cwd-display').clientWidth > 0,
+        };
+      });
+      assert.ok(footer.sameRow && footer.fits && footer.height <= 112, 'Compact rail footer should fit in two rows');
     };
     await verifyRail();
     if (await page.locator('#btn-toggle-right[aria-expanded="false"]').count()) await page.locator('#btn-toggle-right').click();
-    await page.locator('#tab-memory').click();
+    await page.locator('[aria-controls="panel-memory"]').click();
     await page.locator('#btn-edit-memory').click();
     await page.locator('#memory-textarea').fill('Alpha 独有的记忆草稿');
     await page.locator('#msg-input').fill('/vote');
@@ -297,11 +306,12 @@ await withFixture('workspaces', async ({ shotsDir, root: tmpRoot, waitForSignal,
     await release('serial');
     await page.locator('#live-bay').waitFor({ state: 'hidden' });
 
-    // Switch alpha to shared via Rules tab and run two rooms in alpha concurrently
+    // Switch alpha to shared via discussion panel and run two rooms in alpha concurrently
     if (await page.locator('#btn-toggle-right[aria-expanded="false"]').count()) {
       await page.locator('#btn-toggle-right').click();
     }
-    await page.locator('#tab-rules').click();
+    if (await page.locator('#inspector-back').isVisible()) await page.locator('#inspector-back').click();
+    await page.locator('[aria-controls="panel-concurrency"]').click();
     if (await page.locator('#cfg-concurrency').inputValue() !== 'shared') {
       page.once('dialog', d => d.dismiss());
       await page.locator('#cfg-concurrency').selectOption('shared');

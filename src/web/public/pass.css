@@ -1,0 +1,56 @@
+.pass-handle {
+  touch-action: none;
+  user-select: none;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  font: 17px/1.2 system-ui;
+  cursor: grab;
+}
+.pass-handle:hover, .pass-handle:focus-visible { background: var(--bg-input); color: var(--accent-ink); }
+.passing, .passing * { cursor: grabbing !important; user-select: none; }
+.pass-ready { outline: 1px dashed var(--text-muted) !important; outline-offset: -2px; }
+.pass-over { outline: 2px solid var(--accent-ink) !important; background: var(--accent-ink-soft) !important; }
+.pass-ghost, .pass-rail, #pass-picker, #pass-conflict {
+  border: 1px solid var(--border-dim);
+  background: #fff;
+  color: var(--text-primary);
+  border-radius: 14px;
+  padding: 14px;
+  box-shadow: 0 10px 32px #23262b21;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.pass-ghost, .pass-rail { position: fixed; z-index: 2000; }
+.pass-ghost { pointer-events: none; padding: 8px 12px; max-width: min(330px, 80vw); }
+.pass-rail { left: 8px; top: 10vh; width: min(260px, 48vw); max-height: 78vh; overflow: auto; }
+#pass-picker, #pass-conflict { width: min(390px, 92vw); max-height: 78dvh; margin: auto; }
+#pass-picker::backdrop, #pass-conflict::backdrop { background: #23262b30; }
+#pass-picker header { display: flex; justify-content: space-between; align-items: center; }
+#pass-picker header button { font-size: 20px; padding: 4px 10px; }
+#pass-picker input { width: 100%; border: 1px solid var(--border-dim); border-radius: 8px; padding: 9px; margin: 8px 0; }
+.pass-list { display: grid; gap: 5px; margin-top: 6px; }
+.pass-list > button, .pass-rail > div, #pass-picker header button, #quote-actions button, .mail-receipts button {
+  cursor: pointer;
+  background: transparent;
+  color: var(--accent-ink);
+  border: 0;
+  border-radius: 7px;
+  text-align: left;
+  padding: 9px;
+}
+.pass-list button:hover, #pass-picker header button:hover, #quote-actions button:hover, .mail-receipts button:hover {
+  background: var(--bg-input);
+}
+#quote-actions { display: flex; flex-wrap: wrap; gap: 3px; }
+#quote-actions button, .mail-receipts button { font-size: 12px; padding: 4px 6px; margin-top: 4px; }
+.mail-receipts { margin-top: 6px; font-size: 12px; color: var(--text-secondary); }
+.mail-receipts summary { cursor: pointer; color: var(--accent-ink); }
+.mail-receipts small { display: block; margin-top: 9px; font-size: 12px; }
+.mail-receipts p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20em; overflow: auto; }
+@media (hover: none) {
+  .pass-handle { min-height: 40px; min-width: 36px; }
+  .pass-list button { min-height: 42px; }
+}

@@ -109,6 +109,10 @@ export interface BrainstormConfig {
 export type MessageRole = 'user' | 'agent' | 'system';
 
 export interface MessageQuote {
+  readonly messageId?: string;
+  readonly kind?: 'full' | 'selection' | 'receipt' | 'abstraction';
+  readonly sourceIds?: readonly string[];
+  readonly truncated?: boolean;
   readonly seq?: number;
   readonly senderId?: string;
   readonly senderName?: string;

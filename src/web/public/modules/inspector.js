@@ -102,6 +102,7 @@ const activityLabels = {
 function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspace = true, isActive = false } = {}) {
   const isRenaming = isCurrentWorkspace && state.renamingSessionId === s.id;
   const item = document.createElement('div');
+  if (isCurrentWorkspace && workspaceId === state.workspaceId && !isRenaming) item.dataset.passRoom = s.id;
   item.className = `session-item ${isActive ? 'active' : ''}`;
 
   const activity =
@@ -324,29 +325,24 @@ export function renderNodesAndInspector() {
   const agents = getRoomAgents();
   el.agentCount.textContent = String(allAgents.length);
   el.doctorResults.replaceChildren();
-  if (!el.presetsPopulated && state.presets?.length) {
-    for (const preset of state.presets) el.cfgPreset.add(new Option(preset.name, preset.id));
-    el.presetsPopulated = true;
-  }
   el.cfgFallback.value = state.config.fallbackTarget;
-  if (el.cfgConcurrency) {
-    el.cfgConcurrency.value = state.workspaceConcurrency || state.config.workspaceConcurrency || 'shared';
-  }
-  if (el.concurrencyLegacyHint) {
-    const showLegacyHint =
-      !state.workspaceConcurrencyExplicit &&
-      (state.workspaceConcurrency || state.config.workspaceConcurrency) === 'serial';
-    el.concurrencyLegacyHint.classList.toggle('hidden', !showLegacyHint);
-  }
-  if (!el.cfgHops.matches(':active')) {
-    el.cfgHops.value = String(state.config.maxAutoHops);
-    el.cfgHopsVal.textContent = el.cfgHops.value;
-  }
+  el.cfgConcurrency.value = state.workspaceConcurrency || state.config.workspaceConcurrency || 'serial';
+  const shared = el.cfgConcurrency.value === 'shared';
+  document.getElementById('concurrency-summary').textContent = shared ? '共享并行' : '串行保护';
+  document.getElementById('concurrency-risk').hidden = !shared;
+  renderHops();
+  const checks = document.getElementById('checks-summary');
+  const reports = agents.map(agent => state.doctorById.get(agent.id)).filter(Boolean);
+  const failed = reports.filter(report => !report.ok).length;
+  checks.classList.toggle('error', failed > 0);
+  checks.textContent = !agents.length ? '暂无成员'
+    : failed ? failed + ' 位成员异常'
+    : reports.length < agents.length ? (agents.length - reports.length) + ' 位未检查'
+    : agents.length + ' 位成员可用';
   const memberOffset = el.nodePills.scrollLeft;
   const members = document.createDocumentFragment();
   const synth = el.rtSynth.value;
   el.rtSynth.innerHTML = '';
-  if (el.inspAgentRoles) el.inspAgentRoles.innerHTML = '';
 
   for (const agent of agents) {
     const visual = resolveAgentVisual(agent.id);
@@ -395,100 +391,86 @@ export function renderNodesAndInspector() {
     opt.textContent = `综合: ${agent.name}`;
     el.rtSynth.appendChild(opt);
 
-    if (el.inspAgentRoles) {
-      const row = document.createElement('div');
-      row.className = 'insp-role-row';
-      row.dataset.agentId = agent.id;
-      row.style.setProperty('--node-color', color);
-      row.innerHTML = `<button type="button" class="role-edit">
-        <span class="role-name"><strong>${escapeAttr(agent.name)}</strong><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg></span>
-        <span class="role-description">${escapeAttr(agent.role || '未填写角色描述')}</span></button>`;
-      const edit = row.querySelector('.role-edit');
-      edit.title = agent.role || '编辑角色';
-      edit.setAttribute('aria-label', '编辑角色 · ' + agent.name);
-      edit.addEventListener('click', () => void hooks.openNodeStudio(agent.id, true));
-      el.inspAgentRoles.appendChild(row);
-
-      const check = document.createElement('div');
-      check.className = 'doctor-row';
-      const status = !doctor ? '未检查' : doctor.ok ? '可用' : '异常';
-      const detail = doctor && !doctor.ok ? doctor.error || doctor.detail : '';
-      const codexCaps = doctor?.codexCapabilities;
-      const agyCaps = doctor?.agyCapabilities;
-      const showTrustGuide = codexCaps?.hookStatus === 'untrusted' && codexCaps?.projectTrustState !== 'untrusted';
-      const needCodexHookInstall =
-        agent.adapter === 'codex' &&
-        codexCaps?.cliAvailable &&
-        (codexCaps.hookStatus === 'not-configured' ||
-          (codexCaps.hookStatus === 'configured' && codexCaps.hasBrainstormicHook === false));
-      const needAgyHookInstall =
-        agent.adapter === 'agy' &&
-        agyCaps?.cliAvailable &&
-        (agyCaps.hookStatus === 'not-configured' ||
-          (agyCaps.hookStatus === 'configured' && (!agyCaps.hasBrainstormicHook || !agyCaps.hasPreToolUse)));
-      const showAgyDisabledHint = agent.adapter === 'agy' && agyCaps?.hookStatus === 'disabled';
-
-      let hookHintHtml = '';
-      if (needCodexHookInstall) {
-        hookHintHtml = `<div class="insp-trust-hint"><span>${codexCaps.hookStatus === 'not-configured' ? '未配置步间 Hook · 收尾接力' : '未包含 Brainstormic 信箱脚本'}</span><button type="button" class="insp-trust-btn insp-hook-install-btn">一键配置 Hook</button></div>`;
-      } else if (needAgyHookInstall) {
-        hookHintHtml = `<div class="insp-trust-hint"><span>${agyCaps.hookStatus === 'not-configured' ? '未配置步间 Hook · 收尾接力' : 'AGY Hook 需更新以启用紧急拦截'}</span><button type="button" class="insp-trust-btn insp-hook-install-btn">一键配置 Hook</button></div>`;
-      } else if (showAgyDisabledHint) {
-        hookHintHtml = `<div class="insp-trust-hint"><span>全局插件 brainstormic-inbox 已禁用</span><button type="button" class="insp-trust-btn insp-agy-enable-btn" title="复制启用命令到剪贴板">复制启用命令</button></div>`;
-      } else if (showTrustGuide) {
-        hookHintHtml = `<div class="insp-trust-hint"><span>已改为回合结束后接力</span><button type="button" class="insp-trust-btn insp-codex-trust-btn" title="复制一次性授权命令到剪贴板">复制授权命令</button></div>`;
-      }
-
-      check.innerHTML = `<div><span>${escapeAttr(agent.name)}</span><span class="health ${doctor && !doctor.ok ? 'error' : ''}">${status}</span></div>
-        ${detail ? `<p class="insp-help">${escapeAttr(detail)}</p>` : ''}${hookHintHtml}`;
-      el.doctorResults.appendChild(check);
-      check.querySelector('.insp-codex-trust-btn')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const cmd = `codex exec --trust --skip-git-repo-check "ok"`;
-        void copyToClipboard(cmd, '已复制授权命令，请在当前工作区终端运行一次后点「重新检查」刷新');
-      });
-      check.querySelector('.insp-agy-enable-btn')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        void copyToClipboard('agy plugin enable brainstormic-inbox', '已复制启用命令，请在终端运行后点「重新检查」刷新');
-      });
-      check.querySelector('.insp-hook-install-btn')?.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const btn = e.currentTarget;
-        btn.disabled = true;
-        try {
-          const data = await apiFetch('/api/hooks/install', {
-            method: 'POST',
-            body: JSON.stringify({ agentId: agent.id }),
-          });
-          if (Array.isArray(data.reports)) {
-            for (const r of data.reports) {
-              if (r?.agent?.id && r?.health) state.doctorById.set(r.agent.id, r.health);
-            }
-            renderNodesAndInspector();
-          } else {
-            void runDoctorCheck(true);
-          }
-          if (data.result?.warning) toast(data.result.warning, 'info');
-          else toast(data.result?.message || '已配置步间实时插话 Hook');
-        } catch (err) {
-          btn.disabled = false;
-          toast(err.message, 'error');
-        }
-      });
-    }
+    appendDoctorRow(agent, doctor);
   }
   if (synth && agents.some(a => a.id === synth)) el.rtSynth.value = synth;
   if (!agents.length) {
     el.doctorResults.textContent = allAgents.length
       ? '当前讨论室未加入成员，点击输入框「编辑智能体」勾选后可查看。'
       : '添加智能体后可检查连接。';
-    el.inspAgentRoles.textContent = allAgents.length
-      ? '当前讨论室未加入成员，可在输入框旁「编辑智能体」选择加入。'
-      : '从左下角「智能体管理」添加智能体开始。';
   }
   el.nodePills.replaceChildren(members);
   el.nodePills.scrollLeft = memberOffset;
   updateMemberEdges();
+}
+
+function appendDoctorRow(agent, doctor) {
+  const check = document.createElement('div');
+  check.className = 'doctor-row';
+  const status = !doctor ? '未检查' : doctor.ok ? '可用' : '异常';
+  const detail = doctor && !doctor.ok ? doctor.error || doctor.detail : '';
+  const codexCaps = doctor?.codexCapabilities;
+  const agyCaps = doctor?.agyCapabilities;
+  const showTrustGuide = codexCaps?.hookStatus === 'untrusted' && codexCaps?.projectTrustState !== 'untrusted';
+  const needCodexHookInstall =
+    agent.adapter === 'codex' &&
+    codexCaps?.cliAvailable &&
+    (codexCaps.hookStatus === 'not-configured' ||
+      (codexCaps.hookStatus === 'configured' && codexCaps.hasBrainstormicHook === false));
+  const needAgyHookInstall =
+    agent.adapter === 'agy' &&
+    agyCaps?.cliAvailable &&
+    (agyCaps.hookStatus === 'not-configured' ||
+      (agyCaps.hookStatus === 'configured' && (!agyCaps.hasBrainstormicHook || !agyCaps.hasPreToolUse)));
+  const showAgyDisabledHint = agent.adapter === 'agy' && agyCaps?.hookStatus === 'disabled';
+
+  let hookHintHtml = '';
+  if (needCodexHookInstall) {
+    hookHintHtml = `<div class="insp-trust-hint"><span>${codexCaps.hookStatus === 'not-configured' ? '未配置步间 Hook · 收尾接力' : '未包含 Brainstormic 信箱脚本'}</span><button type="button" class="insp-trust-btn insp-hook-install-btn">一键配置 Hook</button></div>`;
+  } else if (needAgyHookInstall) {
+    hookHintHtml = `<div class="insp-trust-hint"><span>${agyCaps.hookStatus === 'not-configured' ? '未配置步间 Hook · 收尾接力' : 'AGY Hook 需更新以启用紧急拦截'}</span><button type="button" class="insp-trust-btn insp-hook-install-btn">一键配置 Hook</button></div>`;
+  } else if (showAgyDisabledHint) {
+    hookHintHtml = `<div class="insp-trust-hint"><span>全局插件 brainstormic-inbox 已禁用</span><button type="button" class="insp-trust-btn insp-agy-enable-btn" title="复制启用命令到剪贴板">复制启用命令</button></div>`;
+  } else if (showTrustGuide) {
+    hookHintHtml = `<div class="insp-trust-hint"><span>已改为回合结束后接力</span><button type="button" class="insp-trust-btn insp-codex-trust-btn" title="复制一次性授权命令到剪贴板">复制授权命令</button></div>`;
+  }
+
+  check.innerHTML = `<div><span>${escapeAttr(agent.name)}</span><span class="health ${doctor && !doctor.ok ? 'error' : ''}">${status}</span></div>
+    ${detail ? `<p class="insp-help">${escapeAttr(detail)}</p>` : ''}${hookHintHtml}`;
+  el.doctorResults.appendChild(check);
+  check.querySelector('.insp-codex-trust-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const cmd = `codex exec --trust --skip-git-repo-check "ok"`;
+    void copyToClipboard(cmd, '已复制授权命令，请在当前工作区终端运行一次后点「重新检查」刷新');
+  });
+  check.querySelector('.insp-agy-enable-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    void copyToClipboard('agy plugin enable brainstormic-inbox', '已复制启用命令，请在终端运行后点「重新检查」刷新');
+  });
+  check.querySelector('.insp-hook-install-btn')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const data = await apiFetch('/api/hooks/install', {
+        method: 'POST',
+        body: JSON.stringify({ agentId: agent.id }),
+      });
+      if (Array.isArray(data.reports)) {
+        for (const r of data.reports) {
+          if (r?.agent?.id && r?.health) state.doctorById.set(r.agent.id, r.health);
+        }
+        renderNodesAndInspector();
+      } else {
+        void runDoctorCheck(true);
+      }
+      if (data.result?.warning) toast(data.result.warning, 'info');
+      else toast(data.result?.message || '已配置步间实时插话 Hook');
+    } catch (err) {
+      btn.disabled = false;
+      toast(err.message, 'error');
+    }
+  });
 }
 
 export function renderDecisionLedger() {
@@ -534,6 +516,7 @@ const memoryDrafts = new Map();
 export function renderProjectMemory() {
   if (!el.inspMemory) return;
   const pm = state.projectMemory || { content: '', enabled: true, truncated: false };
+  document.getElementById('memory-summary').textContent = pm.enabled === false ? '项目记忆已关闭' : '项目记忆已开启';
   const draft = state.sessionId && memoryDrafts.get(state.workspaceId);
   const changed = draft && (draft.baseContent !== pm.content || draft.baseUpdatedAt !== (pm.updatedAt ?? null) || pm.truncated);
   const notice = document.getElementById('memory-conflict');
@@ -582,8 +565,9 @@ export function renderVerifiers() {
   }
 
   if (!el.inspVerifiers) return;
+  document.getElementById('insp-verifier-sec').hidden = !verifiers.length;
   if (verifiers.length === 0) {
-    el.inspVerifiers.innerHTML = '<div class="log-empty">当前项目没有可运行的验证命令。</div>';
+    el.inspVerifiers.replaceChildren();
     return;
   }
   const busy = state.isBusy || state.activeTurns.size > 0;
@@ -633,40 +617,76 @@ export async function runDoctorCheck(silent = false) {
   }
 }
 
-export function openRolePresets() {
-  setInspectorOpen(true);
-  document.getElementById('tab-rules').click();
-  el.cfgPreset.focus();
+function showInspectorPage(id = 'panel-rules', focus = true) {
+  const home = document.getElementById('panel-rules');
+  const back = document.getElementById('inspector-back');
+  const current = document.querySelector('.insp-pane:not([hidden])');
+  const next = document.getElementById(id);
+  const trigger = home.querySelector('[aria-controls="' + current.id + '"]');
+  if (current !== next) {
+    current.hidden = true;
+    next.hidden = false;
+  }
+  back.hidden = next === home;
+  document.getElementById('inspector-title').textContent = next.getAttribute('aria-label') || '讨论面板';
+  if (focus) (next === home ? trigger || home.querySelector('button') : back).focus();
 }
 
-function bindInspectorTabs() {
-  const tabs = [...document.querySelectorAll('.inspector-tabs [role="tab"]')];
-  function select(tab) {
-    for (const item of tabs) {
-      const active = item === tab;
-      item.tabIndex = active ? 0 : -1;
-      item.setAttribute('aria-selected', String(active));
-      document.getElementById(item.getAttribute('aria-controls')).hidden = !active;
-    }
-    tab.focus();
+function bindInspectorNavigation() {
+  const back = document.getElementById('inspector-back');
+  for (const row of document.querySelectorAll('#panel-rules [aria-controls]')) {
+    row.addEventListener('click', () => showInspectorPage(row.getAttribute('aria-controls')));
   }
-  tabs.forEach((tab, i) => {
-    tab.addEventListener('click', () => select(tab));
-    tab.addEventListener('keydown', event => {
-      const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[event.key];
-      if (next === undefined) return;
-      event.preventDefault();
-      select(tabs[(next + tabs.length) % tabs.length]);
-    });
+  back.addEventListener('click', () => {
+    if (!document.getElementById('panel-files').hidden && !document.getElementById('file-reader').hidden) {
+      document.getElementById('file-back').click();
+    }
+    showInspectorPage();
   });
-
   document.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || event.isComposing || el.gitDialog?.open || state.studioOpen || state.activePopover ||
-        state.tokenPopoverOpen || state.searchOpen || state.rightPanelMode !== 'inspector') return;
+    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || el.gitDialog?.open ||
+        state.studioOpen || state.activePopover || state.tokenPopoverOpen || state.searchOpen ||
+        state.rightPanelMode !== 'inspector') return;
     if (document.getElementById('inspector-rail').contains(event.target) || window.innerWidth <= 960) {
-      el.btnCloseInspector.click();
+      const reading = !document.getElementById('panel-files').hidden && !document.getElementById('file-reader').hidden;
+      if (back.hidden || reading) el.btnCloseInspector.click();
+      else back.click();
     }
   });
+}
+
+// Keep rapid clicks responsive while sending at most one update at a time per workspace.
+const pendingHops = new Map();
+
+function renderHops() {
+  const count = pendingHops.get(state.workspaceId)?.target ?? state.config.maxAutoHops;
+  el.cfgHopsVal.textContent = count ? count + ' 次' : '关闭';
+  document.getElementById('hops-less').disabled = count <= 0;
+  document.getElementById('hops-more').disabled = count >= 20;
+}
+
+async function changeHops(delta) {
+  const workspace = state.workspaceId;
+  const pending = pendingHops.get(workspace);
+  const update = pending || { target: state.config.maxAutoHops };
+  update.target = Math.max(0, Math.min(20, update.target + delta));
+  pendingHops.set(workspace, update);
+  renderHops();
+  if (pending) return;
+  try {
+    while (workspace === state.workspaceId) {
+      const maxAutoHops = update.target;
+      await apiFetch('/api/config', { method: 'PATCH', body: JSON.stringify({ maxAutoHops }) });
+      if (workspace !== state.workspaceId) break;
+      state.config.maxAutoHops = maxAutoHops;
+      if (maxAutoHops === update.target) break;
+    }
+  } catch (err) {
+    if (workspace === state.workspaceId) toast(err.message, 'error');
+  } finally {
+    pendingHops.delete(workspace);
+    if (workspace === state.workspaceId) renderHops();
+  }
 }
 
 export function clearTelemetry() {
@@ -674,10 +694,10 @@ export function clearTelemetry() {
 }
 
 export function bindInspectorEvents() {
-  bindInspectorTabs();
+  bindInspectorNavigation();
   bindFilePreview(() => {
     setInspectorOpen(true);
-    document.getElementById('tab-files').click();
+    showInspectorPage('panel-files', false);
   });
   el.nodePills.addEventListener('wheel', scrollMembers, { passive: false });
   el.nodePills.addEventListener('scroll', updateMemberEdges);
@@ -706,18 +726,13 @@ export function bindInspectorEvents() {
     minimap.scheduleRefresh();
   });
 
-  el.inspAgentRoles?.addEventListener('mouseover', (e) => {
-    const row = e.target.closest('.insp-role-row[data-agent-id]');
-    minimap.setHighlightedAgent(row ? row.dataset.agentId : null);
-  });
-  el.inspAgentRoles?.addEventListener('mouseleave', () => {
-    minimap.setHighlightedAgent(null);
-  });
-
   el.btnToggleRight?.addEventListener('click', () => {
     const currentlyInspector = state.rightPanelMode === 'inspector';
     setRightPanelMode(currentlyInspector ? 'closed' : 'inspector');
-    if (!currentlyInspector) document.querySelector('.inspector-tabs [aria-selected="true"]').focus({ preventScroll: true });
+    if (!currentlyInspector) {
+      if (!document.getElementById('file-reader').hidden) document.getElementById('file-back').click();
+      showInspectorPage();
+    }
   });
   el.btnCloseInspector.addEventListener('click', () => {
     el.btnToggleRight.focus({ preventScroll: true });
@@ -1075,32 +1090,6 @@ export function bindInspectorEvents() {
     renderSessionList();
   });
 
-  function resetPreset() {
-    el.cfgPreset.value = '';
-    if (el.presetPreview.contains(document.activeElement)) el.cfgPreset.focus();
-    el.presetPreview.classList.add('hidden');
-  }
-  el.cfgPreset.addEventListener('change', () => {
-    const preset = state.presets.find(p => p.id === el.cfgPreset.value);
-    el.presetPreview.classList.toggle('hidden', !preset);
-    el.presetDescription.textContent = preset?.description || '';
-  });
-  el.btnCancelPreset.addEventListener('click', resetPreset);
-  el.btnApplyPreset.addEventListener('click', async () => {
-    const presetId = el.cfgPreset.value;
-    if (!presetId) return;
-    el.btnApplyPreset.disabled = true;
-    el.cfgPreset.disabled = el.btnCancelPreset.disabled = true;
-    try {
-      await apiFetch('/api/config', { method: 'PATCH', body: JSON.stringify({ presetId }) });
-      resetPreset();
-    } catch (err) {
-      toast(err.message, 'error');
-    } finally {
-      el.cfgPreset.disabled = el.btnCancelPreset.disabled = el.btnApplyPreset.disabled = false;
-    }
-  });
-
   el.cfgFallback.addEventListener('change', async () => {
     try {
       await apiFetch('/api/config', {
@@ -1129,13 +1118,8 @@ export function bindInspectorEvents() {
       });
       if (workspace !== state.workspaceId) return;
       state.workspaceConcurrency = nextMode;
-      state.workspaceConcurrencyExplicit = true;
       renderNodesAndInspector();
-      toast(
-        nextMode === 'shared'
-          ? '已开启共享并行：不同讨论室可同时写入同一目录（重叠回合将禁用单独回滚）'
-          : '已切换为串行保护：同一目录同时只允许 1 个讨论室可写',
-      );
+      toast(nextMode === 'shared' ? '已开启共享并行' : '已开启串行保护');
     } catch (err) {
       if (workspace === state.workspaceId && el.cfgConcurrency) el.cfgConcurrency.value = prevMode;
       toast(err.message, 'error');
@@ -1147,26 +1131,8 @@ export function bindInspectorEvents() {
     void applyWorkspaceConcurrency(el.cfgConcurrency.value);
   });
 
-  el.btnEnableSharedRules?.addEventListener('click', () => {
-    void applyWorkspaceConcurrency('shared');
-  });
-
-  el.cfgHops.addEventListener('input', () => {
-    el.cfgHopsVal.textContent = el.cfgHops.value;
-  });
-  el.cfgHops.addEventListener('change', async () => {
-    try {
-      await apiFetch('/api/config', {
-        method: 'PATCH',
-        body: JSON.stringify({ maxAutoHops: Number(el.cfgHops.value) }),
-      });
-      toast('已保存接力次数');
-    } catch (err) {
-      el.cfgHops.value = String(state.config.maxAutoHops);
-      el.cfgHopsVal.textContent = el.cfgHops.value;
-      toast(err.message, 'error');
-    }
-  });
+  document.getElementById('hops-less').addEventListener('click', () => void changeHops(-1));
+  document.getElementById('hops-more').addEventListener('click', () => void changeHops(1));
 
   el.btnDoctor.addEventListener('click', () => void runDoctorCheck(false));
   el.btnExport.addEventListener('click', () => {

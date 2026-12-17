@@ -540,7 +540,7 @@ describe('Brainstormic Web Server (HTTP + SSE)', () => {
       },
     });
     const adapters = new Map<AdapterKind, AgentAdapter>([
-      ['claude', makeSpyAdapter('claude', 'Claude 收到引用')],
+      ['claude', makeSpyAdapter('claude', 'Claude 收到引用' + '长'.repeat(480) + '末尾证据')],
       ['codex', makeSpyAdapter('codex', 'Codex 不应被引用中的 @all 唤醒')],
     ]);
 
@@ -568,7 +568,7 @@ describe('Brainstormic Web Server (HTTP + SSE)', () => {
       });
       expect(res.status).toBe(202);
 
-      let snap: { isBusy: boolean; messages: Array<{ role: string; senderId: string; meta?: { quote?: { excerpt: string } } }> } | null = null;
+      let snap: { isBusy: boolean; messages: Array<{ id: string; role: string; senderId: string; meta?: { quote?: { excerpt: string } } }> } | null = null;
       for (let i = 0; i < 30; i += 1) {
         const cur = (await (await fetch(`${handle.url}/api/state`)).json()) as NonNullable<typeof snap>;
         if (!cur.isBusy && cur.messages.some((m) => m.senderId === 'claude')) {
@@ -582,6 +582,30 @@ describe('Brainstormic Web Server (HTTP + SSE)', () => {
       expect(snap!.messages.some((m) => m.senderId === 'codex')).toBe(false);
       expect(seenPrompts.get('claude')).toContain('这句话里包含误导性点名');
       expect(snap!.messages.find((m) => m.role === 'user')?.meta?.quote?.excerpt).toContain('@all');
+      const messageId = snap!.messages.find(m => m.role === 'agent')!.id;
+      const submit = (ref: object, extra = {}) => fetch(handle.url + '/api/message', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '@claude 核对', expectedAgentId: 'claude', quote: ref, ...extra }),
+      });
+      const ref = { kind: 'full', messageId, senderName: '伪造姓名', excerpt: '伪造正文' };
+      expect((await submit({ ...ref, messageId: 'unavailable' })).status).toBe(409);
+      expect((await submit(ref, { expectedTurnId: 'stale' })).ok).toBe(false);
+      expect((await submit(ref, { text: '@claude @codex 多人' })).ok).toBe(false);
+      expect((await submit(ref, { clientRequestId: 'full' })).status).toBe(202);
+      expect((await submit(ref, { clientRequestId: 'full' })).status).toBe(202);
+      await expect.poll(() => seenPrompts.get('claude')).toContain('末尾证据');
+      expect(seenPrompts.get('claude')).not.toContain('伪造');
+      const latest = await (await fetch(handle.url + '/api/state')).json();
+      const sent = latest.messages.filter((m: { role: string }) => m.role === 'user');
+      expect(sent).toHaveLength(2);
+      expect(sent[1].meta.quote.excerpt.length).toBeGreaterThan(300);
+      expect(sent[1].meta.quote.senderName).not.toBe('伪造姓名');
+      const long = await submit({ kind: 'selection', messageId, excerpt: '开头' + '测'.repeat(25000) + '最后证据' });
+      expect(await long.json()).toMatchObject({ quoteTruncated: true });
+      await expect.poll(() => seenPrompts.get('claude')).toContain('最后证据');
+      expect(seenPrompts.get('claude')).toContain('中间内容已按预算省略');
+      expect(seenPrompts.get('claude')).toContain('开头');
+      expect(seenPrompts.get('claude')).toContain('@claude 核对');
     } finally {
       await handle.close();
       rmSync(tempDir, { recursive: true, force: true });

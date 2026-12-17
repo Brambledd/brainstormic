@@ -182,6 +182,11 @@ class TimelineMinimap {
     const next = agentId || null;
     if (this.highlightedAgentId === next) return;
     this.highlightedAgentId = next;
+    if (!this.lockedAgentId) {
+      for (const card of this.timelineEl?.querySelectorAll('.role-agent') || []) {
+        card.classList.toggle('tracked', !!next && card.dataset.senderId === next);
+      }
+    }
     this.draw();
   }
 
@@ -445,7 +450,7 @@ class TimelineMinimap {
 
     if (this.items.length === 0) return;
 
-    const focusId = this.highlightedAgentId;
+    const focusId = this.lockedAgentId || this.highlightedAgentId;
     const hasSearch = this.searchMatchSeqs.size > 0;
 
     for (const item of this.items) {

@@ -41,6 +41,7 @@ export function registerFileReferences(card, messageId) {
     dir.textContent = path.slice(0, slash + 1) || '工作区根目录';
     item.append(name, dir);
     entries.set(path, item);
+    byId('files-summary').textContent = entries.size + ' 个';
     byId('file-list').prepend(item);
     byId('files-empty').hidden = true;
   }
@@ -67,6 +68,7 @@ export function resetFilePreview() {
   clearHtmlPreview();
   clearReader();
   entries.clear();
+  byId('files-summary').textContent = '0 个';
   selected = null;
   byId('file-list').replaceChildren();
   byId('files-empty').hidden = false;

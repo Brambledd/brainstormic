@@ -559,6 +559,10 @@ export class BrainstormRoom {
     return this.meta.id;
   }
 
+  get forkedFrom() {
+    return this.meta.forkedFrom;
+  }
+
   get workspaceCwd(): string {
     return this.cwd;
   }
@@ -3361,7 +3365,13 @@ export class BrainstormRoom {
   }
 
   /** All capacity checks precede the first mutation, in the same JS tick. */
-  acceptUserMessage(text: string, options: { mode?: 'auto' | 'steer'; priority?: InboxPriority; quote?: MessageQuote } = {}) {
+  acceptUserMessage(text: string, options: {
+    expectedAgentId?: string;
+    expectedTurnId?: string;
+    mode?: 'auto' | 'steer';
+    priority?: InboxPriority;
+    quote?: MessageQuote;
+  } = {}) {
     const mode = options.mode ?? 'auto';
     this.assertFreePassAllowed('auto');
     const trimmed = text.trim();
@@ -3371,6 +3381,16 @@ export class BrainstormRoom {
       throw new TaskNotAcceptedError(`${resolved.missingNames.join('、')} 不在当前讨论室中，请先通过「编辑智能体」将其加入后再试。`);
     }
     const resolvedTargets = resolved.targets;
+    // Bind a directed draft to the displayed recipient and the observed turn, including idle.
+    if (options.expectedAgentId !== undefined || options.expectedTurnId !== undefined) {
+      const id = options.expectedAgentId;
+      if (!id || !resolved.hasExplicitTargets || resolvedTargets.length !== 1 || resolvedTargets[0]?.id !== id) {
+        throw new TaskNotAcceptedError('接收成员已变化，请检查点名或解除定向后重试。');
+      }
+      if (mode !== 'auto' || this.busyTurnByAgent.get(id) !== options.expectedTurnId) {
+        throw new TaskNotAcceptedError('原任务已结束或状态已变化，未发送。请核对后转为普通追问。');
+      }
+    }
     if (!trimmed || !resolvedTargets.length) {
       throw new TaskNotAcceptedError('消息为空或当前讨论室暂无可用成员。');
     }
@@ -3524,7 +3544,7 @@ export class BrainstormRoom {
 
     const deliveredInboxIds: string[] = [];
     const inboxContent = quote?.excerpt
-      ? `> [引用${quote.seq != null ? ` #${String(quote.seq).padStart(3, '0')}` : ''}${quote.senderName ? ` ${quote.senderName}` : ''}] ${quote.excerpt}\n\n${trimmed}`
+      ? `> [引用${quote.kind === 'selection' ? '·用户摘录' : ''}${quote.seq != null ? ` #${String(quote.seq).padStart(3, '0')}` : ''}${quote.senderName ? ` ${quote.senderName}` : ''}] ${quote.excerpt}\n\n${trimmed}`
       : trimmed;
     for (const target of busyTargets) {
       if (

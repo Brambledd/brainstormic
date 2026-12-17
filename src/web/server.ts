@@ -5,10 +5,12 @@ import { isIP } from 'node:net';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeAgentForClient } from '../core/config.js';
+import { resolveQuote } from './message-reference.js';
 import { loadProjectMemory, saveProjectMemory } from '../core/memory.js';
 import { TaskNotAcceptedError } from '../core/room.js';
 import { SessionStore } from '../core/store.js';
 import { WorkflowLibrary, WorkflowError, previewBranches } from '../core/workflow.js';
+import { workflowOutline } from '../core/workflow-outline.js';
 import { workflowPresets } from '../core/workflow-presets.js';
 import type {
   AdapterKind,
@@ -834,7 +836,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           throw new RequestError(409, '请刷新页面后从当前讨论室操作。');
         }
         if (method === 'GET') {
-          sendJson(res, 200, runtime.messenger.list(room));
+          sendJson(res, 200, parsedUrl.searchParams.get('receipts') === '1' ?
+            runtime.messenger.receipts(room) : runtime.messenger.list(room));
         } else {
           const body = await readBody(true);
           try {
@@ -860,20 +863,10 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
               ? 'steer'
               : 'auto';
         const priority = body.priority === 'urgent' ? 'urgent' : 'normal';
-        const rawQuote = body.quote && typeof body.quote === 'object' ? (body.quote as Record<string, unknown>) : null;
-        const quote =
-          rawQuote && typeof rawQuote.excerpt === 'string' && rawQuote.excerpt.trim()
-            ? {
-                ...(typeof rawQuote.seq === 'number' && Number.isFinite(rawQuote.seq) ? { seq: rawQuote.seq } : {}),
-                ...(typeof rawQuote.senderId === 'string' && rawQuote.senderId.trim()
-                  ? { senderId: rawQuote.senderId.trim().slice(0, 64) }
-                  : {}),
-                ...(typeof rawQuote.senderName === 'string' && rawQuote.senderName.trim()
-                  ? { senderName: rawQuote.senderName.trim().slice(0, 64) }
-                  : {}),
-                excerpt: rawQuote.excerpt.trim().slice(0, 300),
-              }
-            : undefined;
+        const { expectedAgentId, expectedTurnId } = body;
+        for (const value of [expectedAgentId, expectedTurnId]) {
+          if (value !== undefined && (typeof value !== 'string' || !value)) throw new RequestError(400, '接收对象无效');
+        }
         const id = body.clientRequestId;
         if (id !== undefined && (typeof id !== 'string' || !id.trim() || id.length > 128)) {
           sendJson(res, 400, { error: 'clientRequestId 无效' });
@@ -885,7 +878,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         }
         const key = id ? JSON.stringify([runtime.id, room.sessionId, id]) : '';
         const digest = key
-          ? createHash('sha256').update(JSON.stringify([text, requestedMode, priority, quote])).digest('hex')
+          ? createHash('sha256').update(JSON.stringify([text, requestedMode, priority, body.quote, expectedAgentId, expectedTurnId])).digest('hex')
           : '';
         const previous = admissions.get(key);
         if (previous) {
@@ -893,10 +886,16 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 202, previous.receipt);
           return;
         }
-        const { completion, ...routes } = room.acceptUserMessage(text, { mode: requestedMode, priority, quote });
+        const quote = resolveQuote(room, body.quote, text, runtime.messenger);
+        const { completion, ...routes } = room.acceptUserMessage(text, {
+          mode: requestedMode, priority, quote,
+          expectedAgentId: expectedAgentId as string | undefined,
+          expectedTurnId: expectedTurnId as string | undefined,
+        });
         const receipt = {
           ok: true,
           mode: requestedMode,
+          ...(quote?.truncated && { quoteTruncated: true }),
           steered: requestedMode === 'steer',
           ...routes,
           clientRequestId: id,
@@ -917,6 +916,11 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         return;
       }
 
+      if (pathname === '/api/workflows/sources' && method === 'GET') {
+        if (room.strictBlind) throw new RequestError(409, '严格盲发期间暂不提取讨论。');
+        sendJson(res, 200, { sessionId: room.sessionId, steps: workflowOutline(room.getMessages(), room.getTurns()) });
+        return;
+      }
       if (pathname === '/api/workflows' && method === 'GET') {
         const progress = room.getWorkflowProgress();
         const members = room.workflowMembers().map(({ id, name }) => ({ id, name }));

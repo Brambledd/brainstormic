@@ -1,4 +1,5 @@
 import { apiFetch, el, escapeAttr, getNodeColor, scopeKey, state, toast } from './state.js';
+import { extractDiscussion } from './workflow-outline.js';
 import { openRules, ruleLabel } from './workflow-rules.js';
 
 const dialog = document.getElementById('workflow-dialog');
@@ -325,7 +326,8 @@ function drawCards() {
     const color = node.kind === 'collect' ? 'var(--accent-ink)' : unassigned(node) ? 'var(--text-muted)'
       : member(node.agentId) ? getNodeColor(node.agentId) : 'var(--accent-red)';
     group.style.setProperty('--agent', color);
-    const label = idx + ' · ' + escapeAttr(name);
+    const label = idx + ' · ' + escapeAttr(name) +
+      (Number.isSafeInteger(node.sourceSeq) ? ' · #' + node.sourceSeq : '');
     const count = parents(node.id).length;
     const mode = dispatchModes[node.output]?.[0] ||
       (node.revisions ? '返工 ≤ ' + node.revisions : node.output === 'decision' ? '评审' : node.output === 'json' ? 'JSON' : '');
@@ -699,6 +701,13 @@ canvas.onpointerup = canvas.onpointercancel = e => {
 function mayDiscard() {
   return !dirty || matchesDraft() || window.confirm('放弃当前画布尚未保存的修改？');
 }
+
+field('extract').onclick = () => perform(() => extractDiscussion(draft => {
+  if (scope !== scopeKey() || !mayDiscard()) return false;
+  field('topic').value = '';
+  load(draft, true, true);
+  return true;
+}));
 
 const gallery = field('gallery');
 field('gallery-close').onclick = () => gallery.close();

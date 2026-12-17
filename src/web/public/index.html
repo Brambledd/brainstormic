@@ -7,6 +7,8 @@
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/workflow.css" />
     <link rel="stylesheet" href="/room-mail.css" />
+    <link rel="stylesheet" href="/pass.css" />
+    <link rel="stylesheet" href="/discussion.css" />
   </head>
   <body>
     <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -83,8 +85,8 @@
             <span class="git-branch-name" id="git-branch-name">Git</span>
             <span class="git-branch-count hidden" id="git-branch-count"></span>
           </button>
-          <button id="btn-toggle-right" class="icon-btn" title="讨论设置、结论与记忆、运行检查、文件" aria-label="讨论设置与文件" aria-controls="inspector-rail" aria-expanded="false">
-            <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>讨论设置</span>
+          <button id="btn-toggle-right" class="icon-btn" title="讨论面板、结论与记忆、运行检查、文件" aria-label="讨论面板与文件" aria-controls="inspector-rail" aria-expanded="false">
+            <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>讨论面板</span>
           </button>
         </div>
       </header>
@@ -112,23 +114,38 @@
             <h2>最近讨论</h2>
           </div>
           <div class="session-list" id="session-list"></div>
-          <button class="rail-agents rail-add-ws hidden" type="button" id="btn-add-workspace" aria-haspopup="dialog">
-            <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加工作区
-          </button>
-          <button class="rail-agents" type="button" id="btn-mail" aria-haspopup="dialog" title="向同一工作区的其他讨论室发送消息">
-            <svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>跨室消息<span id="mail-count" hidden></span>
-          </button>
-          <button class="rail-agents" type="button" id="btn-workflows" aria-haspopup="dialog" title="编辑和运行当前工作区的工作流">
-            <svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>工作流
-          </button>
-          <button class="rail-agents" type="button" id="btn-manage-agents" aria-haspopup="dialog" title="所有工作区共享智能体定义与凭据">
-            <svg class="icon" aria-hidden="true"><use href="#i-team"/></svg>智能体管理<span id="agent-count"></span>
-          </button>
-          <div class="rail-folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span id="cwd-display"></span></div>
+          <div class="rail-footer">
+            <div class="rail-tools" role="group" aria-label="讨论工具">
+              <button type="button" id="btn-mail" aria-haspopup="dialog" title="向同一工作区的其他讨论室发送消息">
+                <svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>跨室消息<span id="mail-count" hidden></span>
+              </button>
+              <button type="button" id="btn-workflows" aria-haspopup="dialog" title="编辑和运行当前工作区的工作流">
+                <svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>工作流
+              </button>
+              <button type="button" id="btn-manage-agents" aria-haspopup="dialog" title="所有工作区共享智能体定义与凭据">
+                <svg class="icon" aria-hidden="true"><use href="#i-team"/></svg>智能体管理<span id="agent-count"></span>
+              </button>
+            </div>
+            <div class="rail-folder">
+              <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>
+              <span id="cwd-display"></span>
+              <button class="rail-add-ws hidden" type="button" id="btn-add-workspace" aria-haspopup="dialog">
+                <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加工作区
+              </button>
+            </div>
+          </div>
         </aside>
 
         <!-- Center Focus Stage -->
         <main class="stage">
+          <nav id="discussion-nav" aria-label="讨论视图" hidden>
+            <select id="discussion-density" aria-label="时间线密度">
+              <option value="full">全文</option><option value="brief">精简</option><option value="milestones">里程碑</option>
+            </select>
+            <select id="discussion-track" aria-label="锁定成员轨迹"><option value="">成员轨迹</option></select>
+            <button id="track-prev" aria-label="上一条发言" hidden>↑</button>
+            <button id="track-next" aria-label="下一条发言" hidden>↓</button>
+          </nav>
           <div class="timeline-search-bar hidden" id="timeline-search-bar">
             <div class="search-row-top">
               <span class="search-icon"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></span>
@@ -273,6 +290,7 @@
                   <button type="button" id="btn-clear-quote" class="morph-close" title="移除引用">×</button>
                 </div>
                 <div class="composer-quote-body" id="composer-quote-body"></div>
+                <div id="quote-actions"></div>
               </div>
 
               <button type="button" class="foot-btn" id="mail-suggest" hidden aria-haspopup="dialog"></button>
@@ -321,23 +339,75 @@
         </main>
 
         <!-- Right Drawer: On-Demand Inspector (Default Collapsed) -->
-        <aside class="inspector-rail" id="inspector-rail" aria-label="讨论设置">
+        <aside class="inspector-rail" id="inspector-rail" aria-label="讨论面板">
           <div class="inspector-head">
-            <h2>讨论设置</h2>
-            <button type="button" id="btn-close-inspector" class="icon-btn" aria-label="关闭讨论设置" title="关闭 (Esc)">
+            <button type="button" id="inspector-back" class="icon-btn" aria-label="返回讨论面板" title="返回" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+            </button>
+            <h2 id="inspector-title">讨论面板</h2>
+            <button type="button" id="btn-close-inspector" class="icon-btn" aria-label="关闭讨论面板" title="关闭">
               <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
             </button>
           </div>
-          <div class="inspector-tabs" role="tablist" aria-label="讨论设置分类">
-            <button type="button" role="tab" id="tab-rules" aria-selected="true" aria-controls="panel-rules">讨论规则</button>
-            <button type="button" role="tab" id="tab-memory" aria-selected="false" aria-controls="panel-memory" tabindex="-1">结论与记忆</button>
-            <button type="button" role="tab" id="tab-checks" aria-selected="false" aria-controls="panel-checks" tabindex="-1">运行检查</button>
-            <button type="button" role="tab" id="tab-files" aria-selected="false" aria-controls="panel-files" tabindex="-1">文件</button>
+          <div class="insp-pane" id="panel-rules">
+            <section class="panel-group">
+              <h3>当前会话</h3>
+              <button type="button" class="panel-row" aria-controls="panel-memory">
+                <svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg>结论与记忆
+                <span id="memory-summary"></span>
+              </button>
+              <button type="button" class="panel-row" aria-controls="panel-files">
+                <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>回复中的文件
+                <span id="files-summary">0 个</span>
+              </button>
+            </section>
+            <section class="panel-group">
+              <h3>本工作区的所有会话</h3>
+              <label class="panel-row">默认回复者
+                <select id="cfg-fallback" title="没有 @ 成员时，由谁回复？">
+                  <option value="last-responder">最近回复的成员</option>
+                  <option value="all">所有启用成员</option>
+                  <option value="first">首位启用成员</option>
+                </select>
+              </label>
+              <div class="panel-row">自动接力上限
+                <div class="hop-stepper" role="group" aria-label="自动接力上限" aria-describedby="hops-help">
+                  <button type="button" id="hops-less" aria-label="减少接力次数">−</button>
+                  <output id="cfg-hops-val" for="hops-less hops-more"></output>
+                  <button type="button" id="hops-more" aria-label="增加接力次数">+</button>
+                </div>
+              </div>
+              <p class="insp-help" id="hops-help">设为 0 可关闭自动接力。</p>
+            </section>
+            <section class="panel-group">
+              <h3>当前工作区</h3>
+              <button type="button" class="panel-row" aria-controls="panel-concurrency">同目录写入
+                <span id="concurrency-summary"></span>
+              </button>
+              <p class="insp-help" id="concurrency-risk" hidden>并行写入可能互相覆盖文件，重叠回合无法单独回滚。</p>
+            </section>
+            <div class="panel-group">
+              <button type="button" class="panel-row" aria-controls="panel-checks">
+                <svg class="icon" aria-hidden="true"><use href="#i-tools"/></svg>运行检查
+                <span id="checks-summary"></span>
+              </button>
+            </div>
           </div>
-
-          <div class="insp-pane" id="panel-files" role="tabpanel" aria-labelledby="tab-files" hidden>
+          <div class="insp-pane" id="panel-concurrency" aria-label="同目录写入" hidden>
+            <section class="insp-sec">
+              <label class="insp-title" for="cfg-concurrency">写入策略<span class="scope-label">当前工作区</span></label>
+              <select id="cfg-concurrency" class="ctrl-select" aria-describedby="concurrency-help">
+                <option value="serial">串行保护</option>
+                <option value="shared">共享并行</option>
+              </select>
+              <div class="insp-help" id="concurrency-help">
+                <p>串行保护下，同一时间只有一个讨论室可以写入同一目录。</p>
+                <p>共享并行允许同时写入，可能互相覆盖文件。重叠回合无法单独回滚。</p>
+              </div>
+            </section>
+          </div>
+          <div class="insp-pane" id="panel-files" aria-label="回复中的文件" hidden>
             <section id="reply-files" class="insp-sec">
-              <h3 class="insp-title">回复中的文件<span class="scope-label">当前讨论室</span></h3>
               <p id="files-empty" class="insp-help">智能体回复里提到的文件会列在这里。也可以直接点击回复中的文件名查看。</p>
               <div id="file-list"></div>
             </section>
@@ -353,56 +423,7 @@
             </section>
           </div>
 
-          <div class="insp-pane" id="panel-rules" role="tabpanel" aria-labelledby="tab-rules">
-            <section class="insp-sec">
-              <h3 class="insp-title">自动接力<span class="scope-label">所有会话</span></h3>
-              <label class="rule-field">
-                没有 @ 成员时，由谁回复？
-                <select id="cfg-fallback" class="ctrl-select">
-                  <option value="last-responder">最近回复的成员</option>
-                  <option value="all">所有已启用的成员</option>
-                  <option value="first">第一位已启用的成员</option>
-                </select>
-              </label>
-              <div class="rule-field">
-                <label for="cfg-hops">最多接力次数 <output for="cfg-hops" id="cfg-hops-val">6</output></label>
-                <input id="cfg-hops" type="range" min="0" max="20" step="1" value="6" aria-describedby="hops-help" />
-                <p class="insp-help" id="hops-help">成员之间可自动转交讨论。设为 0 可关闭接力。</p>
-              </div>
-            </section>
-            <section class="insp-sec" id="insp-concurrency-sec">
-              <h3 class="insp-title">目录并发策略<span class="scope-label">当前工作区</span></h3>
-              <label class="rule-field">
-                同工作区多讨论室同时运行
-                <select id="cfg-concurrency" class="ctrl-select" aria-describedby="concurrency-help">
-                  <option value="shared">共享并行（不同讨论室可同时写入，推荐）</option>
-                  <option value="serial">串行保护（同目录同时仅 1 室可写）</option>
-                </select>
-              </label>
-              <p class="insp-help" id="concurrency-help">共享并行允许多个讨论室同时读写同一目录；有并行重叠的回合将禁用单独回滚，高冲突任务建议开启独立工作树。</p>
-              <div id="concurrency-legacy-hint" class="concurrency-legacy-hint hidden">
-                <span>当前项目沿用串行保护。开启共享并行可消除跨室排队，但并行房间可能互相覆盖文件。</span>
-                <button type="button" id="btn-enable-shared-rules" class="top-btn">启用共享并行</button>
-              </div>
-            </section>
-            <section class="insp-sec">
-              <h3 class="insp-title">角色分工<span class="scope-label">所有会话</span></h3>
-              <select id="cfg-preset" class="ctrl-select" aria-label="选择角色预设">
-                <option value="">选择角色预设…</option>
-              </select>
-              <div id="preset-preview" class="hidden">
-                <p id="preset-description"></p>
-                <p class="insp-help">应用后会替换所有智能体的角色描述。</p>
-                <div class="insp-actions">
-                  <button type="button" id="btn-cancel-preset" class="mini-link">取消</button>
-                  <button type="button" id="btn-apply-preset" class="top-btn top-btn-accent">应用预设</button>
-                </div>
-              </div>
-              <div class="insp-agent-roles" id="insp-agent-roles"></div>
-            </section>
-          </div>
-
-          <div class="insp-pane" id="panel-memory" role="tabpanel" aria-labelledby="tab-memory" hidden>
+          <div class="insp-pane" id="panel-memory" aria-label="结论与记忆" hidden>
             <section class="insp-sec" id="insp-ledger-sec">
               <h3 class="insp-title">讨论结论<span class="scope-label">当前会话</span></h3>
               <div class="ledger-panel" id="insp-ledger"></div>
@@ -428,7 +449,7 @@
             </section>
           </div>
 
-          <div class="insp-pane" id="panel-checks" role="tabpanel" aria-labelledby="tab-checks" hidden>
+          <div class="insp-pane" id="panel-checks" aria-label="运行检查" hidden>
             <section class="insp-sec">
               <h3 class="insp-title">智能体连接<button type="button" id="btn-doctor" class="top-btn">重新检查</button></h3>
               <div id="doctor-results" aria-live="polite"></div>
@@ -437,12 +458,13 @@
               <h3 class="insp-title">项目验证</h3>
               <div class="verifier-list" id="insp-verifiers"></div>
             </section>
-            <section class="insp-sec">
-              <h3 class="insp-title">运行日志<button id="btn-clear-log" class="mini-link" type="button">清空</button></h3>
+            <details class="inspector-log">
+              <summary>运行日志</summary>
+              <button id="btn-clear-log" class="mini-link" type="button">清空日志</button>
               <div class="telemetry-log" id="telemetry-log">
                 <div class="log-empty">本次查看期间的接力和执行记录会显示在这里。</div>
               </div>
-            </section>
+            </details>
           </div>
         </aside>
 
@@ -525,10 +547,23 @@
 
     <!-- ── Workspace Management Dialog (Add / Remove Confirmation) ───────── -->
     <div id="selection-actions" role="group" aria-label="选中内容操作" hidden>
-      <button type="button" data-selection="quote">引用追问</button>
-      <button type="button" data-selection="pin">钉为约束</button>
+      <button type="button" class="pass-handle" aria-label="递给…" title="拖动或点击选择接收对象">⠿</button>
     </div>
 
+    <dialog id="pass-conflict" aria-label="选择接收对象">
+      <strong>草稿里已有其他接收人</strong>
+      <form method="dialog" class="pass-list">
+        <button value="keep">保留原接收人，仅添加引用</button>
+        <button value="replace"></button>
+        <button value="both"></button>
+        <button value="cancel">取消</button>
+      </form>
+    </dialog>
+    <dialog id="pass-picker" aria-label="递给">
+      <header><strong>递给…</strong><button type="button" aria-label="关闭选择器">×</button></header>
+      <input type="search" placeholder="搜索成员或讨论室" aria-label="搜索成员或讨论室" autofocus>
+      <div class="pass-list"></div>
+    </dialog>
     <dialog id="impact-dialog" class="git-dialog ws-dialog" aria-labelledby="impact-title" aria-describedby="impact-body">
       <div class="git-dialog-head"><div>
         <h2 id="impact-title"></h2>
@@ -603,6 +638,7 @@
             <button id="wf-merge" title="连接所有末端，由所选成员综合" hidden>综合节点</button>
             <button id="wf-collect" title="汇集所有末端回答，不再调用模型" hidden>汇集结果</button>
             <button id="wf-arrange">自动排列</button>
+            <button id="wf-extract" aria-haspopup="dialog">从讨论提取</button>
           </div>
           <div id="wf-viewport">
             <div id="wf-board" aria-label="工作流画布">
@@ -715,6 +751,21 @@
         <div class="wf-rule-row"><button id="wf-cancel">取消</button><button id="wf-apply">应用条件</button></div>
       </footer>
     </dialog>
+    <dialog id="wf-outline" aria-labelledby="wf-outline-title">
+      <header><strong id="wf-outline-title">从讨论提取工作流</strong><button id="wf-outline-close" aria-label="关闭提取">×</button></header>
+      <p>只还原所选回答之间的传球、引用、圆桌阶段和上游关系。多条末端自动汇集。不复制原文、模型或权限。</p>
+      <div id="wf-sources"></div>
+      <div id="wf-summary" role="status"></div>
+      <button id="wf-restore">生成结构草稿</button>
+      <details>
+        <summary>可选 · AI 提炼节点任务</summary>
+        <p>起草后请核对接收人和权限，发送才消耗 Token。返回此处选择模型的 JSON 回答，预览并确认后再生成草稿。</p>
+        <button id="wf-abstract">起草提炼请求</button>
+        <select id="wf-suggestions" aria-label="选择提炼回答"></select>
+        <pre id="wf-suggestion-preview"></pre>
+        <button id="wf-apply-suggestion" disabled>采用提炼结果生成草稿</button>
+      </details>
+    </dialog>
     <dialog id="wf-gallery" aria-labelledby="wf-gallery-title">
       <header>
         <strong id="wf-gallery-title">工作流预设</strong>
@@ -747,6 +798,20 @@
           <div class="studio-main" id="studio-main">
             <!-- Quick Template Gallery (shown when adding a new node) -->
             <div class="studio-gallery hidden" id="studio-gallery">
+              <div class="studio-presets">
+                <label for="cfg-preset">角色预设</label>
+                <select id="cfg-preset" class="ctrl-select" aria-label="选择角色预设">
+                  <option value="">选择角色预设…</option>
+                </select>
+                <div id="preset-preview" class="hidden">
+                  <p id="preset-description"></p>
+                  <p class="insp-help">应用后将替换全部智能体的角色描述，影响所有工作区。</p>
+                  <div class="insp-actions">
+                    <button type="button" id="btn-cancel-preset" class="mini-link">取消</button>
+                    <button type="button" id="btn-apply-preset" class="top-btn top-btn-accent">应用预设</button>
+                  </div>
+                </div>
+              </div>
               <h2>选择接入方式</h2>
               <p class="gallery-help">使用本机已安装的命令行工具，或通过 API 连接模型服务。</p>
               <div class="gallery-tabs">

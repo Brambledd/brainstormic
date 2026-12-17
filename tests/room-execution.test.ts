@@ -624,6 +624,23 @@ describe('blind phase boundaries', () => {
     const room = new BrainstormRoom({cwd:process.cwd(), config, adapters:new Map([a,b,c].map(x=>[x.kind,x]))});
     return {room,a,b,c};
   }
+  it('binds a quoted note to one live turn and rejects stale or retargeted drafts atomically', async () => {
+    const { room } = setup();
+    const running = room.sendUserMessage('@codex task');
+    await sleep(20);
+    const expectedTurnId = room.getActiveTurns().find(t => t.agentId === 'codex')!.turnId;
+    const opts = { expectedAgentId: 'codex', expectedTurnId, quote: { excerpt: '@all quoted text' } };
+    const count = room.getMessages().length;
+    expect(() => room.acceptUserMessage('@codex note', { ...opts, expectedTurnId: 'old' })).toThrow(/状态/);
+    expect(() => room.acceptUserMessage('@claude note', opts)).toThrow(/成员/);
+    expect(() => room.acceptUserMessage('@codex note', { ...opts, mode: 'steer' })).toThrow();
+    expect(room.getMessages()).toHaveLength(count);
+    const note = room.acceptUserMessage('@codex note', opts);
+    expect(note.inboxTargets).toEqual(['codex']);
+    await note.completion;
+    await running;
+    expect(() => room.acceptUserMessage('@codex late', opts)).toThrow(/状态/);
+  });
   it('blocks strict asides and quotes before admission and discloses direct human notes', async () => {
     const {room,a} = setup();
     const rt = room.runRoundtable('topic',{strict:true});

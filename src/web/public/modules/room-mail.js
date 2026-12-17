@@ -5,8 +5,8 @@ const field = key => document.getElementById('mail-' + key);
 const endpoint = '/api/room-messages';
 const post = body => apiFetch(endpoint, { method: 'POST', body: JSON.stringify(body) });
 const status = { delivered: '已投递', queued: '等待目标室空闲', running: '回答中', answered: '已回答',
-  failed: '回答未完成，请核对目标室记录', canceled: '已取消' };
-let owner, original, requestId, revision, onSent, generation = 0, memberRequest = 0, loading = 0;
+  branch: '分支结论', failed: '回答未完成，请核对目标室记录', canceled: '已取消' };
+let owner, original, branchReturn, requestId, revision, onSent, generation = 0, memberRequest = 0, loading = 0;
 let memberHint = '', memberError = '';
 const drafts = new Map();
 
@@ -28,8 +28,65 @@ export function mailTargets() {
     .map(s => ({ id: s.id, label: label(s) + (['running', 'waiting'].includes(s.activity) ? ' · 忙碌' : '') }));
 }
 
+let receiptKey, receiptOwner, receipts = new Map();
+let quoteAnswer;
+export function bindReceiptQuote(handler) { quoteAnswer = handler; }
+
+export function renderReceipts(card) {
+  const previous = card.querySelector(':scope > .mail-receipts');
+  const items = receiptOwner === scopeKey() && receipts.get(card.dataset.msgId);
+  if (!items) return previous?.remove();
+  const group = document.createElement('details');
+  group.className = 'mail-receipts';
+  group.open = Boolean(previous?.open);
+  const first = items[0];
+  const rooms = new Set(items.map(item => item.to));
+  block(group, 'summary', items.length === 1 ? '↩ ' + first.toTitle + ' · ' + status[first.status] :
+    '↩ 关联 ' + rooms.size + ' 个讨论室 · ' + items.length + ' 条记录 · ' +
+    items.filter(item => item.status === 'answered').length + ' 条回答');
+  for (const item of items) {
+    block(group, 'small', [item.toTitle, item.to.slice(-6), item.agentName, status[item.status]].filter(Boolean).join(' · '));
+    if (item.answer) {
+      block(group, 'p', item.answer);
+      block(group, 'button', '引用到本室草稿').onclick = () => {
+        if (card.isConnected && receiptOwner === scopeKey()) quoteAnswer?.({
+          messageId: item.id, kind: 'receipt', senderName: item.toTitle + ' · ' + item.agentName, excerpt: item.answer.slice(0, 120),
+        });
+      };
+    }
+  }
+  if (previous) previous.replaceWith(group);
+  else card.append(group);
+}
+
+async function syncReceipts(current) {
+  const owner = scopeKey();
+  const key = JSON.stringify([owner, current?.hasMail, current?.mailRevision]);
+  if (key === receiptKey) return;
+  receiptKey = key;
+  if (owner !== receiptOwner) receipts.clear();
+  receiptOwner = owner;
+  try {
+    const data = current?.hasMail ? await apiFetch(endpoint + '?receipts=1') : { items: [] };
+    if (receiptKey !== key || scopeKey() !== owner) return;
+    receipts = new Map();
+    for (const row of data.items) {
+      const item = row.branchAnchor && row.to === state.sessionId ? {
+        id: row.id, from: row.to, to: row.from, toTitle: row.fromTitle, status: 'branch',
+        messageId: row.branchAnchor, answer: row.answer, agentName: '来源 #' + row.branchSeq,
+      } : row;
+      const id = item.messageId || item.sourceId;
+      if (item.from !== state.sessionId || !id) continue;
+      if (!receipts.has(id)) receipts.set(id, []);
+      receipts.get(id).push(item);
+    }
+    document.querySelectorAll('.msg-card[data-msg-id]').forEach(renderReceipts);
+  } catch { if (receiptKey === key) receiptKey = null; }
+}
+
 export function syncMail() {
   const current = state.sessions.find(s => s.id === state.sessionId);
+  void syncReceipts(current);
   const unread = current?.mailUnread || 0;
   field('count').hidden = !unread;
   field('count').textContent = unread;
@@ -63,7 +120,8 @@ async function refreshList() {
       const card = block(list, 'article', '');
       if (item.unread) card.classList.add('unread');
       block(card, 'strong', (incoming ? '来自 ' + item.fromTitle : '发往 ' + item.toTitle) + ' · ' + peer.slice(-6));
-      block(card, 'small', [new Date(item.created).toLocaleString(), item.author && '转发自 ' + item.author,
+      block(card, 'small', [new Date(item.created).toLocaleString(), item.branchAnchor && '分支结论 #' + item.branchSeq, item.author && (item.attribution === 'excerpt' ? '摘录自 ' :
+        item.attribution === 'edited' ? '用户整理 · 来源 ' : '转发自 ') + item.author,
         item.agentName && '向 ' + item.agentName + ' 提问', status[item.status]].filter(Boolean).join(' · '));
       block(card, 'p', item.content);
       if (item.answer) {
@@ -115,9 +173,10 @@ function validate() {
   field('reason').textContent = reason;
   field('retry').hidden = !memberError;
   field('send').disabled = Boolean(reason);
-  field('send').textContent = ask ? '发送并请求回答' : '发送通知';
-  field('hint').textContent = (forwarded ? '原文转发 · ' + original.senderName + '。' : '') +
-    (ask
+  field('send').textContent = branchReturn ? '确认回传结论' : ask ? '发送并请求回答' : '发送通知';
+  field('hint').textContent = (original ? (forwarded ? '原文转发 · ' : original.content.includes(text) ? '摘录自 ' :
+      '用户整理 · 来源 ') + original.senderName + '。' : '') +
+    (branchReturn ? '仅把上方正文贴到原讨论室分叉点，不调用模型，不合并文件。' : ask
       ? '只发送正文，成员只读作答一次，回答回到收发记录。目标室忙时排队。'
       : '仅送达目标室的收发记录，不打断任务。正文中的 @ 不会唤醒成员。');
 }
@@ -155,6 +214,8 @@ async function members(selected) {
 function compose(draft = {}) {
   const targets = mailTargets();
   original = draft.original;
+  branchReturn = Boolean(draft.branchReturn);
+  field('to').disabled = field('mode').disabled = branchReturn;
   onSent = draft.onSent;
   requestId = draft.requestId;
   field('to').replaceChildren(new Option(targets.length ? '选择同工作区的讨论室' : '暂无其他已保存的讨论室', ''),
@@ -187,7 +248,7 @@ field('close').onclick = () => dialog.close();
 dialog.onclose = () => {
   generation++; memberRequest++; loading++;
   const text = field('text').value;
-  if (text.trim()) drafts.set(owner, { original, onSent, requestId, text, to: field('to').value,
+  if (text.trim()) drafts.set(owner, { original, branchReturn, onSent, requestId, text, to: field('to').value,
     mode: field('mode').value, agentId: field('agent').value });
   else drafts.delete(owner);
   field('list').replaceChildren();
@@ -203,8 +264,9 @@ field('send').onclick = async () => {
   requestId ??= Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
   dialog.inert = true;
   try {
-    await post({ requestId, action, content, to: field('to').value,
+    await post({ requestId, action, content, branchReturn, to: field('to').value,
       agentId: action === 'ask' ? field('agent').value : undefined,
+      sourceId: original && original.content.trim() !== content ? original.id : undefined,
       messageId: original?.content.trim() === content ? original.id : undefined });
     if (token !== generation || owner !== scopeKey()) return;
     drafts.delete(owner);

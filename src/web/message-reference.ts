@@ -1,0 +1,61 @@
+import { messageCharLimit, truncateHeadTail } from '../core/context.js';
+import type { BrainstormRoom } from '../core/room.js';
+import type { MessageQuote } from '../core/types.js';
+import type { RoomMessenger } from './room-messenger.js';
+import { RequestError } from './workspace-runtime.js';
+
+export function resolveQuote(room: BrainstormRoom, input: unknown, text: string, mail: RoomMessenger): MessageQuote | undefined {
+  if (!input || typeof input !== 'object') return;
+  const q = input as Record<string, unknown>;
+  const excerpt = typeof q.excerpt === 'string' ? q.excerpt.trim() : '';
+  if (q.kind === undefined && q.messageId === undefined) {
+    // Existing clients send display metadata and an unverified short excerpt.
+    if (!excerpt) return;
+    return {
+      ...(typeof q.seq === 'number' && Number.isFinite(q.seq) && { seq: q.seq }),
+      ...(typeof q.senderId === 'string' && { senderId: q.senderId.trim().slice(0, 64) }),
+      ...(typeof q.senderName === 'string' && { senderName: q.senderName.trim().slice(0, 64) }),
+      excerpt: excerpt.slice(0, 300),
+    };
+  }
+  if (q.kind === 'abstraction') {
+    if (!Array.isArray(q.sources) || q.sources.length < 1 || q.sources.length > 23) {
+      throw new RequestError(400, '引用数量超出范围。');
+    }
+    const sourceIds: string[] = [];
+    const share = Math.floor((messageCharLimit(room.getConfig().contextBudgetChars) - text.length - 64) / q.sources.length);
+    let truncated = false;
+    const blocks = q.sources.map(item => {
+      const msg = room.getMessages().find(m => m.id === item?.messageId && m.role === 'agent');
+      if (!msg || ['failed', 'canceled'].includes(String(msg.meta?.status))) throw new RequestError(409, '提炼来源已失效。');
+      sourceIds.push(msg.id);
+      const header = '\n【#' + msg.seq + ' ' + msg.senderName + '】\n';
+      const limit = share - header.length - 2;
+      if (limit < 64) throw new RequestError(409, '提炼预算不足，请缩短问题或减少所选回答。');
+      truncated ||= msg.content.length > limit;
+      return header + truncateHeadTail(msg.content, limit);
+    });
+    return { kind: q.kind, sourceIds, senderName: '讨论提炼', excerpt: blocks.join('\n'), truncated };
+  }
+  if (typeof q.messageId !== 'string') throw new RequestError(400, '引用来源无效');
+  let source: Omit<MessageQuote, 'excerpt'>;
+  let content: string;
+  if (q.kind === 'receipt') {
+    const letter = mail.answerFor(room, q.messageId);
+    if (!letter?.answer) throw new RequestError(409, '回执已失效，请重新选择。');
+    source = { kind: 'receipt', messageId: letter.id, senderName: letter.toTitle + ' · ' + letter.agentName };
+    content = letter.answer;
+  } else {
+    const msg = room.getMessages().find(m => m.id === q.messageId && m.role === 'agent');
+    if (!msg || ['failed', 'canceled'].includes(String(msg.meta?.status))) {
+      throw new RequestError(409, '引用消息已失效，请重新选择。');
+    }
+    if (q.kind !== 'full' && q.kind !== 'selection') throw new RequestError(400, '引用方式无效');
+    source = { kind: q.kind, messageId: msg.id, seq: msg.seq, senderId: msg.senderId, senderName: msg.senderName };
+    // Selection text comes from rendered Markdown and is explicitly labelled as a user excerpt.
+    content = q.kind === 'full' ? msg.content.trim() : excerpt;
+  }
+  const limit = messageCharLimit(room.getConfig().contextBudgetChars) - text.length - (source.senderName?.length ?? 0) - 64;
+  if (!content || limit < 32) throw new RequestError(409, '引用为空或剩余上下文不足，请缩短问题或移除引用。');
+  return { ...source, excerpt: truncateHeadTail(content, limit), ...(content.length > limit && { truncated: true }) };
+}

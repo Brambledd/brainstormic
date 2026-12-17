@@ -16,6 +16,10 @@ interface Letter {
   created: number;
   author?: string;
   messageId?: string;
+  sourceId?: string;
+  branchAnchor?: string;
+  branchSeq?: number;
+  attribution?: 'excerpt' | 'edited';
   agentId?: string;
   agentName?: string;
   status: Status;
@@ -71,6 +75,24 @@ export class RoomMessenger {
     return { counts, participants, revision: this.revision };
   }
 
+  answerFor(room: BrainstormRoom, id: string) {
+    const item = this.letters.find(l => l.id === id);
+    if (item?.branchAnchor && item.to === room.sessionId) {
+      return { answer: item.content, id, toTitle: item.fromTitle, agentName: '分支结论' };
+    }
+    return item?.from === room.sessionId && item.status === 'answered' ? item : undefined;
+  }
+
+  receipts(room: BrainstormRoom) {
+    const incoming = this.letters.filter(l => l.to === room.sessionId && l.branchAnchor)
+      .map(l => ({ id: l.id, from: l.from, fromTitle: l.fromTitle, to: l.to, branchAnchor: l.branchAnchor,
+        branchSeq: l.branchSeq, answer: l.content }));
+    const outgoing = this.letters.filter(l => l.from === room.sessionId && (l.messageId || l.sourceId))
+      .map(({ id, from, to, toTitle, agentName, messageId, sourceId, status, answer }) =>
+        ({ id, from, to, toTitle, agentName, messageId, sourceId, status, answer })).reverse();
+    return { items: [...incoming.reverse(), ...outgoing] };
+  }
+
   list(room: BrainstormRoom) {
     if (this.damaged) throw new RequestError(500, '跨室消息记录损坏，请检查 room-messages.json。');
     const id = room.sessionId;
@@ -119,7 +141,14 @@ export class RoomMessenger {
       const target = this.target(source, body.to);
       return { members: target.workflowMembers().map(({ id, name }) => ({ id, name })) };
     }
-    const { to, requestId, action, messageId } = body;
+    const { to, requestId, action, messageId, sourceId } = body;
+    const returning = body.branchReturn === true;
+    if (returning && (action !== 'notify' || !source.forkedFrom || source.forkedFrom.sessionId !== to)) {
+      throw new RequestError(409, '分支结论只能以通知形式回到原讨论室。');
+    }
+    if (sourceId !== undefined && (messageId !== undefined || typeof sourceId !== 'string')) {
+      throw new RequestError(400, '转发来源无效。');
+    }
     const content = typeof body.content === 'string' ? body.content.trim() : '';
     if ((action !== 'notify' && action !== 'ask') || typeof requestId !== 'string' || !requestId.trim() ||
         requestId.length > 128 || !content || content.length > 12000) {
@@ -129,7 +158,8 @@ export class RoomMessenger {
     if (action === 'ask' && (typeof agentId !== 'string' || !agentId)) throw new RequestError(400, '请选择回答成员。');
     const existing = this.letters.find(l => l.from === from && l.requestId === requestId);
     if (existing) {
-      if (existing.to !== to || existing.content !== content || existing.agentId !== agentId || existing.messageId !== messageId) {
+      if (existing.to !== to || existing.content !== content || existing.agentId !== agentId || existing.messageId !== messageId || existing.sourceId !== sourceId ||
+          Boolean(existing.branchAnchor) !== returning) {
         throw new RequestError(409, '请求编号已用于其他消息。');
       }
       return { id: existing.id, status: existing.status };
@@ -137,9 +167,18 @@ export class RoomMessenger {
     const target = this.target(source, to);
     const agent = action === 'ask' ? target.workflowMembers().find(a => a.id === agentId) : undefined;
     if (action === 'ask' && !agent) throw new RequestError(409, '该成员不可用或不支持只读回答。');
-    const original = source.getMessages().find(m => m.id === messageId && m.role !== 'system');
-    if (messageId !== undefined && (!original || original.content.trim() !== content)) {
+    const original = source.getMessages().find(m => m.id === (messageId ?? sourceId) && m.role !== 'system');
+    if ((messageId !== undefined || sourceId !== undefined) && (!original || (messageId !== undefined && original.content.trim() !== content))) {
       throw new RequestError(409, '原消息已变化，请重新选择。');
+    }
+    let branchAnchor: string | undefined;
+    if (returning) {
+      const seq = source.forkedFrom!.seq;
+      const anchor = source.getMessages().find(m => m.seq === seq);
+      if (!original || original.seq <= seq || !anchor || !target.getMessages().some(m => m.seq === seq && m.id === anchor.id)) {
+        throw new RequestError(409, '分叉点或分支来源已失效，请重新选择。');
+      }
+      branchAnchor = anchor.id;
     }
     const rows = this.letters.slice();
     if (rows.length >= 500) {
@@ -151,7 +190,10 @@ export class RoomMessenger {
     const item: Letter = {
       id: randomUUID(), requestId, from, to: target.sessionId, content, created: Date.now(),
       fromTitle: source.getTitle(), toTitle: target.getTitle(), unreadTo: true, unreadFrom: false,
-      ...(original && { messageId: original.id, author: original.senderName }),
+      ...(original && (sourceId === undefined ? { messageId: original.id, author: original.senderName }
+        : { sourceId: original.id, attribution: original.content.includes(content) ? 'excerpt' as const : 'edited' as const,
+          author: original.senderName })),
+      ...(branchAnchor && { branchAnchor, branchSeq: original!.seq }),
       ...(agent && { agentId: agent.id, agentName: agent.name }), status: agent ? 'queued' : 'delivered',
     };
     this.commit([...rows, item]);

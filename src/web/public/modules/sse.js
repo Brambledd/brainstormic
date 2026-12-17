@@ -75,6 +75,7 @@ export function applyStateSync(snapshot, patch = false) {
   state.worktrees = Array.isArray(snapshot.worktrees) ? snapshot.worktrees : [];
 
   state.sessionId = snapshot.sessionId;
+  state.forkedFrom = snapshot.forkedFrom;
   if (scopeChanged) {
     try {
       sessionStorage.setItem('brainstormic.workspace', state.workspaceId);
@@ -88,7 +89,6 @@ export function applyStateSync(snapshot, patch = false) {
   state.waitingForWorkspace = !!snapshot.waitingForWorkspace;
   state.waitingInfo = snapshot.waitingInfo || null;
   state.workspaceConcurrency = snapshot.workspaceConcurrency || snapshot.config?.workspaceConcurrency || 'shared';
-  state.workspaceConcurrencyExplicit = snapshot.workspaceConcurrencyExplicit !== false;
   state.concurrency = snapshot.concurrency || null;
   state.sessionTitle = snapshot.sessionTitle || '新讨论室';
   state.cwd = snapshot.cwd;
@@ -242,9 +242,6 @@ export function handleWireEvent(ev) {
       if (typeof ev.revision === 'number' && ev.revision < curRev) break;
       state.concurrency = ev.concurrency || null;
       if (ev.concurrency?.mode) state.workspaceConcurrency = ev.concurrency.mode;
-      if (typeof ev.concurrency?.explicit === 'boolean') {
-        state.workspaceConcurrencyExplicit = ev.concurrency.explicit;
-      }
       const myWaiter = (ev.concurrency?.waitingWriters || []).find((w) => w.sessionId === state.sessionId) || null;
       state.waitingInfo = myWaiter
         ? {

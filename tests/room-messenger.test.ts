@@ -49,6 +49,7 @@ it('跨室通知隔离、作用域校验、单次问答、排队取消、去重�
     expect((await a.post({ ...notice, to: a.id })).status).toBe(400);
     expect((await a.post({ ...notice, to: '../another-workspace' })).status).toBe(400);
     expect((await a.post({ ...notice, messageId: 'forged' })).status).toBe(409);
+    expect((await a.post({ ...notice, branchReturn: true })).status).toBe(409);
     expect((await a.post(notice)).status).toBe(200);
     expect((await a.post(notice)).status).toBe(200);
     expect((await a.post({ ...notice, content: '冲突' })).status).toBe(409);
@@ -71,15 +72,36 @@ it('跨室通知隔离、作用域校验、单次问答、排队取消、去重�
     expect(calls[1]!.prompt).toContain('问题二');
     const answer = (await a.list())[0];
     expect(answer.unread).toBe(true);
+    const quoteAnswer = (headers: Record<string, string>) => fetch(web.url + '/api/message', {
+      method: 'POST', headers, body: JSON.stringify({
+        text: '@codex 核对', quote: { kind: 'receipt', messageId: answer.id, excerpt: '伪造回执' },
+      }),
+    });
+    expect((await quoteAnswer(c.headers)).status).toBe(409);
+    expect((await quoteAnswer(b.headers)).status).toBe(409);
+    const targetState = await (await fetch(web.url + '/api/state', { headers: b.headers })).json();
+    const sourceId = targetState.messages.find((m: { role: string }) => m.role === 'agent').id;
+    const linked = { to: a.id, requestId: 'linked', action: 'notify', sourceId, content: '回传正文' };
+    expect((await b.post({ ...linked, sourceId: 'missing' })).status).toBe(409);
+    expect((await b.post(linked)).ok).toBe(true);
+    expect((await b.list())[0]).toMatchObject({ sourceId, attribution: 'excerpt' });
+    expect((await b.post({ ...linked, requestId: 'edit', content: '整理内容' })).ok).toBe(true);
+    expect((await b.list())[0]).toMatchObject({ attribution: 'edited' });
+    const receipts = await (await fetch(web.url + '/api/room-messages?receipts=1', { headers: b.headers })).json();
+    expect(receipts.items).toHaveLength(2);
+    expect(receipts.items[0]).not.toHaveProperty('content');
     await a.post({ action: 'read', ids: [answer.id] });
-    expect((await a.list())[0].unread).toBe(false);
+    expect((await a.list()).find((l: { id: string }) => l.id === answer.id).unread).toBe(false);
     await web.close();
     web = await start();
     const again = await tab('again', a.id);
     expect(again.id).toBe(a.id);
-    expect((await again.list())[0]).toMatchObject({ answer: '回传正文\n@codex 不应继续', unread: false });
+    expect((await again.list()).find((l: { id: string }) => l.id === answer.id)).toMatchObject({ answer: '回传正文\n@codex 不应继续', unread: false });
     await again.post(ask);
     expect(calls).toHaveLength(2);
+    expect((await quoteAnswer(again.headers)).status).toBe(202);
+    await expect.poll(() => calls.at(-1)?.prompt).toContain('回传正文');
+    expect(calls.at(-1)?.prompt).not.toContain('伪造回执');
     const removed = await fetch(web.url + '/api/sessions/' + b.id, { method: 'DELETE', headers: again.headers });
     expect(removed.ok).toBe(true);
     expect(await again.list()).toEqual([]);

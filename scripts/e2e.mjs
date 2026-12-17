@@ -131,15 +131,12 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     assert.equal(await page.locator('#f-avatar').count(), 0);
     await page.locator('#btn-close-studio').click();
 
-    await page.locator('#btn-toggle-right').click();
-    await page.locator('#panel-rules').waitFor();
-    assert.equal(await page.locator('#inspector-rail [role=tabpanel]:visible').count(), 1);
+    await page.locator('#btn-manage-agents').click();
     await page.locator('#cfg-preset').selectOption('arch-review');
     await page.locator('#preset-preview').waitFor();
     await page.locator('#btn-cancel-preset').click();
     assert.deepEqual((await state()).config.agents, initial.config.agents);
-    await page.locator('.role-edit').first().click();
-    await page.locator('#f-role:focus').waitFor();
+    await page.locator('.studio-node-row').first().click();
     await page.locator('#f-role').fill('测试角色');
     page.once('dialog', dialog => dialog.dismiss());
     await page.locator('#btn-close-studio').click();
@@ -150,18 +147,32 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
       page.locator('#btn-save-node').click(),
     ]);
     assert.deepEqual(edit.postDataJSON(), { role: '测试角色' });
-    await page.locator('.role-description').filter({ hasText: '测试角色' }).waitFor();
-    await page.locator('#tab-rules').press('ArrowRight');
+    await page.locator('#studio-backdrop').waitFor({ state: 'hidden' });
+    assert.equal((await state()).config.agents[0].role, '测试角色');
+    await page.locator('#btn-toggle-right').click();
+    await page.locator('#panel-rules').waitFor();
+    assert.equal(await page.locator('#panel-rules .panel-row').count(), 6);
+    assert.equal(await page.locator('#inspector-rail [role=tab]').count(), 0);
+    await page.locator('[aria-controls="panel-memory"]').press('Enter');
     await page.locator('#btn-edit-memory').click();
     await page.locator('#memory-textarea').fill('未保存的约定');
-    await page.locator('#tab-checks').click();
+    await page.locator('#inspector-back').click();
+    await page.locator('[aria-controls="panel-checks"]').click();
+    assert.equal(await page.locator('#telemetry-log').isVisible(), false);
+    await page.locator('.inspector-log summary').click();
+    await page.locator('#telemetry-log').waitFor();
+    await page.locator('#inspector-back').click();
+    await page.locator('[aria-controls="panel-checks"]').click();
     await page.locator('#doctor-results .doctor-row').first().waitFor();
-    await page.locator('#tab-memory').click();
+    await page.locator('#inspector-back').press('Escape');
+    await page.locator('[aria-controls="panel-checks"]:focus').waitFor();
+    await page.locator('[aria-controls="panel-memory"]').click();
     assert.equal(await page.locator('#memory-textarea').inputValue(), '未保存的约定');
     await page.locator('#btn-cancel-memory').click();
-    await page.locator('#tab-memory').press('Escape');
+    await page.locator('#inspector-back').press('Escape');
+    await page.locator('[aria-controls="panel-memory"]:focus').press('Escape');
     await page.locator('#btn-toggle-right[aria-expanded="false"]').waitFor();
-    console.log('PASS 智能体入口、编辑角色仅提交改动、预设取消、设置页签与草稿保留');
+    console.log('PASS 智能体入口、编辑角色仅提交改动、预设取消、面板导航与草稿保留');
 
     const draftInput = page.locator('#msg-input');
     await draftInput.fill('/sum');
@@ -189,7 +200,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
       throw new Error('Room still busy after 10s');
     }
 
-    // 1. 中文点名、接力传球与 Prompt Inspector TRACE
+    // 1. 中文点名、接力传球与消息操作
     await page.locator('#msg-input').fill('@甲方 验证接力');
     await page.locator('#btn-primary-action').click();
     const reply = page.locator('#timeline').getByText('乙方收到接力').first();
@@ -202,15 +213,10 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     const firstCard = page.locator('.msg-card.role-agent').first();
     assert.doesNotMatch(await firstCard.locator('.msg-head').innerText(), /🦊/);
     await firstCard.hover();
-    await firstCard.locator('[data-hover="trace"]').click();
-    const traceText = await firstCard.locator('.trace-panel').innerText();
-    assert.match(traceText, /PROMPT:/);
-    assert.match(traceText, /WINDOW:/);
-    assert.match(traceText, /TTFT:/);
-    assert.match(traceText, /首次启动 \d+ms/);
-    assert.match(traceText, /首正文 \d+ms/);
-    assert.match(traceText, /排队 \d+ms/);
-    console.log('PASS 中文点名、CLI 接力与 Prompt Inspector TRACE');
+    assert.deepEqual(await firstCard.locator('.msg-hover-bar button').allTextContents(), ['复制', '⑂ 分叉']);
+    assert.deepEqual(await page.locator('.msg-card.role-user').first().locator('.msg-hover-bar button').allTextContents(), ['⑂ 分叉']);
+    assert.equal(await page.locator('#timeline [data-hover=trace], #timeline [data-hover=pin], #timeline [data-hover=quote], #timeline [data-hover=mail]').count(), 0);
+    console.log('PASS 中文点名、CLI 接力与精简消息操作');
 
     const frame = page.locator('#html-preview iframe');
     assert.equal(await frame.count(), 0);
@@ -325,7 +331,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     if (await page.locator('#workspace.right-collapsed').count()) {
       await page.locator('#btn-toggle-right').click();
     }
-    await page.locator('#tab-memory').click();
+    await page.locator('[aria-controls="panel-memory"]').click();
     await page.locator('#insp-ledger').getByText('坚持零外部数据库').waitFor();
     await page.locator('#btn-pin-ledger').click();
     await page.locator('#brief-strip').waitFor({ state: 'visible' });
@@ -395,7 +401,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.locator('#btn-force-steer').waitFor({ state: 'visible' });
     const [steerRes] = await Promise.all([
       page.waitForResponse(url + '/api/message'),
-      page.locator('#btn-force-steer').click(),
+      (async () => { page.once('dialog', d => d.accept()); await page.locator('#btn-force-steer').click(); })(),
     ]);
     assert.equal(steerRes.status(), 202);
     const steerBody = await steerRes.json();
@@ -421,7 +427,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.locator('#btn-force-steer').waitFor({ state: 'visible' });
     const [targetedRes] = await Promise.all([
       page.waitForResponse(url + '/api/message'),
-      page.locator('#btn-force-steer').click(),
+      (async () => { page.once('dialog', d => d.accept()); await page.locator('#btn-force-steer').click(); })(),
     ]);
     assert.equal(targetedRes.status(), 202);
     const targetedBody = await targetedRes.json();
@@ -497,10 +503,10 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     // 引用只附上来源和摘录，不插入点名或预设问题。
     await page.locator('#msg-input').fill('保留草稿内容');
     const firstAgentCard = page.locator('.msg-card.role-agent').first();
-    const quoteButton = firstAgentCard.getByRole('button', { name: '引用', exact: true });
-    assert.equal(await quoteButton.count(), 1);
+    const grip = firstAgentCard.locator('.pass-handle');
+    assert.equal(await firstAgentCard.getByRole('button', { name: '引用', exact: true }).count(), 0);
     assert.equal(await firstAgentCard.getByRole('button', { name: /让队友反驳|追问/ }).count(), 0);
-    await quoteButton.click();
+    await grip.dragTo(draftInput);
     await page.locator('#composer-quote').waitFor({ state: 'visible' });
     assert.match(await page.locator('#composer-quote-title').innerText(), /甲方 #\d+/);
     assert.match(await page.locator('#composer-quote-body').innerText(), /甲方长回复/);
@@ -509,6 +515,39 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     assert.equal(await page.locator('#composer-quote').isVisible(), false);
     assert.equal(await page.locator('#msg-input').inputValue(), '保留草稿内容');
     await page.locator('#msg-input').fill('');
+
+    await grip.scrollIntoViewIfNeeded();
+    await grip.press('Enter');
+    await page.locator('#pass-picker input').fill('beta');
+    await page.locator('#pass-picker .pass-list button').first().click();
+    assert.equal(await draftInput.inputValue(), '@beta ');
+    await page.locator('#quote-actions').getByText('找漏洞').click();
+    assert.match(await draftInput.inputValue(), /漏洞/);
+    await draftInput.fill('@alpha @beta 误加点名');
+    assert.ok(await page.locator('#btn-primary-action').isDisabled());
+    await draftInput.press('Enter');
+    assert.equal(await draftInput.inputValue(), '@alpha @beta 误加点名');
+    assert.equal(await page.locator('#draft-target').innerText(), '接收人已变化');
+    await draftInput.fill('@beta 核对');
+    assert.ok(await page.locator('#btn-primary-action').isEnabled());
+    await page.locator('#btn-clear-quote').click();
+    await draftInput.fill('@甲方 原草稿');
+    const betaPill = page.locator('.node-pill[data-agent-id="beta"]');
+    await grip.dragTo(betaPill);
+    await page.locator('#pass-conflict [value=replace]').click();
+    await page.locator('#composer-quote').waitFor();
+    assert.equal(await draftInput.inputValue(), '@beta 原草稿');
+    await page.locator('#btn-clear-quote').click();
+    await draftInput.fill('');
+    await grip.hover();
+    await page.mouse.down();
+    await betaPill.hover();
+    await page.locator('.pass-ghost').waitFor();
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    assert.equal(await draftInput.inputValue(), '');
+    assert.ok(await page.locator('#composer-quote').isHidden());
+    assert.ok(await page.locator('#pass-picker').isHidden());
 
     const paragraph = firstAgentCard.locator(':scope > .md-body li').nth(3);
     await paragraph.evaluate(node => node.scrollIntoView({ block: 'center' }));
@@ -519,7 +558,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
       return selection.toString().trim();
     });
     await page.locator('#selection-actions').waitFor();
-    assert.deepEqual(await page.locator('#selection-actions button').allTextContents(), ['引用追问', '钉为约束']);
+    assert.deepEqual(await page.locator('#selection-actions button').allTextContents(), ['⠿']);
     await page.keyboard.press('Escape');
     assert.ok(await page.locator('#selection-actions').isHidden());
     assert.equal(await page.evaluate(() => window.getSelection().toString().trim()), selectedLine);
@@ -527,7 +566,18 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
       window.getSelection().removeAllRanges();
       window.getSelection().selectAllChildren(node);
     });
-    await page.locator('#selection-actions [data-selection="quote"]').click();
+    await page.locator('#selection-actions .pass-handle').dragTo(betaPill);
+    await page.locator('#composer-quote').waitFor();
+    assert.equal(await draftInput.inputValue(), '@beta ');
+    assert.ok((await page.locator('#composer-quote-body').innerText()).includes(selectedLine));
+    await page.locator('#btn-clear-quote').click();
+    await draftInput.fill('');
+    await paragraph.evaluate(node => {
+      window.getSelection().removeAllRanges();
+      window.getSelection().selectAllChildren(node);
+    });
+    await page.locator('#selection-actions .pass-handle').click();
+    await page.locator('#pass-picker').getByText('引用到输入框').click();
     assert.ok(selectedLine && (await page.locator('#composer-quote-body').innerText()).includes(selectedLine));
     await draftInput.fill('/rt');
     await page.locator('#command-popover .pop-item').first().press('Enter');
@@ -550,7 +600,8 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     const stageWidth = await page.evaluate(() => document.getElementById('timeline-scroll').clientWidth);
     assert.ok(stageWidth > 300, `Expected mobile timeline width > 300px, got ${stageWidth}`);
 
-    await quoteButton.press('Enter');
+    await grip.press('Enter');
+    await page.locator('#pass-picker').getByText('引用到输入框').click();
     assert.equal(await page.locator('#msg-input:focus').inputValue(), '');
     await page.locator('#msg-input').fill('@乙方 长消息测试 引用甲方');
     const [quotedRequest] = await Promise.all([
@@ -559,6 +610,8 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     ]);
     const quotedBody = quotedRequest.postDataJSON();
     assert.equal(quotedBody.text, '@乙方 长消息测试 引用甲方');
+    assert.equal(quotedBody.quote.kind, 'full');
+    assert.ok(quotedBody.quote.messageId);
     assert.equal(quotedBody.quote.senderId, 'alpha');
     assert.match(quotedBody.quote.excerpt, /甲方长回复/);
     await page.locator('.msg-card.role-user .msg-quote-ref', { hasText: '引用 甲方' }).first().waitFor();
@@ -570,9 +623,10 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.locator('.starter-card').first().waitFor();
     await page.locator('#drawer-backdrop').waitFor({ state: 'hidden' });
     await page.locator('#btn-toggle-right').click();
-    for (const tab of ['rules', 'memory', 'checks', 'files']) {
-      await page.locator('#tab-' + tab).click();
-      assert.ok(await page.locator('#panel-' + tab).evaluate(el => el.scrollWidth <= el.clientWidth));
+    for (const view of ['rules', 'memory', 'checks', 'files', 'concurrency']) {
+      if (view !== 'rules') await page.locator('[aria-controls="panel-' + view + '"]').click();
+      assert.ok(await page.locator('#panel-' + view).evaluate(el => el.scrollWidth <= el.clientWidth));
+      if (view !== 'rules') await page.locator('#inspector-back').click();
     }
     await page.locator('#btn-close-inspector').click();
     await page.locator('#btn-open-studio').click();
@@ -643,17 +697,14 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await changed.locator('[data-hover="diff"]').waitFor();
     const beforeMobile = page.viewportSize();
     await page.setViewportSize({ width: 320, height: 720 });
-    const more = changed.locator('.msg-more');
-    await more.scrollIntoViewIfNeeded();
-    assert.equal(await changed.locator('.msg-hover-bar button:visible').count(), 3);
-    await more.press('Enter');
-    await changed.locator('[data-hover="mail"]:visible').waitFor();
-    const menuRect = await changed.locator('.msg-secondary').boundingBox();
-    const scrollRect = await page.locator('#timeline-scroll').boundingBox();
-    assert.ok(menuRect.x >= 0 && menuRect.x + menuRect.width <= scrollRect.x + scrollRect.width);
+    const actions = changed.locator('.msg-hover-bar');
+    await actions.scrollIntoViewIfNeeded();
+    assert.deepEqual(await actions.locator('button:visible').allTextContents(), ['复制', '⑂ 分叉']);
+    assert.ok(await actions.evaluate(node => node.scrollWidth <= node.clientWidth));
+    await changed.locator('.pass-handle').press('Enter');
+    await page.locator('#pass-picker').getByText('引用到输入框').waitFor();
     await page.keyboard.press('Escape');
-    await changed.locator('.msg-more:focus').waitFor();
-    assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    await changed.locator('.pass-handle:focus').waitFor();
     await page.setViewportSize(beforeMobile);
     const writes = [];
     const recordDestructive = req => {
@@ -728,6 +779,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.locator('#btn-apply-preset').click();
     await page.locator('#preset-preview').waitFor({ state: 'hidden' });
     assert.notEqual((await state()).config.agents[0].role, '测试角色');
+    await page.locator('#btn-close-studio').click();
     console.log('PASS 新增智能体后成员同步、主动应用角色预设');
     await other.close();
     assert.deepEqual(errors, []);
@@ -743,7 +795,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     if (await page.locator('#workspace.right-collapsed').count()) {
       await page.locator('#btn-toggle-right').click();
     }
-    await page.locator('#tab-rules').click();
+    await page.locator('[aria-controls="panel-concurrency"]').click();
     if (await page.locator('#cfg-concurrency').inputValue() !== 'shared') {
       page.once('dialog', d => d.dismiss());
       await page.locator('#cfg-concurrency').selectOption('shared');
@@ -792,7 +844,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     if (await page.locator('#workspace.right-collapsed').count()) {
       await page.locator('#btn-toggle-right').click();
     }
-    await page.locator('#tab-rules').click();
+    await page.locator('[aria-controls="panel-concurrency"]').click();
     await page.locator('#cfg-concurrency').selectOption('serial');
     await page.locator('#btn-close-inspector').click();
 
@@ -831,9 +883,12 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await recipient.locator('#msg-input').press('Enter');
     await recipient.locator('.msg-card.role-agent').first().waitFor();
     const to = await currentRoom(recipient);
-    await page.locator('#timeline [data-hover=mail]').first().click();
+    await page.locator('#timeline .role-user .pass-handle').first().click();
+    assert.equal(await page.locator('#pass-picker .pass-list button').filter({ hasNotText: /^跨室 · / }).count(), 0);
+    await page.locator('#pass-picker input').fill(to.slice(-6));
+    await page.locator('#pass-picker .pass-list button').first().click();
     assert.ok(await page.locator('#mail-text').inputValue());
-    await page.locator('#mail-to').selectOption(to);
+    assert.equal(await page.locator('#mail-to').inputValue(), to);
     const mailbox = '**/api/room-messages';
     await page.route(mailbox, route => route.abort(), { times: 1 });
     await page.locator('#mail-mode').selectOption('ask');
@@ -852,6 +907,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.locator('#mail-mode').selectOption('notify');
     await page.locator('#mail-send').click();
     await page.locator('#mail-list').getByText(/已投递/).first().waitFor();
+    await page.locator('.mail-receipts summary').filter({ hasText: '已投递' }).first().waitFor();
     await recipient.locator('#mail-count').getByText('1').waitFor();
     await recipient.locator('#btn-mail').click();
     await recipient.locator('#mail-list').getByText(/转发自/).waitFor();
@@ -872,6 +928,15 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     assert.equal(await page.locator('#mail-to').inputValue(), to);
     await page.locator('#mail-mode').selectOption('ask');
     await page.locator('#mail-agent').selectOption('alpha');
+    await page.locator('#mail-text').fill('');
+    await page.locator('#mail-close').click();
+    await page.locator('.msg-card.role-agent .pass-handle').first().click();
+    await page.locator('#pass-picker input').fill(to.slice(-6));
+    await page.locator('#pass-picker .pass-list button').first().click();
+    assert.equal(await page.locator('#mail-to').inputValue(), to);
+    assert.equal(await page.locator('#mail-mode').inputValue(), 'notify');
+    await page.locator('#mail-mode').selectOption('ask');
+    await page.locator('#mail-agent').selectOption('alpha');
     await page.locator('#mail-text').fill('验收跨室问答');
     await page.screenshot({ path: join(shotsDir, 'mail-compose.png') });
     await page.locator('#mail-send').click();
@@ -886,7 +951,12 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.screenshot({ path: join(shotsDir, 'mail-mobile.png') });
     await page.setViewportSize(size);
     await page.locator('#mail-close').click();
-    console.log('PASS 跨室转发、未读、# 选室与只读单次回答');
+    const receipt = page.locator('.mail-receipts').filter({ hasText: '单次跨室回答完成' }).first();
+    await receipt.locator('summary').click();
+    await receipt.getByText('引用到本室草稿').click();
+    assert.match(await page.locator('#composer-quote-title').innerText(), /跨室回执/);
+    await page.locator('#btn-clear-quote').click();
+    console.log('PASS 跨室转发、未读、# 选室、只读单次回答和回执引用');
     assert.deepEqual(errors, []);
 
     // Same counters, different adapter semantics. Include an AGY cache larger than its fresh input.
@@ -914,3 +984,5 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     console.log('PASS Token 明细与悬浮提示按适配器显示缓存命中率');
   });
 });
+
+if (!process.argv.includes('--serve')) await import('./discussion-browser.mjs');

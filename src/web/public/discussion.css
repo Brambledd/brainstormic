@@ -1,0 +1,48 @@
+#discussion-nav:not([hidden]) {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border-dim);
+}
+#discussion-nav :is(button,select), .density-toggle {
+  border-radius: 7px;
+  border: 1px solid var(--border-dim);
+  padding: 5px 8px;
+  background: white;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 12px;
+}
+#discussion-nav select { max-width: 110px; }
+#discussion-nav button:hover, .density-toggle:hover { background: var(--bg-input); }
+.msg-card.tracked { outline: 2px solid var(--node-color); outline-offset: 2px; }
+.density-toggle { display: none; }
+#timeline:is([data-density=brief],[data-density=milestones]) { gap: 7px; }
+#timeline:is([data-density=brief],[data-density=milestones]) .density-foldable:not(.density-open,.search-active) .density-toggle { display: inline-block; }
+#timeline[data-density=brief] .density-foldable:not(.density-open,.search-active) > .md-body { max-height: 4.8em; overflow: hidden; }
+#timeline[data-density=milestones] .density-foldable:not(.density-open,.search-active) > :not(.msg-head,.mail-receipts) { display: none; }
+#timeline[data-density=milestones] .density-foldable:not(.density-open,.search-active) .msg-head { margin-bottom: -10px; }
+#wf-outline {
+  width: min(650px, 94vw);
+  max-height: 86dvh;
+  padding: 18px;
+  border: 1px solid var(--border-dim);
+  border-radius: 15px;
+  margin: auto;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+#wf-outline header { display: flex; align-items: center; justify-content: space-between; color: var(--text-primary); }
+#wf-outline :is(button, select) { background: white; border: 1px solid var(--border-dim); padding: 7px 10px; border-radius: 8px; cursor: pointer; }
+#wf-outline button:disabled { opacity: .5; cursor: default; }
+#wf-outline #wf-restore { background: var(--accent-ink); color: white; }
+#wf-outline :is(details,p), #wf-summary { margin: 10px 0; }
+#wf-outline summary { cursor: pointer; }
+#wf-sources { max-height: 38dvh; overflow-y: auto; }
+#wf-sources label { display: block; padding: 7px; overflow-wrap: anywhere; background: var(--bg-input); margin: 3px 0; cursor: pointer; border-radius: 6px; }
+#wf-sources input { margin-right: 9px; }
+#wf-suggestion-preview { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20dvh; overflow: auto; }
+#wf-outline::backdrop { background: #23262b40; }

@@ -214,10 +214,10 @@ function padSeq(seq: number): string {
 function buildMessageSource(msg: Message): { readonly header: string; readonly trimmed: string } {
   const tag = msg.phase ? ` [${msg.phase}]` : '';
   const header = `### ${msg.senderName}${tag}`;
-  const rawQuote = msg.meta?.quote as { seq?: number; senderName?: string; excerpt?: string } | undefined;
+  const rawQuote = msg.meta?.quote as { kind?: string; seq?: number; senderName?: string; excerpt?: string } | undefined;
   const quotePrefix =
     rawQuote && typeof rawQuote.excerpt === 'string' && rawQuote.excerpt.trim()
-      ? `> [引用${rawQuote.seq != null ? ` ${padSeq(rawQuote.seq)}` : ''}${rawQuote.senderName ? ` ${rawQuote.senderName}` : ''}] ${rawQuote.excerpt.trim()}\n\n`
+      ? `> [引用${rawQuote.kind === 'selection' ? '·用户摘录' : ''}${rawQuote.seq != null ? ` ${padSeq(rawQuote.seq)}` : ''}${rawQuote.senderName ? ` ${rawQuote.senderName}` : ''}] ${rawQuote.excerpt.trim()}\n\n`
       : '';
   return {
     header,
@@ -320,6 +320,10 @@ function buildTimelineEntries(
   return { entries, totalChars, hadGaps };
 }
 
+export function messageCharLimit(budget: number) {
+  return Math.min(budget, Math.max(800, Math.floor(budget * 0.45)));
+}
+
 function selectWindowedMessages(messages: readonly Message[], budgetChars: number): WindowSelectionResult {
   const safeBudget = Math.max(0, Math.floor(budgetChars));
   if (messages.length === 0 || safeBudget === 0) {
@@ -333,7 +337,7 @@ function selectWindowedMessages(messages: readonly Message[], budgetChars: numbe
   }
 
   // Cap per-message size without allowing the 800-char floor to exceed tiny budgets.
-  const perMessageCap = Math.min(safeBudget, Math.max(800, Math.floor(safeBudget * 0.45)));
+  const perMessageCap = messageCharLimit(safeBudget);
 
   // Fast path: walk newest -> oldest; if every candidate fits within budgetChars, preserve exact legacy behavior.
   const normalSelected: WindowedMessage[] = [];

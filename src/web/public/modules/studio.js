@@ -391,7 +391,16 @@ function collectStudioPayload() {
 }
 
 let returnFocus;
-export async function openNodeStudio(editAgentId = null, focusRole = false) {
+export function openRolePresets() {
+  void openNodeStudio();
+  el.cfgPreset.focus();
+}
+
+export async function openNodeStudio(editAgentId = null) {
+  el.cfgPreset.options.length = 1;
+  for (const preset of state.presets) el.cfgPreset.add(new Option(preset.name, preset.id));
+  el.cfgPreset.value = '';
+  el.presetPreview.classList.add('hidden');
   returnFocus = document.activeElement;
   document.querySelector('.chassis').inert = true;
   hooks.closeAllPopovers();
@@ -409,8 +418,7 @@ export async function openNodeStudio(editAgentId = null, focusRole = false) {
     renderTemplateGallery();
   }
 
-  if (focusRole && state.studioEditingId) el.fRole.focus();
-  else el.btnCloseStudio.focus();
+  el.btnCloseStudio.focus();
 
   try {
     const data = await apiFetch('/api/providers');
@@ -439,6 +447,33 @@ export function closeNodeStudio() {
 }
 
 export function bindStudioEvents() {
+  function resetPreset() {
+    el.cfgPreset.value = '';
+    if (el.presetPreview.contains(document.activeElement)) el.cfgPreset.focus();
+    el.presetPreview.classList.add('hidden');
+  }
+  el.cfgPreset.addEventListener('change', () => {
+    const preset = state.presets.find(p => p.id === el.cfgPreset.value);
+    el.presetPreview.classList.toggle('hidden', !preset);
+    el.presetDescription.textContent = preset?.description || '';
+  });
+  el.btnCancelPreset.addEventListener('click', resetPreset);
+  el.btnApplyPreset.addEventListener('click', async () => {
+    const presetId = el.cfgPreset.value;
+    if (!presetId) return;
+    el.btnApplyPreset.disabled = true;
+    el.cfgPreset.disabled = el.btnCancelPreset.disabled = true;
+    try {
+      await apiFetch('/api/config', { method: 'PATCH', body: JSON.stringify({ presetId }) });
+      resetPreset();
+      toast('已应用角色预设');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      el.cfgPreset.disabled = el.btnCancelPreset.disabled = el.btnApplyPreset.disabled = false;
+    }
+  });
+
   el.btnManageAgents?.addEventListener('click', () => void openNodeStudio(null));
   el.btnCloseStudio?.addEventListener('click', closeNodeStudio);
   el.studioBackdrop?.addEventListener('click', (e) => {
