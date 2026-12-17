@@ -36,6 +36,7 @@ import {
   scheduleLiveBayRender,
 } from './timeline.js';
 import { invalidateVisualCache } from './visuals.js';
+import { scheduleWorkflowPreview, syncWorkflowMonitor } from './workflow.js';
 
 export function applyStateSync(snapshot, patch = false) {
   const prevWorkspaceId = state.workspaceId;
@@ -93,6 +94,7 @@ export function applyStateSync(snapshot, patch = false) {
   state.isBusy = snapshot.isBusy;
   state.strictBlind = Boolean(snapshot.strictBlind);
   state.activeProtocol = snapshot.activeProtocol || null;
+  state.workflowProgress = snapshot.workflowProgress || null;
   state.pinnedBrief = snapshot.pinnedBrief || '';
   state.verifiers = snapshot.verifiers || [];
   state.compaction = snapshot.compaction || null;
@@ -121,6 +123,7 @@ export function applyStateSync(snapshot, patch = false) {
   state.totalTokens = snapshot.totalTokens || 0;
 
   hydrateActiveTurns(snapshot.activeTurns);
+  syncWorkflowMonitor();
 
   if (!prevSessionId || workspaceChanged) {
     if (workspaceChanged) state.doctorById.clear();
@@ -316,6 +319,7 @@ export function handleWireEvent(ev) {
         renderHeaderAndConsole();
       }
       appendMessageCard(ev.message, true);
+      if (ev.message.meta?.runId) syncWorkflowMonitor();
       const wsMeta = ev.message?.meta?.workspaceChanges;
       if (
         ev.message?.role !== 'user' &&
@@ -377,6 +381,7 @@ export function handleWireEvent(ev) {
       const turn = ensureActiveTurn(ev.agentId, ev.agentName);
       turn.lastActivityAt = Date.now();
       turn.text += ev.text;
+      scheduleWorkflowPreview(ev.agentId);
       turn.tool = '';
       scheduleLiveBayRender();
       break;
@@ -431,7 +436,16 @@ export function handleWireEvent(ev) {
       pushTelemetry(ev.detail, 'phase');
       break;
 
+    case 'workflow_progress':
+      state.workflowProgress = ev.progress;
+      state.isBusy = true;
+      renderHeaderAndConsole();
+      syncWorkflowMonitor();
+      break;
+
     case 'protocol_state':
+      if (!ev.protocol && state.activeProtocol === 'workflow') state.isBusy = state.activeTurns.size > 0;
+      if (!ev.protocol) state.workflowProgress = null;
       if (!ev.protocol) state.strictBlind = false;
       state.activeProtocol = ev.protocol || null;
       renderHeaderAndConsole();

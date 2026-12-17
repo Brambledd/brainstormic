@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { CheckpointManager } from '../src/core/checkpoint.js';
 import { DEFAULT_CONFIG } from '../src/core/config.js';
 import { BrainstormRoom } from '../src/core/room.js';
 import { SessionStore } from '../src/core/store.js';
@@ -195,6 +196,7 @@ describe('Batch 3: Workspace Checkpoints (Non-Git) & Non-Destructive Compaction'
 
   it('exposes checkpoint diff/rollback (including 409) and /api/compact over HTTP', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'brainstormic-b3-http-'));
+    const generateDiff = vi.spyOn(CheckpointManager.prototype, 'generateTurnDiffResult');
     let handle: Awaited<ReturnType<typeof startWebServer>> | undefined;
     try {
       writeFileSync(join(tempDir, 'notes.txt'), 'line1\n', 'utf-8');
@@ -245,6 +247,8 @@ describe('Batch 3: Workspace Checkpoints (Non-Git) & Non-Destructive Compaction'
       const diffJson = (await diffRes.json()) as { files: Array<{ path: string; patch: string }> };
       expect(diffJson.files[0]?.path).toBe('notes.txt');
       expect(diffJson.files[0]?.patch).toContain('+line2');
+      expect(generateDiff).toHaveBeenCalledTimes(1);
+      generateDiff.mockClear();
 
       // Conflict triggers HTTP 409
       writeFileSync(join(tempDir, 'notes.txt'), 'manual override\n', 'utf-8');
@@ -261,6 +265,7 @@ describe('Batch 3: Workspace Checkpoints (Non-Git) & Non-Destructive Compaction'
         body: JSON.stringify({ force: true }),
       });
       expect(forceRes.status).toBe(200);
+      expect(generateDiff).not.toHaveBeenCalled();
       expect(readFileSync(join(tempDir, 'notes.txt'), 'utf-8')).toBe('line1\n');
 
       const compactRes = await fetch(`${handle.url}/api/compact`, {
@@ -281,6 +286,7 @@ describe('Batch 3: Workspace Checkpoints (Non-Git) & Non-Destructive Compaction'
         }
       }
     } finally {
+      generateDiff.mockRestore();
       await handle?.close().catch(() => undefined);
       rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }

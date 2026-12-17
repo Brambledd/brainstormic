@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { computeLineDiff, countLineChanges } from './checkpoint-diff.js';
 import type { TurnAttribution, TurnWorkspaceChangeSummary } from './types.js';
 
 const IGNORED_DIRS = new Set([
@@ -26,7 +27,6 @@ const IGNORED_DIRS = new Set([
 const MAX_SCAN_FILES = 15_000;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_CACHE_BYTES = 64 * 1024 * 1024;
-const MAX_DIFF_LINES_PER_FILE = 400;
 
 interface CachedFileBlob {
   readonly size: number;
@@ -43,6 +43,7 @@ export interface WorkspaceSnapshot {
 }
 
 export interface CheckpointFileEntry {
+  readonly estimated?: boolean;
   readonly path: string;
   readonly kind: 'added' | 'modified' | 'deleted';
   readonly beforeHash?: string;
@@ -75,6 +76,8 @@ export type TurnDiffResult =
     };
 
 export interface DiffFileView {
+  readonly estimated?: boolean;
+  readonly missingObject?: boolean;
   readonly path: string;
   readonly kind: 'added' | 'modified' | 'deleted';
   readonly insertions: number;
@@ -135,136 +138,6 @@ function sha1Hex(buf: Buffer): string {
   return createHash('sha1').update(buf).digest('hex');
 }
 
-/**
- * Simple Myers-like LCS line diff producing unified diff lines & accurate +/- counts
- * while bounding DP work cleanly for very large files.
- */
-function computeLineDiff(beforeText: string, afterText: string): {
-  readonly insertions: number;
-  readonly deletions: number;
-  readonly hunks: string[];
-  readonly truncated: boolean;
-} {
-  const aLines = beforeText === '' ? [] : beforeText.replace(/\r\n/g, '\n').split('\n');
-  const bLines = afterText === '' ? [] : afterText.replace(/\r\n/g, '\n').split('\n');
-  if (aLines.length > 0 && aLines.at(-1) === '') aLines.pop();
-  if (bLines.length > 0 && bLines.at(-1) === '') bLines.pop();
-
-  if (aLines.length === 0 && bLines.length === 0) {
-    return { insertions: 0, deletions: 0, hunks: [], truncated: false };
-  }
-
-  // Fallback for huge files to prevent O(M*N) quadratic allocation
-  if (aLines.length * bLines.length > 250_000) {
-    const patchLines = [
-      ...aLines.slice(0, MAX_DIFF_LINES_PER_FILE / 2).map((l) => `-${l}`),
-      ...bLines.slice(0, MAX_DIFF_LINES_PER_FILE / 2).map((l) => `+${l}`),
-    ];
-    return {
-      insertions: bLines.length,
-      deletions: aLines.length,
-      hunks: [`@@ -1,${aLines.length} +1,${bLines.length} @@`, ...patchLines],
-      truncated: aLines.length + bLines.length > MAX_DIFF_LINES_PER_FILE,
-    };
-  }
-
-  const m = aLines.length;
-  const n = bLines.length;
-  const width = n + 1;
-  const dp = new Uint32Array((m + 1) * width);
-
-  for (let i = m - 1; i >= 0; i -= 1) {
-    for (let j = n - 1; j >= 0; j -= 1) {
-      if (aLines[i] === bLines[j]) {
-        dp[i * width + j] = dp[(i + 1) * width + (j + 1)]! + 1;
-      } else {
-        const down = dp[(i + 1) * width + j]!;
-        const right = dp[i * width + (j + 1)]!;
-        dp[i * width + j] = down >= right ? down : right;
-      }
-    }
-  }
-
-  const ops: Array<{ op: ' ' | '-' | '+'; text: string; aLine: number; bLine: number }> = [];
-  let i = 0;
-  let j = 0;
-  let insertions = 0;
-  let deletions = 0;
-
-  while (i < m && j < n) {
-    if (aLines[i] === bLines[j]) {
-      ops.push({ op: ' ', text: aLines[i]!, aLine: i + 1, bLine: j + 1 });
-      i += 1;
-      j += 1;
-    } else if (dp[(i + 1) * width + j]! >= dp[i * width + (j + 1)]!) {
-      ops.push({ op: '-', text: aLines[i]!, aLine: i + 1, bLine: j + 1 });
-      deletions += 1;
-      i += 1;
-    } else {
-      ops.push({ op: '+', text: bLines[j]!, aLine: i + 1, bLine: j + 1 });
-      insertions += 1;
-      j += 1;
-    }
-  }
-  while (i < m) {
-    ops.push({ op: '-', text: aLines[i]!, aLine: i + 1, bLine: j + 1 });
-    deletions += 1;
-    i += 1;
-  }
-  while (j < n) {
-    ops.push({ op: '+', text: bLines[j]!, aLine: i + 1, bLine: j + 1 });
-    insertions += 1;
-    j += 1;
-  }
-
-  // Group into compact unified diff hunks with 3 lines of context
-  const CONTEXT = 3;
-  const changedIndices: number[] = [];
-  for (let k = 0; k < ops.length; k += 1) {
-    if (ops[k]!.op !== ' ') changedIndices.push(k);
-  }
-  if (changedIndices.length === 0) {
-    return { insertions: 0, deletions: 0, hunks: [], truncated: false };
-  }
-
-  const ranges: Array<[number, number]> = [];
-  for (const idx of changedIndices) {
-    const start = Math.max(0, idx - CONTEXT);
-    const end = Math.min(ops.length - 1, idx + CONTEXT);
-    const last = ranges.at(-1);
-    if (last && start <= last[1] + 1) {
-      last[1] = Math.max(last[1], end);
-    } else {
-      ranges.push([start, end]);
-    }
-  }
-
-  const outLines: string[] = [];
-  let truncated = false;
-  for (const [start, end] of ranges) {
-    const slice = ops.slice(start, end + 1);
-    const firstA = slice.find((o) => o.op !== '+')?.aLine ?? (slice[0]?.aLine ?? 1);
-    const firstB = slice.find((o) => o.op !== '-')?.bLine ?? (slice[0]?.bLine ?? 1);
-    const countA = slice.filter((o) => o.op !== '+').length;
-    const countB = slice.filter((o) => o.op !== '-').length;
-    outLines.push(`@@ -${firstA},${countA} +${firstB},${countB} @@`);
-    for (const item of slice) {
-      if (outLines.length >= MAX_DIFF_LINES_PER_FILE) {
-        truncated = true;
-        break;
-      }
-      outLines.push(`${item.op}${item.text}`);
-    }
-    if (truncated) break;
-  }
-
-  if (truncated) {
-    outLines.push(`... [Diff 已截断至前 ${MAX_DIFF_LINES_PER_FILE} 行]`);
-  }
-
-  return { insertions, deletions, hunks: outLines, truncated };
-}
-
 export class CheckpointManager {
   private readonly rootDir: string;
   private readonly objectsDir: string;
@@ -296,8 +169,12 @@ export class CheckpointManager {
   private readObject(hash: string): Buffer | null {
     if (!/^[a-f0-9]{40}$/.test(hash)) return null;
     const objPath = join(this.objectsDir, hash);
-    if (!existsSync(objPath)) return null;
-    return readFileSync(objPath);
+    try {
+      return readFileSync(objPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw err;
+    }
   }
 
   private manifestPath(sessionId: string, turnId: string): string {
@@ -457,7 +334,7 @@ export class CheckpointManager {
       } else if (beforeBlob.sha1 !== afterBlob.sha1) {
         this.storeObject(beforeBlob.sha1, beforeBlob.content);
         this.storeObject(afterBlob.sha1, afterBlob.content);
-        const delta = computeLineDiff(
+        const delta = countLineChanges(
           beforeBlob.content.toString('utf-8'),
           afterBlob.content.toString('utf-8'),
         );
@@ -469,8 +346,7 @@ export class CheckpointManager {
           kind: 'modified',
           beforeHash: beforeBlob.sha1,
           afterHash: afterBlob.sha1,
-          insertions: delta.insertions,
-          deletions: delta.deletions,
+          ...delta,
         });
       }
     }
@@ -516,6 +392,7 @@ export class CheckpointManager {
     return {
       checkpointId: turnId,
       changedFiles: files.length,
+      ...(files.some((file) => file.estimated) ? { estimated: true } : {}),
       added,
       modified,
       deleted,
@@ -568,11 +445,17 @@ export class CheckpointManager {
 
     const diffs: DiffFileView[] = [];
     for (const entry of manifest.files) {
-      const beforeBuf = entry.beforeHash ? this.readObject(entry.beforeHash) : Buffer.alloc(0);
-      const afterBuf = entry.afterHash ? this.readObject(entry.afterHash) : Buffer.alloc(0);
-      const beforeText = beforeBuf ? beforeBuf.toString('utf-8') : '';
-      const afterText = afterBuf ? afterBuf.toString('utf-8') : '';
-      const computed = computeLineDiff(beforeText, afterText);
+      const before = entry.kind === 'added' ? '' : this.readObject(entry.beforeHash ?? '')?.toString('utf8');
+      const after = entry.kind === 'deleted' ? '' : this.readObject(entry.afterHash ?? '')?.toString('utf8');
+      if (before === undefined || after === undefined) {
+        diffs.push({
+          path: entry.path, kind: entry.kind, insertions: entry.insertions, deletions: entry.deletions,
+          patch: '', truncated: false, missingObject: true,
+          ...(entry.estimated ? { estimated: true } : {}),
+        });
+        continue;
+      }
+      const computed = computeLineDiff(before, after);
       const header = [
         `--- ${entry.kind === 'added' ? '/dev/null' : `a/${entry.path}`}`,
         `+++ ${entry.kind === 'deleted' ? '/dev/null' : `b/${entry.path}`}`,
@@ -581,8 +464,9 @@ export class CheckpointManager {
       diffs.push({
         path: entry.path,
         kind: entry.kind,
-        insertions: entry.insertions,
-        deletions: entry.deletions,
+        insertions: computed.insertions,
+        deletions: computed.deletions,
+        ...(computed.estimated ? { estimated: true } : {}),
         patch: header,
         truncated: computed.truncated,
       });

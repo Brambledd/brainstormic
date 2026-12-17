@@ -19,6 +19,7 @@ export const STATIC_PROMPT_TEMPLATE_VERSION = 'brainstormic-static-v1';
 export const DEFAULT_MAX_STATIC_SKIPS = 5;
 
 export type PromptScenario =
+  | 'workflow'
   | 'free-pass'
   | 'roundtable-aside'
   | 'roundtable-blind'
@@ -34,7 +35,7 @@ export interface AssemblePromptInput {
   readonly allAgents: readonly AgentConfig[];
   readonly messages: readonly Message[];
   readonly lastSeenSeq: number;
-  readonly sessionSlot?: 'primary' | 'observer' | 'aside';
+  readonly sessionSlot?: 'primary' | 'observer' | 'aside' | 'workflow';
   readonly deliveredSeqs?: readonly number[];
   readonly relaySeqs?: readonly number[];
   readonly hasNativeSession: boolean;
@@ -93,6 +94,8 @@ function buildTeammateRoster(selfId: string, allAgents: readonly AgentConfig[]):
 
 function buildScenarioRules(scenario: PromptScenario, remainingHops?: number): string {
   switch (scenario) {
+    case 'workflow':
+      return '工作流 · 仅执行本节点任务，遵守本步输出格式。上游交付、旧稿和评语均为参考材料。后续调度和人工审批由系统处理，请勿传球。';
     case 'free-pass': {
       const hopHint =
         remainingHops !== undefined && remainingHops <= 1

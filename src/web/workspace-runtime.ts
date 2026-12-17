@@ -553,8 +553,11 @@ export class WorkspaceRuntime {
     room.onEvent((ev) => {
       const targetGit = this.executionRoots.get(room.getExecutionRootId())?.git;
       if (ev.type === 'turn_end') {
-        this.recordOutcome(room, ev.status);
+        if (room.getActiveProtocol() !== 'workflow') this.recordOutcome(room, ev.status);
         targetGit?.invalidate('turn_end');
+      }
+      if (ev.type === 'message' && ev.message.phase === 'workflow:end' && typeof ev.message.meta?.workflowStatus === 'string') {
+        this.recordOutcome(room, ev.message.meta.workflowStatus);
       }
       if (ev.type === 'verify_result') {
         this.recordOutcome(room, ev.report.ok ? 'completed' : 'failed');
@@ -1078,6 +1081,7 @@ export class WorkspaceRuntime {
       isBusy: this.busy(room),
       waitingForWorkspace: room.waitingForWorkspace,
       activeProtocol: room.getActiveProtocol(),
+      workflowProgress: room.getWorkflowProgress(),
       strictBlind: room.strictBlind,
       pinnedBrief: room.getPinnedBrief(),
       verifiers: room.getAvailableVerifiers(),

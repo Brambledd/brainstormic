@@ -469,6 +469,10 @@ async function applyCommandChoice(item) {
   closeAllPopovers();
 
   switch (item.id) {
+    case 'workflow':
+      updatePrimaryButton();
+      hooks.openWorkflow();
+      break;
     case 'rt':
       setComposerMode('roundtable');
       break;
@@ -711,7 +715,7 @@ function setDirectedAction(action, recipient) {
 }
 
 export function updatePrimaryButton() {
-  const busy = state.isBusy || state.activeTurns.size > 0;
+  const busy = state.isBusy || state.activeTurns.size > 0 || state.activeProtocol === 'workflow';
   const text = el.msgInput.value.trim();
   const hasText = text.length > 0;
 
@@ -735,20 +739,27 @@ export function updatePrimaryButton() {
       routePreview.text === text && routePreview.routing !== routing) toast('目标状态已变化，当前将' + routing);
   routePreview = { text, routing, session: curScope };
   const blockedByWorkspace = Boolean(state.removedWorkspace || (state.workspaceAvailability && state.workspaceAvailability !== 'ready'));
-  document.getElementById('stop-all').classList.toggle('hidden', !busy || hasText);
+  const workflow = state.activeProtocol === 'workflow';
+  document.getElementById('stop-all').classList.toggle('hidden', !busy || (hasText && !workflow));
   el.btnPrimaryAction.disabled = !hasText || blockedByWorkspace;
   el.btnPrimaryAction.classList.remove('mode-abort', 'mode-steer', 'mode-concurrent', 'mode-inbox');
   const isRoundtable = state.activeProtocol === 'roundtable';
   const isVote = state.activeProtocol === 'vote';
   const allTargetsRunningAside =
     targets.length > 0 && targets.every((a) => state.activeTurns.get(a.id)?.isAside);
-  const canForceSteer = busy && hasText && !isVote && (!isRoundtable || allTargetsRunningAside);
+  const canForceSteer = busy && hasText && !isVote && !workflow && (!isRoundtable || allTargetsRunningAside);
   if (el.btnForceSteer) {
     el.btnForceSteer.classList.toggle('hidden', !canForceSteer);
   }
 
   if (busy) {
     if (hasText) {
+      if (workflow) {
+        el.btnPrimaryAction.disabled = true;
+        el.btnPrimaryAction.textContent = '工作流运行中';
+        el.btnPrimaryAction.title = '请等待当前工作流完成或停止本会话';
+        return;
+      }
       if (isVote) {
         el.btnPrimaryAction.disabled = true;
         el.btnPrimaryAction.textContent = '投票中';
@@ -805,6 +816,7 @@ async function submitComposer(forceMode) {
   const text = el.msgInput.value.trim();
 
   if (!text) return;
+  if (state.activeProtocol === 'workflow') return toast('请先等待工作流完成或停止本会话');
   if (state.removedWorkspace) {
     return toast('当前工作区已从列表移除，请先返回启动项目或选择其他工作区。', 'error');
   }

@@ -9,7 +9,7 @@ export type AdapterKind =
 
 export type RoomMode = 'free-pass' | 'roundtable' | 'vote';
 
-export type ActiveProtocol = 'roundtable' | 'vote';
+export type ActiveProtocol = 'roundtable' | 'vote' | 'workflow';
 
 export type FallbackTargetPolicy = 'last-responder' | 'all' | 'first';
 
@@ -503,6 +503,7 @@ export interface DecisionLedger {
 }
 
 export type RoomEvent =
+  | { readonly type: 'workflow_progress'; readonly progress: import('./workflow-runner.js').WorkflowProgress }
   | { readonly type: 'message'; readonly message: Message }
   | {
       readonly type: 'turn_start';
@@ -685,6 +686,7 @@ export interface SessionSummary extends SessionMeta {
 }
 
 export interface TurnWorkspaceChangeSummary {
+  readonly estimated?: boolean;
   readonly checkpointId: string;
   readonly changedFiles: number;
   readonly added: readonly string[];

@@ -301,6 +301,8 @@ function buildFileRow(f, onClick, quickAction = null) {
   const delHtml = typeof f.deletions === 'number' ? `<span class="git-del">−${f.deletions}</span>` : '';
   const fallbackStat = !addHtml && !delHtml ? '<span class="git-muted">—</span>' : '';
   const subParts = [];
+  if (f.missingObject) subParts.push('快照缺失，仅显示记录值');
+  else if (f.estimated) subParts.push('行数为估算值');
   if (f.oldPath) subParts.push(`${f.oldPath} → ${f.path}`);
   else subParts.push(dir || '项目根目录');
   if (f.protected) subParts.push('受保护');
@@ -776,6 +778,8 @@ function renderTurnTab() {
           statusCode: f.kind === 'added' ? 'A' : f.kind === 'deleted' ? 'D' : 'M',
           additions: f.insertions,
           deletions: f.deletions,
+          estimated: f.estimated,
+          missingObject: f.missingObject,
         };
         el.gitFilesList.appendChild(buildFileRow(entryLike, () => openTurnSnapshotFileDiff(f, snap)));
       }

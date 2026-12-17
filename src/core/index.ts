@@ -12,3 +12,6 @@ export * from './hooks.js';
 export * from './presets.js';
 export * from './workspace-coordinator.js';
 export * from './room.js';
+export * from './workflow.js';
+export * from './workflow-presets.js';
+export * from './workflow-runner.js';

@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { CodexAdapter } from '../adapters/codex.js';
 import { CheckpointManager, type RollbackResult, type TurnDiffReport, type TurnDiffResult, type WorkspaceSnapshot } from './checkpoint.js';
-import { assembleTurnPrompts, type PromptScenario, type StaticDeliveryDecision } from './context.js';
+import { assembleTurnPrompts, truncateHeadTail, type PromptScenario, type StaticDeliveryDecision } from './context.js';
+import { callLimit, checkOutput, compileWorkflow, downstream, outputInstruction, WorkflowError, type Dispatch, type SavedWorkflow } from './workflow.js';
+import { scheduleWorkflow, type WorkflowProgress } from './workflow-runner.js';
 import { resolveSecretValue } from './config.js';
 import { PassLoopTracker } from './guards.js';
 import { TurnInboxManager } from './inbox.js';
@@ -384,6 +386,8 @@ export class BrainstormRoom {
   private readonly asideSessions = new Map<string, AgentSessionSlot>();
   private blindPhase: 'strict' | 'collaborative' | null = null;
   private activeProtocol: ActiveProtocol | null = null;
+  private workflowProgress?: WorkflowProgress;
+  private readonly approvals = new Map<string, { attempt: number; decide: (approved: boolean) => void }>();
   /** Every agent turn started in this room, in start order — the room's execution history. */
   private readonly turns: TurnRecord[] = [];
   /** Live state of the turns that are running, keyed by turn id (one slot per turn, never per member). */
@@ -647,7 +651,7 @@ export class BrainstormRoom {
    */
   private getPendingWork(): Array<{ readonly agent: AgentConfig; readonly retryOf?: string }> {
     const lastUser = this.lastUserMessage();
-    if (!lastUser || lastUser.phase === 'roundtable:topic' || lastUser.phase === 'vote:call') return [];
+    if (!lastUser || lastUser.phase === 'roundtable:topic' || lastUser.phase === 'vote:call' || lastUser.phase === 'workflow:call') return [];
 
     const latest = new Map<string, TurnRecord>();
     for (const turn of this.turns) {
@@ -1053,7 +1057,7 @@ export class BrainstormRoom {
     return this.activeCompaction;
   }
 
-  private checkTurnCheckpointAttribution(turnId: string): {
+  checkTurnCheckpointAttribution(turnId: string): {
     readonly ok: true;
   } | {
     readonly ok: false;
@@ -1454,9 +1458,10 @@ export class BrainstormRoom {
 
   private saveAgentSlotState(
     agentId: string,
-    slotKind: 'primary' | 'observer' | 'aside',
+    slotKind: 'primary' | 'observer' | 'aside' | 'workflow',
     nextSlot: AgentSessionSlot,
   ): void {
+    if (slotKind === 'workflow') return; // Each step owns a fresh, disposable native session.
     if (slotKind === 'aside') {
       this.asideSessions.set(agentId, nextSlot);
       return;
@@ -2367,7 +2372,8 @@ export class BrainstormRoom {
           text: `🔒 ${writeLeaseHolderName} 正在持有工作区写锁，${agent.name} 本轮自动以只读参谋视角并发参与。`,
         });
       }
-      const slotKind = scenario === 'roundtable-aside' ? 'aside' : downgradedToReadOnly ? 'observer' : 'primary';
+      const isolated = scenario === 'workflow';
+      const slotKind = isolated ? 'workflow' : scenario === 'roundtable-aside' ? 'aside' : downgradedToReadOnly ? 'observer' : 'primary';
       const startEvent = {
         type: 'turn_start' as const, startedAt,
         agentId: agent.id, agentName: agent.name, hop, phase,
@@ -2412,7 +2418,7 @@ export class BrainstormRoom {
 
       const persistedRoot = this.getAgentState(agent.id);
       let runtimeState: AgentSessionSlot =
-        slotKind === 'aside'
+        isolated ? { lastSeenSeq: 0 } : slotKind === 'aside'
           ? this.asideSessions.get(agent.id)
             ? { ...this.asideSessions.get(agent.id)! }
             : { lastSeenSeq: 0 }
@@ -2454,7 +2460,7 @@ export class BrainstormRoom {
         this.saveAgentSlotState(agent.id, slotKind, runtimeState);
       }
 
-      const inboxConfig = this.inboxManager.openTurn({
+      const inboxConfig = isolated ? undefined : this.inboxManager.openTurn({
         turnId: turn.id,
         agentId: agent.id,
         agentName: agent.name,
@@ -2536,7 +2542,7 @@ export class BrainstormRoom {
           ? this.getActiveTurns().filter((t) => t.turnId !== turn.id && t.agentId !== agent.id)
           : undefined;
         const isStatelessHttp = agent.adapter === 'openai-api' || agent.adapter === 'anthropic-api';
-        const projectMemory = !this.meta.disableProjectMemory ? loadProjectMemory(this.memoryCwd).content : '';
+        const projectMemory = !isolated && !this.meta.disableProjectMemory ? loadProjectMemory(this.memoryCwd).content : '';
         latestVisibleSeq = messagesForContext.at(-1)?.seq ?? 0;
         const assembled = assembleTurnPrompts({
           agent,
@@ -2549,8 +2555,8 @@ export class BrainstormRoom {
           hasNativeSession: Boolean(runtimeState.sessionId),
           permissionMode: effectivePermissionMode,
           ...(projectMemory ? { projectMemory } : {}),
-          pinnedBrief: this.meta.pinnedBrief,
-          ...(this.activeCompaction ? { activeCompaction: this.activeCompaction } : {}),
+          pinnedBrief: isolated ? undefined : this.meta.pinnedBrief,
+          ...(!isolated && this.activeCompaction ? { activeCompaction: this.activeCompaction } : {}),
           scenario,
           taskInstruction,
           directMessageFrom,
@@ -3629,6 +3635,165 @@ export class BrainstormRoom {
 
   private supportsReadOnly(agent: AgentConfig): boolean {
     return resolveAdapterCapabilities(this.adapters.get(agent.adapter), agent.adapter).supportsReadOnly;
+  }
+
+  workflowMembers(): AgentConfig[] {
+    return this.getEnabledAgents().filter(a => this.adapters.has(a.adapter) && this.supportsReadOnly(a));
+  }
+
+  getWorkflowProgress(): WorkflowProgress | undefined {
+    return this.workflowProgress;
+  }
+
+  decideWorkflow(body: Record<string, unknown>): void {
+    if (typeof body.approved !== 'boolean' || typeof body.nodeId !== 'string' ||
+        typeof body.runId !== 'string' || !Number.isSafeInteger(body.attempt)) throw new WorkflowError('审批参数无效。');
+    const gate = this.approvals.get(body.nodeId);
+    if (this.workflowProgress?.runId !== body.runId || !gate || gate.attempt !== body.attempt) {
+      throw new WorkflowError('审批已处理或运行已变化，请查看最新进度。', 409);
+    }
+    gate.decide(body.approved);
+  }
+
+  /** Validate the entire graph synchronously before the web layer acknowledges the run. */
+  runWorkflow(input: SavedWorkflow, question: string): Promise<void> {
+    const topic = question.trim();
+    if (!topic || topic.length > 24000) throw new WorkflowError('请输入 1 至 24000 个字符的工作流任务。');
+    const flow = compileWorkflow(input);
+    const roster = this.workflowMembers();
+    const agents = new Map<string, AgentConfig>();
+    flow.nodes.forEach((node, i) => {
+      if (node.kind === 'collect') return;
+      const agent = roster.find(a => a.id === node.agentId);
+      if (!agent) throw new WorkflowError('第 ' + (i + 1) + ' 步的成员不在当前讨论室或不支持只读执行，请重新选择。');
+      agents.set(node.id, { ...agent });
+    });
+    const limit = this.config.maxTurnsPerWave ?? 0;
+    if (limit > 0 && callLimit(flow) > limit) throw new WorkflowError('含返工的工作流超过当前单次调用上限 ' + limit + '。');
+    const ref = { workflowId: input.id, workflowRevision: input.revision, workflowName: flow.name };
+    return this.runWithWaveController(async wave => {
+      this.activeProtocol = 'workflow';
+      this.emit({ type: 'protocol_state', protocol: 'workflow' });
+      const meta = { ...ref, runId: wave.waveId };
+      let result = '工作流异常停止，未执行后续步骤。';
+      let workflowStatus = 'failed';
+      let rejected = false;
+      try {
+        const request = this.addMessage({
+          role: 'user', senderId: 'user', senderName: 'You', content: topic,
+          phase: 'workflow:call', meta: { ...meta, workflow: flow },
+        });
+        const steps = await scheduleWorkflow<TurnOutcome & { draft?: Message; dispatch?: Dispatch[] }>(flow, {
+          signal: wave.signal,
+          onChange: steps => {
+            this.workflowProgress = { runId: wave.waveId, steps };
+            this.emit({ type: 'workflow_progress', progress: this.workflowProgress });
+          },
+          approve: (node, attempt, signal) => new Promise<boolean>(resolve => {
+            const step = flow.nodes.indexOf(node) + 1;
+            const finish = (approved: boolean) => {
+              this.approvals.delete(node.id);
+              signal.removeEventListener('abort', cancel);
+              resolve(approved);
+            };
+            const cancel = () => finish(false);
+            signal.addEventListener('abort', cancel, { once: true });
+            this.approvals.set(node.id, { attempt, decide: approved => {
+              finish(approved);
+              if (!approved) {
+                rejected = true;
+                wave.controller.abort();
+              }
+              this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', phase: 'workflow:decision',
+                content: '第 ' + step + ' 步 · 第 ' + attempt + ' 次交付' + (approved ? '已获人工批准。' : '已被人工拒绝，工作流中止。'),
+                meta: { ...meta, approvalNode: node.id, attempt, approved } });
+            } });
+            this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', phase: 'workflow:approval',
+              content: '第 ' + step + ' 步 · ' + agents.get(node.id)!.name + ' 的第 ' + attempt + ' 次交付需要人工审批。',
+              meta: { ...meta, approvalNode: node.id, attempt } });
+          }),
+          execute: async (node, parents, signal, { attempt, retry }) => {
+            const index = flow.nodes.indexOf(node);
+            const phase = '工作流 ' + (index + 1) + '/' + flow.nodes.length + (attempt > 1 ? ' · 第 ' + attempt + ' 轮' : '');
+            const parentSeqs = parents.map(p => p.message!.seq);
+            const stepMeta = { ...meta, nodeId: node.id, step: index + 1, stepCount: flow.nodes.length, parentSeqs, attempt };
+            const deliveries = parents.map(p => {
+              if (!p.dispatch) return p.message!.content + (p.draft ? '\n[通过稿 #' + p.draft.seq + ']\n' + p.draft.content : '');
+              const item = p.dispatch.find(d => d.to === node.id);
+              if (!item) throw new WorkflowError('未找到本节点的分派内容。');
+              return item.task;
+            });
+            if (node.kind === 'collect') {
+              const links = parents.map((p, i) => p.agent.name + ' · #' + p.message!.seq + (p.draft ? '（通过稿 #' + p.draft.seq + '）' : '') +
+                (p.dispatch ? '\n' + deliveries[i] : ''));
+              this.addMessage({
+                role: 'system', senderId: 'system', senderName: 'System', phase, meta: stepMeta,
+                content: '汇集 ' + links.length + ' 份交付，详见上方回答。\n\n' + links.join('　'),
+              });
+              return { status: 'completed' };
+            }
+            const incoming = flow.edges.filter(e => e.to === node.id);
+            const children = downstream(flow, node);
+            const choices = children.filter(n => n.kind !== 'collect').map(n => {
+              const agent = agents.get(n.id)!;
+              return { id: n.id, name: agent.name, role: agent.role?.slice(0, 200) || '', task: n.task.slice(0, 240) };
+            });
+            const includeTopic = !incoming.length || incoming[0]!.includeTopic;
+            const retryShare = retry ? Math.floor(this.config.contextBudgetChars / 4) : 0;
+            const budget = this.config.contextBudgetChars - 2 * retryShare;
+            const original = includeTopic ? truncateHeadTail(topic, parents.length ? Math.floor(budget / 2) : budget) : '';
+            const share = Math.floor((budget - original.length) / Math.max(1, parents.length));
+            const taskInstruction = [
+              original && '[用户原题]\n' + original,
+              parents.length < incoming.length && '[汇聚情况] 本步采用 ' + parents.length + ' / ' + incoming.length + ' 份上游交付。',
+              ...parents.map((p, i) => '[上游交付 · ' + p.agent.name + ' · #' + p.message!.seq + ']\n' +
+                truncateHeadTail(deliveries[i]!, share)),
+              retry && '[上一版]\n' + truncateHeadTail(retry.previous.message!.content, retryShare),
+              retry && '[返工意见] 根据以下评审修改上一版，重新提交完整交付。\n' + truncateHeadTail(retry.feedback, retryShare),
+              '[本步任务]\n' + node.task,
+              outputInstruction(node, choices),
+            ].filter(Boolean).join('\n\n');
+            const outcome = await this.executeAgentTurn({
+              agent: agents.get(node.id)!, scenario: 'workflow', phase, hop: 0, waveId: wave.waveId, waveContext: wave,
+              signal, replyToSeq: request.seq, parentTurnId: parents.length === 1 ? parents[0]!.turn?.id : undefined,
+              visibleMessagesSnapshot: [], forceReadOnly: true, taskInstruction, messageMeta: stepMeta,
+            });
+            if (outcome.status === 'completed' && outcome.message?.content.trim()) {
+              const checked = checkOutput(node, outcome.message.content, children);
+              return { status: 'completed', decision: checked.decision, feedback: checked.feedback,
+                targets: checked.dispatch?.map(d => d.to),
+                value: { ...outcome, dispatch: checked.dispatch, draft: node.revisions ? parents[0]!.message : undefined } };
+            }
+            return { status: outcome.status === 'canceled' ? 'canceled' : 'failed', reason: outcome.error };
+          },
+        });
+        const delivered = steps.at(-1)?.status === 'completed';
+        const incomplete = steps.filter(s => s.status !== 'completed').length;
+        const inactive = steps.filter(s => s.inactive).length;
+        const terminal = flow.nodes.at(-1)!;
+        const approvedDraft = delivered && terminal.revisions && this.getMessages().findLast(m =>
+          m.meta?.runId === wave.waveId && m.meta?.nodeId === steps.at(-1)?.inputs[0]);
+        const delivery = approvedDraft ? '，通过稿为回答 #' + approvedDraft.seq + '。'
+          : !incomplete ? '，最后一步为最终交付。'
+          : inactive === incomplete ? '，按条件跳过 ' + inactive + ' 步。'
+          : '，其中 ' + incomplete + ' 步未完成，已按汇聚策略交付。';
+        const canceled = wave.signal.aborted || (steps.some(s => s.status === 'canceled') &&
+          !steps.some(s => s.status === 'failed') && !steps.at(-1)?.inactive);
+        workflowStatus = delivered ? 'completed' : canceled ? 'canceled' : 'failed';
+        result = delivered ? '工作流已完成 · 共 ' + steps.length + ' 步' + delivery
+          : wave.budget.trippedReason || (workflowStatus === 'canceled'
+            ? rejected ? '人工审批未通过，工作流已中止。' : '工作流已中止。'
+            : '工作流执行失败，' + (steps.find(s => s.status === 'failed')?.reason || steps.at(-1)?.reason || '未满足最终交付条件。'));
+      } finally {
+        this.approvals.clear();
+        const progress = this.workflowProgress;
+        this.workflowProgress = undefined;
+        this.activeProtocol = null;
+        this.emit({ type: 'protocol_state', protocol: null });
+        this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', content: result,
+          phase: 'workflow:end', meta: { ...meta, progress, workflowStatus } });
+      }
+    });
   }
 
   protocolRoster(kind: 'roundtable' | 'vote') {

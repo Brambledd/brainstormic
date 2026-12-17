@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BRAINSTORMIC · 多模型讨论室</title>
     <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/workflow.css" />
   </head>
   <body>
     <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -16,6 +17,7 @@
       <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
       <symbol id="i-settings" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3M12 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm6 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"/></symbol>
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+      <symbol id="i-flow" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="15" width="8" height="6" rx="1.5"/><path d="M7 9v7q0 2 2 2h4"/></symbol>
       <symbol id="i-tools" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 14h6v6h-6zM4 14h6v6H4zM14 7h6m-3-3v6"/></symbol>
       <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v5q0 6 8 10 8-4 8-10V6zM9 12l2 2 4-4"/></symbol>
       <symbol id="i-pin" viewBox="0 0 24 24"><path d="m14 3 7 7-2 1-5 4-1 5-9-9 5-1 4-5zM8 16l-5 5"/></symbol>
@@ -111,6 +113,9 @@
           <div class="session-list" id="session-list"></div>
           <button class="rail-agents rail-add-ws hidden" type="button" id="btn-add-workspace" aria-haspopup="dialog">
             <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加工作区
+          </button>
+          <button class="rail-agents" type="button" id="btn-workflows" aria-haspopup="dialog" title="编辑和运行当前工作区的工作流">
+            <svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>工作流
           </button>
           <button class="rail-agents" type="button" id="btn-manage-agents" aria-haspopup="dialog" title="所有工作区共享智能体定义与凭据">
             <svg class="icon" aria-hidden="true"><use href="#i-team"/></svg>智能体管理<span id="agent-count"></span>
@@ -527,6 +532,115 @@
       <div class="git-dialog-foot" id="ws-dialog-foot"></div>
     </dialog>
 
+    <!-- Workflow editor and read-only run snapshot -->
+    <dialog id="workflow-dialog" aria-labelledby="wf-title">
+      <header class="wf-row wf-header">
+        <strong id="wf-title"><svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>工作流</strong>
+        <strong id="wf-run-name" hidden></strong>
+        <select id="wf-library" aria-label="当前工作区的工作流"></select>
+        <button id="wf-new">新建</button>
+        <button id="wf-presets" aria-haspopup="dialog">预设</button>
+        <button id="wf-save">保存</button>
+        <button id="wf-copy">另存为</button>
+        <button id="wf-close" aria-label="关闭工作流"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="wf-body">
+        <div class="wf-left">
+          <div class="wf-row wf-toolbar">
+            <select id="wf-agent" aria-label="添加讨论室成员"></select>
+            <button id="wf-add">＋ 添加节点</button>
+            <button id="wf-parallel" title="与选中节点共享上下游，独立执行">＋ 并行分支</button>
+            <button id="wf-collect" title="汇集所有末端回答，不再调用模型" hidden>汇集结果</button>
+            <button id="wf-arrange">自动排列</button>
+          </div>
+          <div id="wf-viewport">
+            <div id="wf-board" aria-label="工作流画布">
+              <svg id="wf-lines" aria-hidden="true"></svg>
+              <div id="wf-nodes"></div>
+              <div id="wf-empty">
+                <svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>
+                <strong>从第一位成员开始</strong>
+                <span>选择上方成员，添加节点并写下任务。</span>
+                <button id="wf-from-preset" aria-haspopup="dialog">从预设开始</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <aside class="wf-panel" id="wf-editor">
+          <label>工作流名称<input id="wf-name" maxlength="64" placeholder="例如，需求分析与评审" /></label>
+          <div class="wf-row wf-info"><span id="wf-version"></span><button id="wf-remove">删除工作流</button></div>
+          <section id="wf-properties" hidden>
+            <div class="wf-row"><strong id="wf-step">节点设置</strong><button id="wf-delete">移除节点</button></div>
+            <label>执行成员<select id="wf-member"></select></label>
+            <label>本步任务<textarea id="wf-task" maxlength="4000" rows="4" placeholder="本步需要完成什么？"></textarea></label>
+            <div id="wf-delivery">
+              <label>输出格式<select id="wf-format">
+                <option value="text">自由文本</option>
+                <option value="json">JSON 对象</option>
+                <option value="decision">评审决策 · 通过或修改</option>
+                <option value="route">智能路由 · 选择一位专家</option>
+                <option value="assign">主从调度 · 分派子任务</option>
+                <option value="handoff">专家交接 · 作答或转交</option>
+                <option value="swarm">自由协作 · 作答或传球</option>
+              </select></label>
+              <label id="wf-retry-label" hidden>评审要求修改时<select id="wf-retry">
+                <option value="0">按下游连线分流</option>
+                <option value="1">上游返工，最多 1 次</option>
+                <option value="2">上游返工，最多 2 次</option>
+                <option value="3">上游返工，最多 3 次</option>
+              </select></label>
+              <div id="wf-format-note" class="wf-info" hidden></div>
+              <label id="wf-approval-label"><input type="checkbox" id="wf-approval" />交付前需要人工审批</label>
+            </div>
+            <label id="wf-parent-label">上游节点<select id="wf-parent"></select></label>
+            <div id="wf-parents"></div>
+            <div id="wf-conditions"></div>
+            <label id="wf-join-label" hidden>汇聚条件
+              <select id="wf-join">
+                <option value="all">全部成功</option>
+                <option value="settled">全部结束，至少一个成功</option>
+                <option value="any">首个成功就继续</option>
+                <option value="quorum">至少 N 个成功就继续</option>
+              </select>
+            </label>
+            <label id="wf-min-label" hidden>至少成功数<select id="wf-min"></select></label>
+            <label id="wf-context-label">传递内容<select id="wf-context"><option value="both">用户原题和上游回答</option><option value="previous">仅上游回答</option></select></label>
+            <div id="wf-input-note">首步接收用户原题</div>
+            <button id="wf-insert">＋ 在此节点后插入一步</button>
+          </section>
+          <div class="wf-info">每步独立只读，只接收指定输入。不同成员最多 4 路并发，同一成员排队执行。满足汇聚条件后会停止不再需要的分支。</div>
+        </aside>
+        <aside class="wf-panel" id="wf-monitor" hidden>
+          <div id="wf-summary" role="status"></div>
+          <button id="wf-next-approval" hidden></button>
+          <div id="wf-detail"></div>
+          <section id="wf-gate" hidden>
+            <strong id="wf-gate-name"></strong>
+            <div class="wf-row">
+              <button id="wf-reject">拒绝并中止</button>
+              <button id="wf-approve">批准交付</button>
+            </div>
+          </section>
+        </aside>
+      </div>
+      <footer>
+        <div id="wf-status" role="status"></div>
+        <button id="wf-stop" hidden>停止本次工作流</button>
+        <div class="wf-row">
+          <textarea id="wf-topic" rows="2" maxlength="24000" aria-label="本次任务" placeholder="输入本次任务，结果将显示在当前讨论室"></textarea>
+          <button id="wf-run">运行工作流</button>
+        </div>
+      </footer>
+    </dialog>
+    <dialog id="wf-gallery" aria-labelledby="wf-gallery-title">
+      <header>
+        <strong id="wf-gallery-title">工作流预设</strong>
+        <button id="wf-gallery-close" aria-label="关闭预设"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <p id="wf-gallery-note"></p>
+      <div id="wf-templates"></div>
+      <p>选择预设会创建可编辑的草稿。保存后可在本工作区复用。</p>
+    </dialog>
     <!-- ── Node Studio Modal (Manual CLI / API Onboarding & Management) ─── -->
     <div class="modal-backdrop hidden" id="studio-backdrop">
       <div class="studio-modal" role="dialog" aria-modal="true" aria-label="智能体管理">

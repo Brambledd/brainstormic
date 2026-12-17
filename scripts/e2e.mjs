@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { appendFile, writeFile } from 'node:fs/promises';
 import { withFixture, runBrowser, fixtureInput } from './e2e-fixture.mjs';
+import { verifyWorkflow, verifyParallelWorkflow, verifyReviewWorkflow, verifyWorkflowPresets } from './workflow-browser.mjs';
 
 await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal }) => {
   const manual = process.argv.includes('--serve');
@@ -41,7 +42,20 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
         console.log('收到普通纸条接力完成');
         process.exit(0);
       }
-      if (prompt.includes('串行长任务')) {
+      if (input.includes('验收智能路由')) {
+        console.log(input.includes('[分派要求]') ? '{"tasks":[{"to":"strategy","task":"仅交给策略专家"}]}'
+          : input.includes('仅交给策略专家') ? '策略专家已接手' : '不应调用');
+      } else if (input.includes('验收评审返工')) {
+        if (input.includes('[本步任务]\\n起草说明')) console.log(input.includes('[返工意见]') ? '修订稿含成本' : '第一稿');
+        else if (input.includes('[本步任务]\\n复核说明')) console.log(JSON.stringify({
+          decision: input.includes('修订稿含成本') ? 'pass' : 'revise', feedback: input.includes('修订稿含成本') ? '成本已列明' : '请补充成本',
+        }));
+        else console.log(input.includes('修订稿含成本') ? '已交付通过稿' : '缺少稿件');
+      } else if (input.includes('验收条件分流')) {
+        console.log(input.includes('[本步任务]\\n决策') ? '{"decision":"revise","feedback":"缺少成本"}' : '处理修改');
+      } else if (input.includes('并行检查等待放行') && !input.includes('[上游交付')) {
+        waitForSignal('workflow', () => console.log(isBeta ? '分支乙交付' : '分支甲交付'));
+      } else if (prompt.includes('串行长任务')) {
         waitForSignal('serial', () => console.log('串行长任务完成'));
       } else if (prompt.includes('跨页观察')) {
         waitForSignal(prompt.includes('三室') ? 'three' : 'watch', () => console.log('后台任务独立完成'));
@@ -709,6 +723,16 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await tab3.close();
     assert.deepEqual(errors, []);
     console.log('PASS P1-B 三室共享并行、重叠禁回滚、串行排队等待与取消');
+
+    await verifyWorkflow(page, shotsDir);
+    await idle();
+    await verifyParallelWorkflow(page, shotsDir, release);
+    await idle();
+    await verifyReviewWorkflow(page, shotsDir);
+    await idle();
+    await verifyWorkflowPresets(page, shotsDir);
+    await idle();
+    assert.deepEqual(errors, []);
 
     // Same counters, different adapter semantics. Include an AGY cache larger than its fresh input.
     await page.evaluate(async () => {

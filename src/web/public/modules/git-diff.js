@@ -396,7 +396,10 @@ export function openTurnSnapshotFileDiff(file, snapshotMeta) {
     onClick: () => el.gitDialog.close(),
   });
 
-  const reason = file.truncated ? '快照内容过长已截断（历史差异只读）' : '';
+  const reason = [
+    file.estimated && '超出逐行比较上限，未确认的部分按整段替换估算',
+    file.truncated && '快照内容过长已截断（历史差异只读）',
+  ].filter(Boolean).join(' · ');
   if (!el.gitDialog.open) el.gitDialog.showModal();
 
   renderDiffViewer({
@@ -405,7 +408,9 @@ export function openTurnSnapshotFileDiff(file, snapshotMeta) {
     sourceLabel: '回合快照',
     filePath: file.path,
     patch: file.patch || '',
-    emptyReason: file.patch ? reason : '该文件在快照中无文本差异可展示（可能为空文件或二进制文件）。',
+    emptyReason: file.missingObject
+      ? '快照对象缺失，无法还原差异。列表中的行数来自原始记录。'
+      : file.patch ? reason : '该文件在快照中无文本差异可展示（可能为空文件或二进制文件）。',
     footerMeta: '历史回合快照仅作审查参考，实际提交以当前仓库暂存区为准',
     actions,
   });

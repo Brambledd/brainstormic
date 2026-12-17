@@ -27,6 +27,7 @@ import {
   setRightPanelMode,
 } from './modules/inspector.js';
 import { connectSse } from './modules/sse.js';
+import { openWorkflow, openWorkflowRun } from './modules/workflow.js';
 import { getRoomAgents, state, toast } from './modules/state.js';
 import { bindStudioEvents, closeNodeStudio, initStudio, openNodeStudio } from './modules/studio.js';
 import {
@@ -67,6 +68,7 @@ initGitPanel({
 });
 
 initTimeline({
+  openWorkflowRun,
   setComposerMode,
   updatePrimaryButton,
   renderNodesAndInspector,
@@ -88,6 +90,7 @@ initInspector({
 });
 
 initComposer({
+  openWorkflow,
   openNodeStudio,
   openRolePresets,
   openGitPanel: () => openGitPanel('repo'),
@@ -106,6 +109,10 @@ bindTimelineEvents();
 bindInspectorEvents();
 bindComposerEvents();
 bindStudioEvents();
+document.getElementById('btn-workflows').addEventListener('click', () => {
+  closeAllPopovers();
+  openWorkflow();
+});
 bindGitEvents();
 
 restoreLayout();

@@ -8,6 +8,8 @@ import { sanitizeAgentForClient } from '../core/config.js';
 import { loadProjectMemory, saveProjectMemory } from '../core/memory.js';
 import { TaskNotAcceptedError } from '../core/room.js';
 import { SessionStore } from '../core/store.js';
+import { WorkflowLibrary, WorkflowError } from '../core/workflow.js';
+import { workflowPresets } from '../core/workflow-presets.js';
 import type {
   AdapterKind,
   AgentAdapter,
@@ -889,6 +891,39 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         return;
       }
 
+      if (pathname === '/api/workflows' && method === 'GET') {
+        const progress = room.getWorkflowProgress();
+        const members = room.workflowMembers().map(({ id, name }) => ({ id, name }));
+        sendJson(res, 200, {
+          ...(progress ? {
+            progress,
+            launch: room.getMessages().findLast(m => m.phase === 'workflow:call' && m.meta?.runId === progress.runId),
+          } : {}),
+          workflowVersion: 2,
+          items: new WorkflowLibrary(runtime.cwd).list(),
+          members, presets: workflowPresets(),
+        });
+        return;
+      }
+      if (pathname === '/api/workflows' && method === 'POST') {
+        const body = await readBody(true);
+        const library = new WorkflowLibrary(runtime.cwd);
+        if (body.action === 'decide') {
+          room.decideWorkflow(body);
+          sendJson(res, 200, { ok: true });
+        } else if (body.action === 'run') {
+          requireIdleRoom();
+          const flow = library.get(body.id, body.revision);
+          startProtocol(res, () => room.runWorkflow(flow, typeof body.topic === 'string' ? body.topic : ''));
+        } else if (body.action === 'save') {
+          sendJson(res, 200, { item: library.save(body) });
+        } else if (body.action === 'remove') {
+          library.remove(body.id, body.revision);
+          sendJson(res, 200, { ok: true });
+        } else throw new RequestError(400, '未知工作流操作。');
+        return;
+      }
+
       if (method === 'POST' && pathname === '/api/roundtable') {
         const body = await readBody(true);
         const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
@@ -994,8 +1029,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       if (checkpointRollbackMatch?.[1]) {
         const body = await readBody(true);
         const turnId = decodeURIComponent(checkpointRollbackMatch[1]);
-        const attrCheck = room.getCheckpointDiffResult(turnId);
-        if (!attrCheck.ok && attrCheck.code === 'CHECKPOINT_UNATTRIBUTABLE') {
+        // Preserve attribution errors even while busy. rollbackTurn validates the manifest under the lease.
+        const attrCheck = room.checkTurnCheckpointAttribution(turnId);
+        if (!attrCheck.ok) {
           sendJson(res, 409, { error: attrCheck.error, code: attrCheck.code });
           return;
         }
@@ -1020,6 +1056,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
       if (method === 'POST' && pathname === '/api/stop') {
         const body = await readBody(false);
+        if (body.runId !== undefined && (!room.getWorkflowProgress() || room.getWorkflowProgress()?.runId !== body.runId)) {
+          throw new RequestError(409, '该工作流已结束，未中止其他任务。');
+        }
         const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
         const turnId = typeof body.turnId === 'string' && body.turnId.trim() ? body.turnId.trim() : undefined;
         const aborted = runtime.stop(room, agentId || turnId ? { agentId, turnId } : undefined);
@@ -1468,7 +1507,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       sendJson(res, 405, { error: 'Method Not Allowed' });
     } catch (err) {
       const status =
-        err instanceof RequestError
+        err instanceof RequestError || err instanceof WorkflowError
           ? err.status
           : err instanceof TaskNotAcceptedError
             ? 409

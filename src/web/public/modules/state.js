@@ -5,6 +5,7 @@ export { SWATCH_COLORS };
 export const COMMAND_ITEMS = [
   { id: 'rt', cmd: '/rt', title: '圆桌脑暴 (RT-3)', desc: '全员盲发防锚定 → 交叉质询 → 扇入综合', tag: 'PROTOCOL' },
   { id: 'vote', cmd: '/vote', title: '独立投票 (VOTE)', desc: '各模型独立论证并自动计票表决', tag: 'PROTOCOL' },
+  { id: 'workflow', cmd: '/workflow', title: '工作流', desc: '搭建顺序与并行分支，汇集回答或交给成员综合', tag: 'PROTOCOL' },
   { id: 'sum', cmd: '/sum', title: '一键提炼总结', desc: '梳理当前讨论的共识、分歧与下一步', tag: 'ACTION' },
   { id: 'compact', cmd: '/compact', title: '非破坏性里程碑压缩', desc: '折叠早期上下文为结构化摘要，保留全部原始记录与分叉', tag: 'CONTEXT' },
   { id: 'verify', cmd: '/verify', title: '运行客观验证器', desc: '执行 typecheck/test 等白名单验证并锚定讨论证据', tag: 'VERIFY' },
@@ -74,6 +75,7 @@ export const state = {
   concurrencyExpanded: false,
   concurrencyPromptDismissed: false,
   activeProtocol: null,
+  workflowProgress: null,
   pinnedBrief: '',
   verifiers: [],
   compaction: null,

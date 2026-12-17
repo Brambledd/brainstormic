@@ -296,6 +296,8 @@ export function renderHeaderAndConsole() {
   const busy = state.isBusy || state.activeTurns.size > 0;
   if (state.executionRootId !== 'primary' && state.executionAvailable === false) {
     el.stateLabel.textContent = '工作树不可用 · 只读历史';
+  } else if (state.workflowProgress?.steps.some(s => s.status === 'approval')) {
+    el.stateLabel.textContent = state.activeTurns.size ? '运行中 · 待审批' : '等待人工审批';
   } else if (state.waitingForWorkspace) {
     const blocker = state.waitingInfo?.blockerAgentName;
     const queuedAt = Number(state.waitingInfo?.queuedAt || 0);
@@ -740,10 +742,14 @@ export function appendMessageCard(msg, scroll = true) {
       : turnStatus === 'canceled'
         ? '<span class="msg-badge badge-cancel">CANCELED</span>'
         : '';
+  const workflowLabel = msg.phase === 'workflow:call' ? '启动 · ' + msg.meta?.workflowName
+    : msg.phase === 'workflow:approval' ? '人工审批'
+    : msg.phase === 'workflow:decision' ? '审批结果'
+    : msg.phase === 'workflow:end' ? '结束 · ' + msg.meta?.workflowName : '';
   const phaseBadge = isAsideMsg
     ? '<span class="msg-badge badge-aside">旁路协作</span>'
     : msg.phase
-      ? `<span class="msg-badge">${escapeAttr(msg.phase)}</span>`
+      ? `<span class="msg-badge">${escapeAttr(workflowLabel || msg.phase)}</span>`
       : '';
   const inboxDelivery = msg.meta?.delivery === 'inbox' || msg.meta?.delivery === 'mixed';
   const inboxBadgeHtml = inboxDelivery
@@ -760,7 +766,7 @@ export function appendMessageCard(msg, scroll = true) {
   const deltaCardHtml = hasWorkspaceDelta
     ? `<button type="button" class="turn-delta-card" data-turn-delta="1" title="查看本轮文件改动快照（新增 ${wsChanges.added?.length || 0} / 修改 ${wsChanges.modified?.length || 0} / 删除 ${wsChanges.deleted?.length || 0}）">
         <svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg>
-        <strong>本轮改动 · ${wsChanges.changedFiles} 个文件</strong>
+        <strong>本轮改动 · ${wsChanges.changedFiles} 个文件${wsChanges.estimated ? '（行数估算）' : ''}</strong>
         <span class="turn-delta-counts"><span class="git-add">+${wsChanges.insertions || 0}</span><span class="git-del">−${wsChanges.deletions || 0}</span></span>
         <span class="turn-delta-go">查看差异 ›</span>
       </button>`
@@ -892,6 +898,14 @@ export function appendMessageCard(msg, scroll = true) {
     ${hoverBarHtml}
   `;
 
+  if (['workflow:call', 'workflow:end', 'workflow:approval'].includes(msg.phase) && msg.meta?.runId) {
+    const button = document.createElement('button');
+    button.className = 'wf-view-run';
+    button.type = 'button';
+    button.textContent = msg.phase === 'workflow:approval' ? '查看审批' : '查看运行图';
+    button.addEventListener('click', () => hooks.openWorkflowRun(msg.meta.runId, msg.meta.approvalNode));
+    card.append(button);
+  }
   if (msg.role === 'agent') registerFileReferences(card, msg.id);
   const collapseBtn = card.querySelector('.msg-collapse-btn');
   const expandFooter = card.querySelector('.msg-expand-footer');
