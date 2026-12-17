@@ -105,12 +105,24 @@
 .wf-panel label { display: grid; gap: 5px; color: var(--text-secondary); margin-bottom: 10px; }
 .wf-panel .wf-row { justify-content: space-between; }
 .wf-info, #wf-input-note { color: var(--text-muted); font-size: 12px; }
+#workflow-dialog .wf-info:has(#wf-version) { flex-wrap: wrap; }
+#workflow-dialog #wf-forget { font-size: 12px; padding: 4px; border-color: transparent; }
 #workflow-dialog :is(#wf-delete,#wf-remove) { font-size: 12px; color: var(--accent-red); padding: 4px; border-color: transparent; }
 #wf-properties { border-block: 1px solid var(--border-dim); margin: 12px 0; padding: 12px 0; }
 #wf-properties .wf-row { margin-bottom: 10px; }
 #wf-insert { width: 100%; margin-top: 8px; }
 #workflow-dialog footer { border-top: 1px solid var(--border-dim); padding: 11px 18px 15px; }
-#wf-status { color: var(--text-secondary); font-size: 12px; margin-bottom: 7px; overflow-wrap: anywhere; }
+.wf-feedback { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
+#wf-status { flex: 1; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+#workflow-dialog .wf-feedback button { font-size: 12px; padding: 4px 7px; }
+#workflow-dialog[data-monitor] .wf-feedback button { display: none; }
+#workflow-dialog[data-monitor] .wf-feedback { margin: 0; }
+#workflow-dialog .wf-card[data-issue] { border-style: dashed; border-color: #b48b58; }
+@media (max-width: 520px) {
+  .wf-feedback { flex-wrap: wrap; gap: 4px; }
+  .wf-feedback #wf-status { flex-basis: 100%; }
+  #workflow-dialog .wf-feedback button { flex: 1; }
+}
 #wf-status[data-error=true] { color: var(--accent-red); }
 #workflow-dialog #wf-topic { flex: 1; max-height: 100px; }
 @media (max-width: 740px) {

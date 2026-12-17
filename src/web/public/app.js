@@ -3,6 +3,7 @@ import {
   closeAllPopovers,
   initComposer,
   insertIntoComposer,
+  openBriefPopover,
   openEffortPopover,
   openMembersPopover,
   setComposerMode,
@@ -68,6 +69,7 @@ initGitPanel({
 });
 
 initTimeline({
+  openBriefPopover,
   openWorkflowRun,
   setComposerMode,
   updatePrimaryButton,

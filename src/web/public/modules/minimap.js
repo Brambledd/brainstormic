@@ -208,6 +208,7 @@ class TimelineMinimap {
       .join('');
     this.liveDotsEl.innerHTML = dots;
     this.liveDotsEl.title = `${count} 个节点正在生成，点击跳回实时输出`;
+    this.liveDotsEl.setAttribute('aria-label', this.liveDotsEl.title);
     this.liveDotsEl.classList.remove('hidden');
   }
 

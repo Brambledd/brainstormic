@@ -985,6 +985,45 @@ button:disabled { cursor: default; }
 }
 
 /* Contextual Micro-Actions on Agent Messages */
+#selection-actions, .msg-secondary.expanded {
+  position: fixed;
+  z-index: 90;
+  padding: 4px;
+  background: white;
+  color: var(--text-primary);
+  border: 1px solid var(--border-mid);
+  border-radius: 12px;
+  box-shadow: 0 5px 20px #1926361c;
+  max-width: calc(100vw - 16px);
+}
+#selection-actions:not([hidden]) { display: flex; }
+#selection-actions button {
+  font: inherit;
+  font-size: 13px;
+  border: none;
+  background: transparent;
+  padding: 8px 11px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+#selection-actions button:hover, #selection-actions button:focus-visible { background: var(--bg-input); }
+#selection-actions button:first-child { color: var(--accent-ink); font-weight: 600; }
+.turn-delta-group { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
+.turn-delta-group .turn-delta-card { margin-top: 0; min-width: 0; }
+.turn-delta-group [data-hover="rollback"] { flex: none; }
+.msg-secondary { display: contents; }
+.msg-hover-bar .msg-more { display: none; }
+@media (max-width: 960px), (hover: none) {
+  .msg-hover-bar .msg-more { display: inline-flex; align-items: center; }
+  .msg-secondary { display: none; }
+  .msg-secondary.expanded { display: grid; min-width: 152px; max-height: 66dvh; overflow: auto; }
+  .msg-secondary.expanded .hover-act { text-align: left; padding-inline: 14px; }
+  .msg-card:has(.msg-secondary.expanded) { z-index: 8; content-visibility: visible; }
+  .msg-card .hover-act, #selection-actions button { min-height: 40px; }
+  .msg-card .msg-hover-bar { opacity: 1; }
+  .turn-delta-group .turn-delta-card { flex-wrap: wrap; }
+}
+
 .msg-hover-bar {
   display: flex;
   align-items: center;
@@ -1237,9 +1276,15 @@ button:disabled { cursor: default; }
   border-color: var(--accent-ink);
   color: #383b41;
 }
-.ribbon-btn-warn {
-  border-color: rgba(79, 85, 97, 0.55);
-  color: var(--accent-ink);
+.ribbon-actions select {
+  min-width: 0;
+  max-width: min(44vw, 200px);
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-primary);
+  border: 1px solid var(--border-mid);
+  border-radius: 8px;
+  padding: 5px;
 }
 
 /* ── Live Parallel Streaming Bay ─────────────────────────────────────────── */
@@ -3533,6 +3578,10 @@ button:disabled { cursor: default; }
   background: rgba(79, 85, 97, 0.22);
 }
 .minimap-live-dots {
+  background: transparent;
+  border: 0;
+  padding: 6px 0;
+  min-height: 26px;
   position: absolute;
   left: 0;
   right: 0;

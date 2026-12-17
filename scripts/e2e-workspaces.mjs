@@ -103,6 +103,15 @@ await withFixture('workspaces', async ({ shotsDir, root: tmpRoot, waitForSignal,
       assert.ok(fits, 'New room and session search text need horizontal and vertical clearance');
     };
     await verifyRail();
+    if (await page.locator('#btn-toggle-right[aria-expanded="false"]').count()) await page.locator('#btn-toggle-right').click();
+    await page.locator('#tab-memory').click();
+    await page.locator('#btn-edit-memory').click();
+    await page.locator('#memory-textarea').fill('Alpha 独有的记忆草稿');
+    await page.locator('#msg-input').fill('/vote');
+    await page.locator('#msg-input').press('Enter');
+    await page.locator('#vote-option-input').fill('Alpha 选项');
+    await page.locator('#vote-option-input').press('Enter');
+    await page.locator('#vote-option-input').fill('尚未添加');
 
     // 1. Picking a folder in the rail opens it immediately, with no intermediate form.
     await page.locator('#btn-add-workspace').click();
@@ -120,6 +129,13 @@ await withFixture('workspaces', async ({ shotsDir, root: tmpRoot, waitForSignal,
     await page.locator('#perm-trigger-label').getByText('只读').waitFor();
     assert.equal(existsSync(join(dirB, 'brainstormic.config.json')), false);
 
+    assert.equal(await page.locator('#memory-textarea').inputValue(), '');
+    assert.ok(await page.locator('#vote-option-input').isHidden());
+    await page.locator('#msg-input').fill('/vote');
+    await page.locator('#msg-input').press('Enter');
+    await page.locator('#vote-option-input').waitFor();
+    assert.doesNotMatch(await page.locator('#vote-chips').innerText(), /Alpha/);
+    await page.locator('#msg-input').press('Escape');
     // Git UI follows beta/app (clean feature/ws-b)
     await page.locator('#git-branch-name').getByText('feature/ws-b').waitFor();
     await page.locator('#btn-toggle-git').click();
@@ -133,6 +149,10 @@ await withFixture('workspaces', async ({ shotsDir, root: tmpRoot, waitForSignal,
     await page.locator('#git-files-list').getByText('alpha.ts').waitFor();
     await page.locator('#perm-trigger-label').getByText('全自动').waitFor();
 
+    assert.equal(await page.locator('#memory-textarea').inputValue(), 'Alpha 独有的记忆草稿');
+    assert.equal(await page.locator('#vote-option-input').inputValue(), '尚未添加');
+    assert.match(await page.locator('#vote-chips').innerText(), /Alpha 选项/);
+    await page.locator('#msg-input').press('Escape');
     // 2. Composer draft isolation across workspaces
     await page.locator('#msg-input').fill('Alpha draft should stay in alpha');
     await betaGroup.locator('.ws-name-btn').click();
@@ -282,7 +302,13 @@ await withFixture('workspaces', async ({ shotsDir, root: tmpRoot, waitForSignal,
       await page.locator('#btn-toggle-right').click();
     }
     await page.locator('#tab-rules').click();
-    await page.locator('#cfg-concurrency').selectOption('shared');
+    if (await page.locator('#cfg-concurrency').inputValue() !== 'shared') {
+      page.once('dialog', d => d.dismiss());
+      await page.locator('#cfg-concurrency').selectOption('shared');
+      assert.equal(await page.locator('#cfg-concurrency').inputValue(), 'serial');
+      page.once('dialog', d => d.accept());
+      await page.locator('#cfg-concurrency').selectOption('shared');
+    }
     await page.locator('#btn-close-inspector').click();
 
     await page.locator('#msg-input').fill('@writer SLOW_BG_TASK SHARED');

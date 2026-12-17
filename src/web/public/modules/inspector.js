@@ -1,6 +1,6 @@
 import { minimap } from './minimap.js';
-import { bindFilePreview } from './file-preview.js';
-import { apiFetch, viewParams, copyToClipboard, el, escapeAttr, formatCompactSessionTime, getNodeColor, getRoomAgents, state, toast } from './state.js';
+import { bindFilePreview, takeFileOrigin } from './file-preview.js';
+import { apiFetch, confirmImpact, viewParams, copyToClipboard, el, escapeAttr, formatCompactSessionTime, getNodeColor, getRoomAgents, state, toast } from './state.js';
 import { resolveAgentVisual } from './visuals.js';
 import {
   bindWorkspaceEvents,
@@ -43,6 +43,7 @@ export function setRightPanelMode(mode, { persistDesktop = true } = {}) {
     state.lastInspectorOpen = false;
   }
 
+  const origin = prev === 'inspector' && next !== prev ? takeFileOrigin() : null;
   state.rightPanelMode = next;
   el.workspace.dataset.rightMode = next;
   if (next !== 'closed' && typeof window !== 'undefined' && window.innerWidth <= 960) {
@@ -60,6 +61,7 @@ export function setRightPanelMode(mode, { persistDesktop = true } = {}) {
   syncDrawerBackdrop();
   if (prev !== next) {
     hooks.onRightModeChange(next, prev);
+    if (next === 'closed' && origin) origin.focus({ preventScroll: true });
   }
 }
 
@@ -163,6 +165,7 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
   item.innerHTML = `
     <div class="session-item-top"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>
       <div class="session-item-title"></div>
+      ${s.mailUnread ? '<span class="mail-badge">' + Number(s.mailUnread) + ' 未读</span>' : ''}
       <div class="session-item-actions">${actionsHtml}</div>
     </div>
     <div class="session-item-preview"></div>
@@ -195,7 +198,13 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
         renderSessionList();
       } else if (act === 'delete' && isCurrentWorkspace) {
         const busy = s.activity === 'running' || s.activity === 'waiting' || (isActive && state.isBusy);
-        if (busy && !window.confirm('删除此会话将中止其中的任务并删除记录。确定删除吗？')) return;
+        const details = [
+          (s.displayTitle || '新讨论室') + ' · ' + (s.messageCount || 0) + ' 条消息',
+          s.id, '将永久删除本讨论室及其聊天记录。',
+        ];
+        if (busy) details.push('进行中的任务也会中止。');
+        if (s.hasMail) details.push('双方信箱中的关联记录会被清除，其他讨论室已生成的回答仍会保留。');
+        if (!await confirmImpact('删除讨论室？', details.join('\n'), '永久删除')) return;
         try {
           await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
         } catch (err) {
@@ -520,22 +529,31 @@ export function renderDecisionLedger() {
   `;
 }
 
+const memoryDrafts = new Map();
+
 export function renderProjectMemory() {
   if (!el.inspMemory) return;
   const pm = state.projectMemory || { content: '', enabled: true, truncated: false };
+  const draft = state.sessionId && memoryDrafts.get(state.workspaceId);
+  const changed = draft && (draft.baseContent !== pm.content || draft.baseUpdatedAt !== (pm.updatedAt ?? null) || pm.truncated);
+  const notice = document.getElementById('memory-conflict');
+  notice.hidden = !changed;
+  el.btnSaveMemory.disabled = Boolean(changed || draft?.saving);
+  el.btnCancelMemory.disabled = el.memoryTextarea.readOnly = Boolean(draft?.saving);
+  if (el.memoryTextarea.value !== (draft?.text ?? '')) el.memoryTextarea.value = draft?.text ?? '';
   if (el.chkProjectMemory) {
     el.chkProjectMemory.checked = pm.enabled !== false;
   }
-  el.btnEditMemory.classList.toggle('hidden', state.memoryEditing || pm.truncated);
-  el.btnPromoteLedger.disabled = state.memoryEditing;
-  el.btnPromoteLedger.title = state.memoryEditing ? '请先保存或取消记忆编辑' : '写入项目记忆，供其他会话使用';
-  if (state.memoryEditing) {
+  el.btnEditMemory.classList.toggle('hidden', Boolean(!state.sessionId || draft || pm.truncated));
+  el.btnPromoteLedger.disabled = Boolean(draft);
+  el.btnPromoteLedger.title = draft ? '请先保存或取消记忆编辑' : '写入项目记忆，供其他会话使用';
+  if (draft && !changed) {
     el.inspMemory.classList.add('hidden');
     el.memoryEditor?.classList.remove('hidden');
     return;
   }
   el.inspMemory.classList.remove('hidden');
-  el.memoryEditor?.classList.add('hidden');
+  el.memoryEditor?.classList.toggle('hidden', !draft);
   const text = (pm.content || '').trim();
   if (!text) {
     el.inspMemory.innerHTML =
@@ -702,8 +720,8 @@ export function bindInspectorEvents() {
     if (!currentlyInspector) document.querySelector('.inspector-tabs [aria-selected="true"]').focus({ preventScroll: true });
   });
   el.btnCloseInspector.addEventListener('click', () => {
+    el.btnToggleRight.focus({ preventScroll: true });
     setInspectorOpen(false);
-    el.btnToggleRight.focus();
   });
 
   const closeNewSessionPopover = (restoreFocus = false) => {
@@ -1098,11 +1116,18 @@ export function bindInspectorEvents() {
 
   const applyWorkspaceConcurrency = async (nextMode) => {
     const prevMode = state.workspaceConcurrency || state.config?.workspaceConcurrency || 'serial';
+    if (nextMode === 'shared' && prevMode !== nextMode &&
+        !window.confirm('开启共享并行后，不同讨论室可同时写入同一目录，可能互相覆盖。重叠回合将禁用单独回滚。确定开启吗？')) {
+      el.cfgConcurrency.value = prevMode;
+      return;
+    }
+    const workspace = state.workspaceId;
     try {
       await apiFetch('/api/config', {
         method: 'PATCH',
         body: JSON.stringify({ workspaceConcurrency: nextMode }),
       });
+      if (workspace !== state.workspaceId) return;
       state.workspaceConcurrency = nextMode;
       state.workspaceConcurrencyExplicit = true;
       renderNodesAndInspector();
@@ -1112,7 +1137,7 @@ export function bindInspectorEvents() {
           : '已切换为串行保护：同一目录同时只允许 1 个讨论室可写',
       );
     } catch (err) {
-      if (el.cfgConcurrency) el.cfgConcurrency.value = prevMode;
+      if (workspace === state.workspaceId && el.cfgConcurrency) el.cfgConcurrency.value = prevMode;
       toast(err.message, 'error');
     }
   };
@@ -1123,13 +1148,6 @@ export function bindInspectorEvents() {
   });
 
   el.btnEnableSharedRules?.addEventListener('click', () => {
-    if (
-      !window.confirm(
-        '开启「共享并行」后，同一工作区下的不同讨论室可以同时执行并直接读写同一个目录，可能互相覆盖改动。\n\n并行重叠期间的回合将自动禁用单独回滚。确定要开启吗？',
-      )
-    ) {
-      return;
-    }
     void applyWorkspaceConcurrency('shared');
   });
 
@@ -1171,43 +1189,62 @@ export function bindInspectorEvents() {
 
   el.chkProjectMemory?.addEventListener('change', async () => {
     const nextEnabled = Boolean(el.chkProjectMemory.checked);
+    const epoch = state.epoch;
     try {
       await apiFetch('/api/memory/toggle', {
         method: 'POST',
         body: JSON.stringify({ enabled: nextEnabled }),
       });
     } catch (err) {
-      el.chkProjectMemory.checked = !nextEnabled;
+      if (state.epoch === epoch) el.chkProjectMemory.checked = !nextEnabled;
       toast(err.message, 'error');
     }
   });
 
   el.btnEditMemory?.addEventListener('click', () => {
-    state.memoryEditing = true;
-    if (el.memoryTextarea) {
-      el.memoryTextarea.value = state.projectMemory?.content || '';
-    }
+    const pm = state.projectMemory;
+    memoryDrafts.set(state.workspaceId, { workspaceId: state.workspaceId, text: pm.content,
+      baseContent: pm.content, baseUpdatedAt: pm.updatedAt ?? null });
     renderProjectMemory();
     el.memoryTextarea?.focus();
   });
 
+  el.memoryTextarea.addEventListener('input', () => {
+    const draft = memoryDrafts.get(state.workspaceId);
+    if (draft) draft.text = el.memoryTextarea.value;
+  });
+
   el.btnCancelMemory?.addEventListener('click', () => {
-    state.memoryEditing = false;
+    memoryDrafts.delete(state.workspaceId);
     renderProjectMemory();
   });
 
   el.btnSaveMemory?.addEventListener('click', async () => {
-    const content = el.memoryTextarea?.value ?? '';
+    const id = state.workspaceId;
+    const draft = memoryDrafts.get(id);
+    if (!draft || draft.saving || el.btnSaveMemory.disabled) return;
+    const { workspaceId, baseContent, baseUpdatedAt, text: content } = draft;
+    draft.saving = true;
+    renderProjectMemory();
     try {
-      await apiFetch('/api/memory', {
+      const { memory } = await apiFetch('/api/memory', {
         method: 'PUT',
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ workspaceId, baseContent, baseUpdatedAt, content }),
       });
-      state.memoryEditing = false;
-      renderProjectMemory();
+      memoryDrafts.delete(id);
+      if (state.workspaceId !== id) return;
+      state.projectMemory = { ...state.projectMemory, ...memory };
       toast('已保存项目级长期记忆 (.brainstormic/memory.md)');
     } catch (err) {
+      if (state.workspaceId !== id) return;
       toast(err.message, 'error');
+      if (err.data?.code === 'MEMORY_CHANGED') {
+        const latest = await apiFetch('/api/memory').catch(() => null);
+        if (latest && state.workspaceId === id) state.projectMemory = { ...state.projectMemory, ...latest.memory };
+      }
+    } finally {
+      draft.saving = false;
+      if (state.workspaceId === id) renderProjectMemory();
     }
   });
 

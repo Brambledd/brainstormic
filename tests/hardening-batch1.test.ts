@@ -214,6 +214,20 @@ describe('Batch 1: Session Forking & Cross-Session Project Memory', () => {
       expect(putMemRes.status).toBe(200);
       expect(readFileSync(getProjectMemoryPath(tempDir), 'utf-8')).toContain('保持单进程');
 
+      const { workspaceId } = await (await fetch(`${handle.url}/api/state`)).json() as { workspaceId: string };
+      const { memory } = await putMemRes.json() as { memory: { content: string; updatedAt: number } };
+      const saveDraft = (id: string, content: string) => fetch(`${handle.url}/api/memory`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspaceId: id, baseContent: memory.content, baseUpdatedAt: memory.updatedAt, content }),
+      });
+      expect((await saveDraft('wrong-project', '串室')).status).toBe(409);
+      expect((await saveDraft(workspaceId, '新版')).status).toBe(200);
+      const stale = await saveDraft(workspaceId, '旧页覆盖');
+      expect(stale.status).toBe(409);
+      expect(await stale.json()).toMatchObject({ code: 'MEMORY_CHANGED' });
+      expect(readFileSync(getProjectMemoryPath(tempDir), 'utf-8').trim()).toBe('新版');
+
       const toggleRes = await fetch(`${handle.url}/api/memory/toggle`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

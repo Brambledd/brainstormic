@@ -1,4 +1,5 @@
-import { renderMembersPopover, restoreSessionDraft, saveSessionDraft, updatePrimaryButton } from './composer.js';
+import { closeAllPopovers, renderMembersPopover, restoreSessionDraft, saveSessionDraft, updatePrimaryButton } from './composer.js';
+import { syncMail } from './room-mail.js';
 import {
   clearTelemetry,
   renderDecisionLedger,
@@ -109,6 +110,7 @@ export function applyStateSync(snapshot, patch = false) {
   state.nativeSessions = snapshot.nativeSessions || {};
   state.messages = snapshot.messages || [];
   state.sessions = snapshot.sessions || [];
+  syncMail();
   state.sessionsByWorkspace.set(state.workspaceId, {
     revision:
       typeof snapshot.sessionListRevision === 'number'
@@ -131,10 +133,9 @@ export function applyStateSync(snapshot, patch = false) {
   }
   if (scopeChanged) {
     clearTelemetry();
-    state.lastWaveAgents.clear();
-    state.lastFailureHint = null;
     state.pingPongHit = false;
-    restoreSessionDraft(nextScope);
+    closeAllPopovers();
+    el.rtSynth.selectedIndex = el.rtVerifier.selectedIndex = -1;
     renderTimelineFull();
     scrollController.restoreSessionPosition(nextScope);
     onSessionChangedForGit(workspaceChanged);
@@ -161,6 +162,7 @@ export function applyStateSync(snapshot, patch = false) {
   renderDecisionLedger();
   renderProjectMemory();
   renderVerifiers();
+  if (scopeChanged) restoreSessionDraft(nextScope);
   renderLiveBay();
   renderContextRibbon();
   refreshSearchAgentOptions();
@@ -215,7 +217,11 @@ export function handleWireEvent(ev) {
           rootPath: ev.rootPath || '',
         };
         if (typeof ev.epoch === 'number') state.epoch = ev.epoch;
+        saveSessionDraft(scopeKey());
+        closeAllPopovers();
         state.sessionId = '';
+        renderProjectMemory();
+        syncMail();
         resetFilePreview();
         state.isBusy = false;
         state.activeTurns.clear();
@@ -281,6 +287,7 @@ export function handleWireEvent(ev) {
       });
       if (wsId === state.workspaceId) {
         state.sessions = ev.sessions || [];
+        syncMail();
         const current = state.sessions.find((s) => s.id === state.sessionId);
         const waiting = current?.activity === 'waiting';
         if (waiting || state.waitingForWorkspace || (current?.activity === 'running' && !state.isBusy)) {
@@ -307,11 +314,8 @@ export function handleWireEvent(ev) {
       if (ev.message.seq <= (state.messages.at(-1)?.seq ?? 0)) break;
       state.messages.push(ev.message);
       if (ev.message.role === 'user') {
-        state.lastWaveAgents.clear();
-        state.lastFailureHint = null;
         state.pingPongHit = false;
       } else if (ev.message.role === 'agent') {
-        state.lastWaveAgents.add(ev.message.senderId);
         if (ev.tokens) {
           state.tokenBreakdown = ev.tokens.byModel;
           state.totalTokens = ev.tokens.totalTokens;
@@ -404,7 +408,6 @@ export function handleWireEvent(ev) {
       }
       if (ev.status === 'failed') {
         const err = ev.error || '未知错误';
-        state.lastFailureHint = { text: err };
         toast(`${ev.agentName} 执行失败：${err}`, 'error');
         pushTelemetry(`✖ ${ev.agentName} 失败: ${err}`, 'warn');
       } else if (ev.status === 'canceled') {

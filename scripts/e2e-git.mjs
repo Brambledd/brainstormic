@@ -109,6 +109,11 @@ await withFixture('git', async ({ dir, shotsDir }) => {
     assert.match(autoPrefilled, /更新目标模块的状态字段/);
     assert.equal(await page.locator('#git-dialog .git-btn-primary').isDisabled(), false);
     await page.locator('#git-commit-message').fill('更新组件状态并保留测试说明');
+    for (const name of ['重新生成总结', '清空']) {
+      page.once('dialog', dialog => dialog.dismiss());
+      await page.locator('#git-dialog').getByRole('button', { name, exact: true }).click();
+      assert.equal(await page.locator('#git-commit-message').inputValue(), '更新组件状态并保留测试说明');
+    }
     await page.screenshot({ path: join(shotsDir, 'commit-review.png') });
 
     // Simulate external index drift between prepare & confirm -> 409 preserves draft

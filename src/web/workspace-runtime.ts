@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { RoomMessenger } from './room-messenger.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { runDoctor } from '../adapters/registry.js';
@@ -115,6 +116,7 @@ export class WorkspaceRuntime {
   readonly cwd: string;
   readonly config: BrainstormConfig;
   readonly store: SessionStore;
+  readonly messenger: RoomMessenger;
   readonly worktrees: WorktreeManager;
   readonly workspaceLease: WorkspaceLease;
   readonly coordinator: WorkspaceCoordinator;
@@ -159,6 +161,7 @@ export class WorkspaceRuntime {
     this.isRemote = options.isRemote;
     this.callbacks = options.callbacks;
     this.store = options.store ?? new SessionStore(this.cwd);
+    this.messenger = new RoomMessenger(this);
     this.worktrees = new WorktreeManager(
       this.id,
       this.cwd,
@@ -846,6 +849,7 @@ export class WorkspaceRuntime {
         else this.pending.delete(room);
         if (!this.isExecutionRootBusy(rootId)) this.executionRoots.get(rootId)?.git.invalidate('room_idle');
         if (this.rooms.get(room.sessionId) !== room || this.disposed) return;
+        this.messenger.pump(room);
         this.callbacks.onRoomSettled(this, room);
         this.scheduleActivity();
         this.releaseIdle();
@@ -855,12 +859,16 @@ export class WorkspaceRuntime {
   sessionList(): Array<
     SessionSummary & {
       readonly activity?: string;
+      readonly mailUnread: number;
+      readonly hasMail: boolean;
+      readonly mailRevision: number;
       readonly waitingInfo?: unknown;
       readonly worktreeBranch?: string;
       readonly worktreeAvailable?: boolean;
     }
   > {
     const wtMap = new Map(this.worktrees.listSummaries().map((w) => [w.id, w]));
+    const mail = this.messenger.summary();
     return this.listSessionsSafe().map((s) => {
       const room = this.rooms.get(s.id);
       const waiting = room && this.busy(room) && room.waitingForWorkspace;
@@ -874,6 +882,9 @@ export class WorkspaceRuntime {
       const wt = s.executionRootId && s.executionRootId !== 'primary' ? wtMap.get(s.executionRootId) : undefined;
       return {
         ...s,
+        mailUnread: mail.counts.get(s.id) ?? 0,
+        hasMail: mail.participants.has(s.id),
+        mailRevision: mail.revision,
         ...(s.executionRootId && s.executionRootId !== 'primary'
           ? {
               worktreeBranch: wt?.branch ?? this.worktrees.getById(s.executionRootId)?.branch,

@@ -549,7 +549,7 @@ export class BrainstormRoom {
     );
   }
 
-  private ensurePersisted(): void {
+  ensurePersisted(): void {
     if (this.persisted || !this.store) return;
     this.store.createSession(this.meta);
     this.persisted = true;
@@ -628,7 +628,7 @@ export class BrainstormRoom {
     const enabled = new Set(this.getEnabledAgents().map(a => a.id));
     for (let i = this.messages.length - 1; i >= 0; i--) {
       const m = this.messages[i];
-      if (m?.role === 'agent' && enabled.has(m.senderId) &&
+      if (m?.role === 'agent' && !m.meta?.roomMessageId && enabled.has(m.senderId) &&
           m.meta?.status !== 'failed' && m.meta?.status !== 'canceled') return m.senderId;
     }
     return null;
@@ -3639,6 +3639,28 @@ export class BrainstormRoom {
 
   workflowMembers(): AgentConfig[] {
     return this.getEnabledAgents().filter(a => this.adapters.has(a.adapter) && this.supportsReadOnly(a));
+  }
+
+  /** A single disposable read-only turn. Neither question nor answer is a relay instruction. */
+  answerRoomQuestion(id: string, agentId: string, question: string): Promise<string> {
+    return this.runWithWaveController(async wave => {
+      const agent = this.workflowMembers().find(a => a.id === agentId);
+      if (!agent || this.strictBlind) throw new TaskNotAcceptedError('当前无法接收跨室提问。');
+      const request = this.addMessage({
+        role: 'system', senderId: 'system', senderName: '跨室提问', content: question,
+        phase: 'room:question', meta: { roomMessageId: id },
+      });
+      const outcome = await this.executeAgentTurn({
+        agent: { ...agent }, scenario: 'workflow', phase: '跨室回答', hop: 0,
+        waveId: wave.waveId, waveContext: wave, signal: wave.signal, replyToSeq: request.seq,
+        visibleMessagesSnapshot: [], forceReadOnly: true, messageMeta: { roomMessageId: id },
+        taskInstruction: '用户授权的一次跨室提问。仅只读作答，最终正文将回传来源室。不要传球或披露敏感数据。\n\n' + question,
+      });
+      if (outcome.status !== 'completed' || !outcome.message?.content.trim()) {
+        throw new TaskNotAcceptedError('跨室回答未完成。');
+      }
+      return outcome.message.content;
+    });
   }
 
   getWorkflowProgress(): WorkflowProgress | undefined {

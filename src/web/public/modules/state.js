@@ -6,6 +6,7 @@ export const COMMAND_ITEMS = [
   { id: 'rt', cmd: '/rt', title: '圆桌脑暴 (RT-3)', desc: '全员盲发防锚定 → 交叉质询 → 扇入综合', tag: 'PROTOCOL' },
   { id: 'vote', cmd: '/vote', title: '独立投票 (VOTE)', desc: '各模型独立论证并自动计票表决', tag: 'PROTOCOL' },
   { id: 'workflow', cmd: '/workflow', title: '工作流', desc: '搭建顺序与并行分支，汇集回答或交给成员综合', tag: 'PROTOCOL' },
+  { id: 'mail', cmd: '/mail', title: '跨室消息', desc: '通知同工作区的其他讨论室，或请求一位成员回答', tag: 'ACTION' },
   { id: 'sum', cmd: '/sum', title: '一键提炼总结', desc: '梳理当前讨论的共识、分歧与下一步', tag: 'ACTION' },
   { id: 'compact', cmd: '/compact', title: '非破坏性里程碑压缩', desc: '折叠早期上下文为结构化摘要，保留全部原始记录与分叉', tag: 'CONTEXT' },
   { id: 'verify', cmd: '/verify', title: '运行客观验证器', desc: '执行 typecheck/test 等白名单验证并锚定讨论证据', tag: 'VERIFY' },
@@ -80,7 +81,6 @@ export const state = {
   verifiers: [],
   compaction: null,
   projectMemory: { content: '', enabled: true, truncated: false, path: '' },
-  memoryEditing: false,
   decisionLedger: null,
   totalTokens: 0,
   tokenBreakdown: [],
@@ -134,8 +134,6 @@ export const state = {
   activePopover: null, // 'mention' | 'command' | 'members' | 'perm' | 'brief' | 'effort' | null
   popoverIndex: 0,
   mentionRange: null, // { start, end, query }
-  lastWaveAgents: new Set(),
-  lastFailureHint: null, // { text, needsFullPerm }
   pendingTargets: [],
   pingPongHit: false,
 
@@ -423,12 +421,17 @@ export async function copyToClipboard(text, successMsg) {
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand('copy');
-      ta.remove();
+      try {
+        if (!document.execCommand('copy')) throw new Error('Copy failed');
+      } finally {
+        ta.remove();
+      }
     }
     if (successMsg) toast(successMsg);
+    return true;
   } catch {
     toast('复制失败，请检查浏览器剪贴板权限', 'error');
+    return false;
   }
 }
 
@@ -512,6 +515,31 @@ export function getActiveWorkspaceLabel(fallback = '工作区') {
   if (state.workspaceName) return state.workspaceName;
   const tail = (state.cwd || '').split(/[\\/]/).filter(Boolean).pop();
   return tail || state.cwd || fallback;
+}
+
+export function confirmImpact(title, body, action) {
+  const dialog = document.getElementById('impact-dialog');
+  if (dialog.open) return false;
+  const scope = scopeKey();
+  const epoch = state.epoch;
+  document.getElementById('impact-title').textContent = title;
+  document.getElementById('impact-context').textContent = getActiveWorkspaceLabel();
+  document.getElementById('impact-body').textContent = body;
+  document.getElementById('impact-accept').textContent = action;
+  dialog.returnValue = '';
+  dialog.onkeydown = event => event.stopPropagation();
+  return new Promise(resolve => {
+    dialog.onclose = () => {
+      dialog.onclose = null;
+      if (scope !== scopeKey() || epoch !== state.epoch) {
+        toast('讨论室已变化，操作已取消');
+        return resolve(false);
+      }
+      resolve(dialog.returnValue === 'accept');
+    };
+    dialog.showModal();
+    document.getElementById('impact-body').scrollTop = 0;
+  });
 }
 
 export function getRoomAgents() {

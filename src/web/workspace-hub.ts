@@ -1368,6 +1368,7 @@ export class WorkspaceHub {
         return { ok: false };
       }
       runtime.rooms.delete(targetSessionId);
+      runtime.messenger.removeSession(targetSessionId);
       runtime.outcomes.delete(targetSessionId);
 
       if (runtime.selected === room || runtime.selected.sessionId === targetSessionId) {

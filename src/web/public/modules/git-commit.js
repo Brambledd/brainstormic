@@ -243,6 +243,8 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   draftBtn.addEventListener('click', () => {
     const suggested = buildSessionCommitSummary(plan.files, state.sessionId, plan.headCommittedAtMs || 0);
     if (!suggested.text) return;
+    if (getCommitDraftSource() === 'user' && textarea.value !== suggested.text &&
+        !window.confirm('重新生成会覆盖手写的提交说明。确定继续吗？')) return;
     textarea.value = suggested.text;
     setCommitDraft(suggested.text, state.sessionId, 'auto');
     draftBadge.textContent = suggested.fromSession ? '已按本会话功能改动自动简述' : '已按待提交模块自动简述';
@@ -251,6 +253,7 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   });
 
   clearBtn.addEventListener('click', () => {
+    if (getCommitDraftSource() === 'user' && !window.confirm('清空手写的提交说明？')) return;
     textarea.value = '';
     setCommitDraft('', state.sessionId, 'user');
     draftBadge.textContent = '';
@@ -549,7 +552,7 @@ export function renderPushReviewDialog(plan, errorBanner = '', isStale = false) 
   });
 
   if (!el.gitDialog.open) el.gitDialog.showModal();
-  requestAnimationFrame(() => confirmBtn.focus());
+  requestAnimationFrame(() => cancelBtn.focus());
 }
 
 export async function openPushReviewDialog(refreshFirst = false) {

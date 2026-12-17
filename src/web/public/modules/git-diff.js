@@ -201,12 +201,12 @@ function renderDiffViewer({
       if (state.activeQuote && !window.confirm('当前输入框已有引用内容，是否替换为所选代码差异？')) {
         return;
       }
-      hooks.setComposerQuote({
+      if (!hooks.setComposerQuote({
         senderId: 'git',
         senderName: q.senderName,
         color: '#486783',
         excerpt: q.excerpt,
-      });
+      })) return;
       el.gitDialog.close();
       if (window.innerWidth <= 960) hooks.closeMobileGitPanel();
       hooks.insertIntoComposer('', { focus: true });

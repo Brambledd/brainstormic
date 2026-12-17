@@ -762,7 +762,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
       if (method === 'GET' && pathname === '/api/memory') {
         sendJson(res, 200, {
-          memory: loadProjectMemory(room.workspaceCwd),
+          memory: loadProjectMemory(runtime.cwd),
           enabled: room.isProjectMemoryEnabled(),
         });
         return;
@@ -774,8 +774,17 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 400, { error: 'content 必须是字符串' });
           return;
         }
-        const memory = saveProjectMemory(room.workspaceCwd, body.content);
-        hub.broadcastStateSync(runtime, false, room);
+        // Browser editors must prove both ownership and the version they began editing.
+        // Keep the view-less HTTP API compatible with existing local clients.
+        if (view || body.baseContent !== undefined || body.workspaceId !== undefined) {
+          if (body.workspaceId !== runtime.id) throw new RequestError(409, '项目已切换，请回到原项目保存记忆。');
+          const current = loadProjectMemory(runtime.cwd, { fresh: true });
+          if (current.truncated || current.content !== body.baseContent || (current.updatedAt ?? null) !== body.baseUpdatedAt) {
+            throw new RequestError(409, '项目记忆已变化，草稿已保留。请核对最新内容后再编辑。', 'MEMORY_CHANGED');
+          }
+        }
+        const memory = saveProjectMemory(runtime.cwd, body.content);
+        hub.broadcastStateSync(runtime);
         sendJson(res, 200, { memory, enabled: room.isProjectMemoryEnabled() });
         return;
       }
@@ -786,7 +795,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 404, { error: '当前会话尚无结构化决策账本' });
           return;
         }
-        hub.broadcastStateSync(runtime, false, room);
+        hub.broadcastStateSync(runtime);
         sendJson(res, 200, {
           memory: promoted.snapshot,
           addedCount: promoted.addedCount,
@@ -820,6 +829,23 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
 
       // ── Room Actions ──────────────────────────────────────────────────────
+      if (pathname === '/api/room-messages' && (method === 'GET' || method === 'POST')) {
+        if (!view || !headerWorkspace || !expected || headerEpoch === undefined) {
+          throw new RequestError(409, '请刷新页面后从当前讨论室操作。');
+        }
+        if (method === 'GET') {
+          sendJson(res, 200, runtime.messenger.list(room));
+        } else {
+          const body = await readBody(true);
+          try {
+            sendJson(res, 200, runtime.messenger.handle(room, body));
+          } finally {
+            runtime.releaseIdle();
+          }
+        }
+        return;
+      }
+
       if (method === 'POST' && pathname === '/api/message') {
         const body = await readBody(true);
         const text = typeof body.text === 'string' ? body.text.trim() : '';

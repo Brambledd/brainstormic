@@ -42,7 +42,9 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
         console.log('收到普通纸条接力完成');
         process.exit(0);
       }
-      if (input.includes('验收智能路由')) {
+      if (input.includes('验收跨室问答')) {
+        console.log('单次跨室回答完成\\n@乙方 不应接力');
+      } else if (input.includes('验收智能路由')) {
         console.log(input.includes('[分派要求]') ? '{"tasks":[{"to":"strategy","task":"仅交给策略专家"}]}'
           : input.includes('仅交给策略专家') ? '策略专家已接手' : '不应调用');
       } else if (input.includes('验收评审返工')) {
@@ -139,6 +141,10 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.locator('.role-edit').first().click();
     await page.locator('#f-role:focus').waitFor();
     await page.locator('#f-role').fill('测试角色');
+    page.once('dialog', dialog => dialog.dismiss());
+    await page.locator('#btn-close-studio').click();
+    await page.locator('#f-role').waitFor();
+    assert.equal(await page.locator('#f-role').inputValue(), '测试角色');
     const [edit] = await Promise.all([
       page.waitForRequest(r => r.url().endsWith('/api/agents/alpha') && r.method() === 'PATCH'),
       page.locator('#btn-save-node').click(),
@@ -156,6 +162,22 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.locator('#tab-memory').press('Escape');
     await page.locator('#btn-toggle-right[aria-expanded="false"]').waitFor();
     console.log('PASS 智能体入口、编辑角色仅提交改动、预设取消、设置页签与草稿保留');
+
+    const draftInput = page.locator('#msg-input');
+    await draftInput.fill('/sum');
+    await draftInput.press('Tab');
+    assert.equal(await draftInput.inputValue(), '/sum');
+    await draftInput.fill('@unknown_member_xyz');
+    await page.locator('#mention-popover').waitFor();
+    await draftInput.press('Enter');
+    assert.equal(await draftInput.inputValue(), '@unknown_member_xyz');
+    await draftInput.fill('');
+    await page.locator('#btn-brief-trigger').click();
+    await page.locator('#brief-input').fill('尚未保存的约束');
+    await page.keyboard.press('Escape');
+    await page.locator('#btn-brief-trigger').click();
+    assert.equal(await page.locator('#brief-input').inputValue(), '尚未保存的约束');
+    await page.keyboard.press('Escape');
 
     async function idle() {
       const deadline = Date.now() + 10000;
@@ -176,6 +198,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
       (await idle()).messages.filter((m) => m.role === 'agent').map((m) => m.senderId),
       ['alpha', 'beta'],
     );
+    assert.ok(await page.locator('#context-ribbon').isHidden(), '普通接力不应自动推荐投票或导出');
     const firstCard = page.locator('.msg-card.role-agent').first();
     assert.doesNotMatch(await firstCard.locator('.msg-head').innerText(), /🦊/);
     await firstCard.hover();
@@ -201,6 +224,11 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.keyboard.press('Escape');
     await frame.waitFor({ state: 'detached' });
     await firstCard.getByRole('button', { name: '查看示例' }).press('Enter');
+    await page.locator('#file-content mark').waitFor();
+    await page.locator('#file-back:focus').waitFor();
+    await page.keyboard.press('Escape');
+    await firstCard.locator('.file-ref:focus').waitFor();
+    await page.keyboard.press('Enter');
     await page.locator('#file-content mark').waitFor();
     assert.equal(await page.locator('#file-content mark').textContent(), '第二行\n第三行');
     assert.equal(await page.locator('#file-content script').count(), 0);
@@ -482,6 +510,32 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     assert.equal(await page.locator('#msg-input').inputValue(), '保留草稿内容');
     await page.locator('#msg-input').fill('');
 
+    const paragraph = firstAgentCard.locator(':scope > .md-body li').nth(3);
+    await paragraph.evaluate(node => node.scrollIntoView({ block: 'center' }));
+    await page.waitForTimeout(100);
+    const selectedLine = await paragraph.evaluate(node => {
+      const selection = window.getSelection();
+      selection.selectAllChildren(node);
+      return selection.toString().trim();
+    });
+    await page.locator('#selection-actions').waitFor();
+    assert.deepEqual(await page.locator('#selection-actions button').allTextContents(), ['引用追问', '钉为约束']);
+    await page.keyboard.press('Escape');
+    assert.ok(await page.locator('#selection-actions').isHidden());
+    assert.equal(await page.evaluate(() => window.getSelection().toString().trim()), selectedLine);
+    await paragraph.evaluate(node => {
+      window.getSelection().removeAllRanges();
+      window.getSelection().selectAllChildren(node);
+    });
+    await page.locator('#selection-actions [data-selection="quote"]').click();
+    assert.ok(selectedLine && (await page.locator('#composer-quote-body').innerText()).includes(selectedLine));
+    await draftInput.fill('/rt');
+    await page.locator('#command-popover .pop-item').first().press('Enter');
+    assert.ok(await page.locator('#composer-quote').isHidden());
+    await draftInput.press('Escape');
+    await page.locator('#composer-quote').waitFor();
+    await page.locator('#btn-clear-quote').click();
+
     // 会话内搜索
     await page.locator('#btn-timeline-search').click();
     await page.locator('#timeline-search-input').fill('甲方长回复');
@@ -577,7 +631,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     const source = voted.messages.find(m => m.role === 'agent');
     const message = {
       ...source, id: 'fixture-delta', seq: voted.messages.at(-1).seq + 1,
-      meta: { turnId: 'fixture-turn', workspaceChanges: { changedFiles: 1 } },
+      meta: { turnId: 'fixture-turn', workspaceChanges: { changedFiles: 1, added: ['example.ts'] } },
     };
     await appendFile(join(cwd, '.brainstormic', 'sessions', initial.sessionId + '.jsonl'),
       JSON.stringify({ type: 'message', message }) + '\n');
@@ -587,7 +641,36 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     const changed = page.locator('.msg-card:has([data-hover="diff"])');
     await changed.hover();
     await changed.locator('[data-hover="diff"]').waitFor();
-    await changed.locator('[data-hover="rollback"]').waitFor();
+    const beforeMobile = page.viewportSize();
+    await page.setViewportSize({ width: 320, height: 720 });
+    const more = changed.locator('.msg-more');
+    await more.scrollIntoViewIfNeeded();
+    assert.equal(await changed.locator('.msg-hover-bar button:visible').count(), 3);
+    await more.press('Enter');
+    await changed.locator('[data-hover="mail"]:visible').waitFor();
+    const menuRect = await changed.locator('.msg-secondary').boundingBox();
+    const scrollRect = await page.locator('#timeline-scroll').boundingBox();
+    assert.ok(menuRect.x >= 0 && menuRect.x + menuRect.width <= scrollRect.x + scrollRect.width);
+    await page.keyboard.press('Escape');
+    await changed.locator('.msg-more:focus').waitFor();
+    assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    await page.setViewportSize(beforeMobile);
+    const writes = [];
+    const recordDestructive = req => {
+      if (req.method() === 'DELETE' || req.url().endsWith('/rollback')) writes.push(req.url());
+    };
+    page.on('request', recordDestructive);
+    await changed.locator('[data-hover="rollback"]').click();
+    await page.locator('#impact-dialog [value="cancel"]:focus').waitFor();
+    assert.match(await page.locator('#impact-body').innerText(), /example.ts/);
+    await page.keyboard.press('Escape');
+    await parent.hover();
+    await parent.locator('[data-act="delete"]').click();
+    await page.locator('#impact-dialog [value="cancel"]:focus').waitFor();
+    await page.keyboard.press('Enter');
+    await page.locator('#impact-dialog').waitFor({ state: 'hidden' });
+    assert.deepEqual(writes, []);
+    page.off('request', recordDestructive);
     assert.deepEqual(errors, []);
     console.log('PASS 分叉后切回含工作区改动的原会话');
 
@@ -661,7 +744,13 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
       await page.locator('#btn-toggle-right').click();
     }
     await page.locator('#tab-rules').click();
-    await page.locator('#cfg-concurrency').selectOption('shared');
+    if (await page.locator('#cfg-concurrency').inputValue() !== 'shared') {
+      page.once('dialog', d => d.dismiss());
+      await page.locator('#cfg-concurrency').selectOption('shared');
+      assert.equal(await page.locator('#cfg-concurrency').inputValue(), 'serial');
+      page.once('dialog', d => d.accept());
+      await page.locator('#cfg-concurrency').selectOption('shared');
+    }
     await page.locator('#btn-close-inspector').click();
 
     const tab2 = await page.context().newPage();
@@ -732,6 +821,72 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await idle();
     await verifyWorkflowPresets(page, shotsDir);
     await idle();
+    const currentRoom = p => p.evaluate(async () => (await import('/modules/state.js')).state.sessionId);
+    const sender = await currentRoom(page);
+    const recipient = await context.newPage();
+    await recipient.goto(url);
+    await recipient.locator('#btn-copy-session-id').waitFor();
+    await createNewSession(recipient, { checkIds: ['alpha', 'beta'] });
+    await recipient.locator('#msg-input').fill('@乙方 跨室收件测试');
+    await recipient.locator('#msg-input').press('Enter');
+    await recipient.locator('.msg-card.role-agent').first().waitFor();
+    const to = await currentRoom(recipient);
+    await page.locator('#timeline [data-hover=mail]').first().click();
+    assert.ok(await page.locator('#mail-text').inputValue());
+    await page.locator('#mail-to').selectOption(to);
+    const mailbox = '**/api/room-messages';
+    await page.route(mailbox, route => route.abort(), { times: 1 });
+    await page.locator('#mail-mode').selectOption('ask');
+    await page.locator('#mail-retry').waitFor();
+    assert.ok(await page.locator('#mail-send').isDisabled());
+    await page.locator('#mail-retry').click();
+    await page.locator('#mail-reason').filter({ hasText: '请在「回答成员」' }).waitFor();
+    assert.ok(await page.locator('#mail-send').isDisabled());
+    await page.locator('#mail-agent').selectOption('alpha');
+    assert.ok(await page.locator('#mail-send').isEnabled());
+    await page.locator('#mail-mode').selectOption('notify');
+    await page.route(mailbox, route => route.fulfill({ json: { members: [] } }), { times: 1 });
+    await page.locator('#mail-mode').selectOption('ask');
+    await page.locator('#mail-reason').filter({ hasText: '没有可用的只读成员' }).waitFor();
+    assert.ok(await page.locator('#mail-send').isDisabled());
+    await page.locator('#mail-mode').selectOption('notify');
+    await page.locator('#mail-send').click();
+    await page.locator('#mail-list').getByText(/已投递/).first().waitFor();
+    await recipient.locator('#mail-count').getByText('1').waitFor();
+    await recipient.locator('#btn-mail').click();
+    await recipient.locator('#mail-list').getByText(/转发自/).waitFor();
+    await recipient.getByText('全部标为已读').click();
+    await recipient.locator('#mail-count').waitFor({ state: 'hidden' });
+    assert.equal(await recipient.locator('.msg-card.role-agent').count(), 1);
+    await page.locator('#mail-close').click();
+    await page.locator('#msg-input').fill('帮我问一下跨室收件测试，工作流完成了吗？');
+    await page.locator('#mail-suggest').click();
+    assert.equal(await page.locator('#mail-to').inputValue(), to);
+    assert.equal(await page.locator('#mail-mode').inputValue(), 'ask');
+    assert.equal(await page.locator('#mail-text').inputValue(), '工作流完成了吗？');
+    assert.ok(await page.locator('#mail-send').isDisabled());
+    await page.locator('#mail-text').fill('');
+    await page.locator('#mail-close').click();
+    await page.locator('#msg-input').fill('#' + to.slice(-6));
+    await page.locator('#msg-input').press('Enter');
+    assert.equal(await page.locator('#mail-to').inputValue(), to);
+    await page.locator('#mail-mode').selectOption('ask');
+    await page.locator('#mail-agent').selectOption('alpha');
+    await page.locator('#mail-text').fill('验收跨室问答');
+    await page.screenshot({ path: join(shotsDir, 'mail-compose.png') });
+    await page.locator('#mail-send').click();
+    await page.locator('#mail-list').getByText(/单次跨室回答完成/).waitFor({ timeout: 10000 });
+    assert.equal(await currentRoom(page), sender);
+    await recipient.locator('#mail-list').getByText(/单次跨室回答完成/).waitFor();
+    assert.equal(await recipient.locator('.msg-card.role-agent').count(), 2);
+    await recipient.close();
+    const size = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.locator('#room-mail').evaluate(n => n.scrollWidth > n.clientWidth), false);
+    await page.screenshot({ path: join(shotsDir, 'mail-mobile.png') });
+    await page.setViewportSize(size);
+    await page.locator('#mail-close').click();
+    console.log('PASS 跨室转发、未读、# 选室与只读单次回答');
     assert.deepEqual(errors, []);
 
     // Same counters, different adapter semantics. Include an AGY cache larger than its fresh input.

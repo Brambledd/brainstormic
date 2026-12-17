@@ -6,6 +6,7 @@
     <title>BRAINSTORMIC · 多模型讨论室</title>
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/workflow.css" />
+    <link rel="stylesheet" href="/room-mail.css" />
   </head>
   <body>
     <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -114,6 +115,9 @@
           <button class="rail-agents rail-add-ws hidden" type="button" id="btn-add-workspace" aria-haspopup="dialog">
             <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加工作区
           </button>
+          <button class="rail-agents" type="button" id="btn-mail" aria-haspopup="dialog" title="向同一工作区的其他讨论室发送消息">
+            <svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>跨室消息<span id="mail-count" hidden></span>
+          </button>
           <button class="rail-agents" type="button" id="btn-workflows" aria-haspopup="dialog" title="编辑和运行当前工作区的工作流">
             <svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>工作流
           </button>
@@ -168,7 +172,7 @@
               <div class="minimap-rail-inner" id="minimap-rail-inner">
                 <canvas class="minimap-canvas" id="minimap-canvas"></canvas>
                 <div class="minimap-viewport hidden" id="minimap-viewport"></div>
-                <div class="minimap-live-dots hidden" id="minimap-live-dots"></div>
+                <button type="button" class="minimap-live-dots hidden" id="minimap-live-dots" aria-label="跳到实时输出"></button>
                 <div class="minimap-tooltip hidden" id="minimap-tooltip"></div>
               </div>
             </aside>
@@ -271,6 +275,7 @@
                 <div class="composer-quote-body" id="composer-quote-body"></div>
               </div>
 
+              <button type="button" class="foot-btn" id="mail-suggest" hidden aria-haspopup="dialog"></button>
               <div class="composer-line">
                 <textarea
                   id="msg-input"
@@ -413,6 +418,7 @@
               <div class="memory-panel" id="insp-memory"></div>
               <button type="button" id="btn-edit-memory" class="top-btn">编辑项目记忆</button>
               <div class="memory-editor hidden" id="memory-editor">
+                <p id="memory-conflict" role="status" hidden>上方是最新记忆。下方草稿基于旧版，请复制需要的部分，取消后重新编辑。</p>
                 <textarea id="memory-textarea" class="memory-textarea" aria-label="项目记忆" rows="7" placeholder="记录架构决策、项目约定与长期约束…"></textarea>
                 <div class="insp-actions">
                   <button type="button" id="btn-cancel-memory" class="mini-link">取消</button>
@@ -518,6 +524,23 @@
     </dialog>
 
     <!-- ── Workspace Management Dialog (Add / Remove Confirmation) ───────── -->
+    <div id="selection-actions" role="group" aria-label="选中内容操作" hidden>
+      <button type="button" data-selection="quote">引用追问</button>
+      <button type="button" data-selection="pin">钉为约束</button>
+    </div>
+
+    <dialog id="impact-dialog" class="git-dialog ws-dialog" aria-labelledby="impact-title" aria-describedby="impact-body">
+      <div class="git-dialog-head"><div>
+        <h2 id="impact-title"></h2>
+        <p class="git-dialog-context" id="impact-context"></p>
+      </div></div>
+      <div class="git-dialog-body" id="impact-body" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+      <form method="dialog" class="git-dialog-foot">
+        <button class="top-btn" value="cancel" autofocus>取消</button>
+        <button class="top-btn top-btn-danger" id="impact-accept" value="accept"></button>
+      </form>
+    </dialog>
+
     <dialog id="ws-dialog" class="git-dialog ws-dialog" aria-label="工作区管理">
       <div class="git-dialog-head">
         <div class="git-dialog-title-wrap">
@@ -532,6 +555,33 @@
       <div class="git-dialog-foot" id="ws-dialog-foot"></div>
     </dialog>
 
+    <dialog id="room-mail" aria-labelledby="mail-title">
+      <header>
+        <strong id="mail-title">跨室消息</strong>
+        <button id="mail-close" aria-label="关闭跨室消息"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div id="mail-source"></div>
+      <nav aria-label="跨室消息">
+        <button id="mail-history">收发记录</button>
+        <button id="mail-write">写消息</button>
+      </nav>
+      <section id="mail-list" aria-label="本室收发记录"></section>
+      <section id="mail-compose" hidden>
+        <label>发送至<select id="mail-to"></select></label>
+        <label>发送方式<select id="mail-mode">
+          <option value="notify">仅通知 · 不调用模型</option>
+          <option value="ask">请求一次回答 · 只读</option>
+        </select></label>
+        <label id="mail-who" hidden>回答成员（必选）<select id="mail-agent"></select></label>
+        <label>正文<textarea id="mail-text" rows="6" maxlength="12000" placeholder="只发送这里的文字"></textarea></label>
+        <div id="mail-hint"></div>
+        <div id="mail-reason" role="status"></div>
+        <button id="mail-retry" hidden>重新加载成员</button>
+        <button id="mail-send" aria-describedby="mail-reason mail-hint" disabled>发送通知</button>
+      </section>
+      <div id="mail-feedback" role="status"></div>
+    </dialog>
+
     <!-- Workflow editor and read-only run snapshot -->
     <dialog id="workflow-dialog" aria-labelledby="wf-title">
       <header class="wf-row wf-header">
@@ -540,7 +590,7 @@
         <select id="wf-library" aria-label="当前工作区的工作流"></select>
         <button id="wf-new">新建</button>
         <button id="wf-presets" aria-haspopup="dialog">预设</button>
-        <button id="wf-save">保存</button>
+        <button id="wf-save" title="保存到工作区工作流库">保存</button>
         <button id="wf-copy">另存为</button>
         <button id="wf-close" aria-label="关闭工作流"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
       </header>
@@ -569,7 +619,7 @@
         </div>
         <aside class="wf-panel" id="wf-editor">
           <label>工作流名称<input id="wf-name" maxlength="64" placeholder="例如，需求分析与评审" /></label>
-          <div class="wf-row wf-info"><span id="wf-version"></span><button id="wf-remove">删除工作流</button></div>
+          <div class="wf-row wf-info"><span id="wf-version"></span><button id="wf-forget" hidden>清除暂存</button><button id="wf-remove">删除工作流</button></div>
           <section id="wf-properties" hidden>
             <div class="wf-row"><strong id="wf-step">节点设置</strong><button id="wf-delete">移除节点</button></div>
             <button id="wf-branches" hidden></button>
@@ -625,7 +675,11 @@
         </aside>
       </div>
       <footer>
-        <div id="wf-status" role="status"></div>
+        <div class="wf-feedback">
+          <div id="wf-status" role="status"></div>
+          <button id="wf-locate" hidden>定位节点</button>
+          <button id="wf-draft" title="将画布和本次任务暂存在当前标签页，刷新后可恢复">暂存草稿</button>
+        </div>
         <button id="wf-stop" hidden>停止本次工作流</button>
         <div class="wf-row">
           <textarea id="wf-topic" rows="2" maxlength="24000" aria-label="本次任务" placeholder="输入本次任务，结果将显示在当前讨论室"></textarea>

@@ -1,4 +1,5 @@
 import { matchMentionTrigger } from '../mention-trigger.js';
+import { openMail, mailTargets } from './room-mail.js';
 import {
   apiFetch,
   COMMAND_ITEMS,
@@ -43,9 +44,10 @@ export function resizeComposerInput() {
 }
 
 export function renderComposerQuote() {
+  hooks.renderContextRibbon();
   if (!el.composerQuote) return;
   const q = state.activeQuote;
-  if (!q) {
+  if (!q || state.composerMode !== 'free') {
     el.composerQuote.classList.add('hidden');
     return;
   }
@@ -58,8 +60,17 @@ export function renderComposerQuote() {
 }
 
 export function setComposerQuote(quote) {
+  if (quote && (state.activeQuote || state.composerMode !== 'free')) {
+    const effects = [
+      state.composerMode !== 'free' && '切回普通消息',
+      state.activeQuote && '替换已有引用',
+    ].filter(Boolean);
+    if (!window.confirm('引用这段内容将' + effects.join('并') + '，继续吗？')) return false;
+    setComposerMode('free', false);
+  }
   state.activeQuote = quote || null;
   renderComposerQuote();
+  return true;
 }
 
 export function clearComposerQuote() {
@@ -67,27 +78,33 @@ export function clearComposerQuote() {
   renderComposerQuote();
 }
 
-export function saveSessionDraft(targetScope) {
-  const key = targetScope && String(targetScope).includes('::') ? targetScope : scopeKey(state.workspaceId, targetScope || state.sessionId);
-  if (!key || !el.msgInput) return;
-  const text = el.msgInput.value;
-  const quote = state.activeQuote ? { ...state.activeQuote } : null;
-  if (!text && !quote) {
-    state.draftsBySession.delete(key);
-  } else {
-    state.draftsBySession.set(key, { text, quote });
-  }
+function composerDraft() {
+  return {
+    text: el.msgInput.value, quote: state.activeQuote, mode: state.composerMode,
+    options: [...state.voteOptions], pendingOption: el.voteOptionInput.value,
+    rounds: el.rtRounds.value, strict: el.rtStrict.checked,
+    synth: el.rtSynth.value, verifier: el.rtVerifier.value,
+  };
 }
 
-export function restoreSessionDraft(targetScope) {
-  if (!el.msgInput) return;
-  const key = targetScope && String(targetScope).includes('::') ? targetScope : scopeKey(state.workspaceId, targetScope || state.sessionId);
-  const saved = key ? state.draftsBySession.get(key) : null;
-  el.msgInput.value = saved?.text || '';
-  state.activeQuote = saved?.quote ? { ...saved.quote } : null;
-  renderComposerQuote();
+export function saveSessionDraft(key) {
+  if (key) state.draftsBySession.set(key, composerDraft());
+}
+
+// Restore only after the new room's agents and verifiers have been rendered.
+export function restoreSessionDraft(key) {
+  const saved = state.draftsBySession.get(key);
+  el.msgInput.value = saved?.text ?? '';
+  state.activeQuote = saved?.quote ?? null;
+  state.voteOptions = [...(saved?.options ?? ['方案 A', '方案 B'])];
+  el.voteOptionInput.value = saved?.pendingOption ?? '';
+  el.rtRounds.value = saved?.rounds ?? '1';
+  el.rtStrict.checked = saved?.strict ?? false;
+  for (const [select, id] of [[el.rtSynth, saved?.synth], [el.rtVerifier, saved?.verifier]]) {
+    if (id && [...select.options].some(o => o.value === id)) select.value = id;
+  }
+  setComposerMode(saved?.mode ?? 'free', false);
   resizeComposerInput();
-  updatePrimaryButton();
 }
 
 export function insertIntoComposer(handle, { focus = true } = {}) {
@@ -334,7 +351,7 @@ function renderMentionPopover(query) {
       </div>
       <span class="pop-item-tag">${item.id === '__edit_members__' ? '编排' : '在室'}</span>
     `;
-    btn.addEventListener('mousedown', (e) => {
+    btn.addEventListener('click', (e) => {
       e.preventDefault();
       void applyMentionChoice(item);
     });
@@ -386,7 +403,7 @@ export function openEffortPopover(agent) {
 
 async function applyMentionChoice(item) {
   if (item.id === '__edit_members__' || item.id === '__connect__') {
-    if (state.mentionRange) {
+    if (state.mentionRange && !state.mentionRange.query) {
       const val = el.msgInput.value;
       el.msgInput.value = val.slice(0, state.mentionRange.start) + val.slice(state.mentionRange.end);
     }
@@ -414,6 +431,7 @@ async function applyMentionChoice(item) {
 }
 
 function getCommandCandidates(query) {
+  if (state.activePopover === 'rooms') return roomChoices;
   const q = (query || '').toLowerCase();
   if (!q) return COMMAND_ITEMS;
   return COMMAND_ITEMS.filter(
@@ -421,16 +439,18 @@ function getCommandCandidates(query) {
   );
 }
 
-function renderCommandPopover(query = '') {
+let roomChoices = [];
+function renderCommandPopover(query = '', rooms = false) {
+  state.activePopover = rooms ? 'rooms' : 'command';
   const items = getCommandCandidates(query);
   if (items.length === 0) {
     closeAllPopovers();
     return;
   }
-  state.activePopover = 'command';
   state.popoverIndex = Math.max(0, Math.min(state.popoverIndex, items.length - 1));
 
-  el.commandPopover.innerHTML = `<div class="pop-head">能力与协议 · ↑↓ 选择 · ENTER 激活</div>`;
+  el.commandPopover.innerHTML = rooms ? '<div class="pop-head">同工作区讨论室 · 回车起草消息</div>'
+    : '<div class="pop-head">能力与协议 · ↑↓ 选择 · ENTER 激活</div>';
   items.forEach((item, idx) => {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -445,7 +465,7 @@ function renderCommandPopover(query = '') {
       </div>
       <span class="pop-item-tag">${item.tag}</span>
     `;
-    btn.addEventListener('mousedown', (e) => {
+    btn.addEventListener('click', (e) => {
       e.preventDefault();
       void applyCommandChoice(item);
     });
@@ -461,6 +481,17 @@ function renderCommandPopover(query = '') {
 }
 
 async function applyCommandChoice(item) {
+  if (item.to || item.id === 'mail') {
+    closeAllPopovers();
+    const query = el.msgInput.value;
+    openMail({ write: true, to: item.to, onSent() {
+      if (el.msgInput.value !== query) return;
+      el.msgInput.value = item.to ? '' : query.replace(/^\s*\/mail\b\s*/i, '');
+      resizeComposerInput();
+      updatePrimaryButton();
+    } });
+    return;
+  }
   if (el.msgInput.value.trimStart().startsWith('/')) {
     const idx = el.msgInput.value.indexOf('/');
     const space = el.msgInput.value.indexOf(' ', idx);
@@ -587,15 +618,20 @@ function openVerifyPopover() {
   el.verifyPopover.classList.remove('hidden');
 }
 
-function openBriefPopover() {
+const briefDrafts = new Map();
+
+export function openBriefPopover(excerpt = '') {
   closeAllPopovers();
   state.activePopover = 'brief';
-  el.briefInput.value = state.pinnedBrief || '';
+  const key = scopeKey();
+  const current = briefDrafts.get(key) ?? state.pinnedBrief ?? '';
+  if (excerpt) briefDrafts.set(key, [current, excerpt].filter(Boolean).join('\n'));
+  el.briefInput.value = briefDrafts.get(key) ?? current;
   el.briefPopover.classList.remove('hidden');
   requestAnimationFrame(() => el.briefInput.focus());
 }
 
-export function setComposerMode(mode) {
+export function setComposerMode(mode, focus = true) {
   state.composerMode = mode;
   el.morphRt.classList.toggle('hidden', mode !== 'roundtable');
   el.morphVote.classList.toggle('hidden', mode !== 'vote');
@@ -609,7 +645,9 @@ export function setComposerMode(mode) {
     el.msgInput.placeholder = '输入想法，@ 成员，/ 能力';
   }
   updatePrimaryButton();
-  el.msgInput.focus();
+  renderComposerQuote();
+  el.briefStrip.classList.toggle('hidden', !state.pinnedBrief || mode !== 'free');
+  if (focus) el.msgInput.focus();
 }
 
 function renderVoteChips() {
@@ -699,7 +737,7 @@ function resolveDraftTargets(text) {
   if (policy === 'last-responder') {
     for (let i = (state.messages || []).length - 1; i >= 0; i -= 1) {
       const m = state.messages[i];
-      if (m?.role === 'agent' && m.meta?.status !== 'failed' && m.meta?.status !== 'canceled') {
+      if (m?.role === 'agent' && !m.meta?.roomMessageId && m.meta?.status !== 'failed' && m.meta?.status !== 'canceled') {
         const found = agents.find((a) => a.id === m.senderId);
         if (found) return { targets: [found], absentNames: [] };
       }
@@ -718,6 +756,22 @@ export function updatePrimaryButton() {
   const busy = state.isBusy || state.activeTurns.size > 0 || state.activeProtocol === 'workflow';
   const text = el.msgInput.value.trim();
   const hasText = text.length > 0;
+  const suggestion = document.getElementById('mail-suggest');
+  const intent = state.composerMode === 'free' && /^(?:请)?(?:帮我)?(问一下|问问|询问|通知|告诉)\s*([^，,：:\n]{1,64})[，,：:]\s*([\s\S]+)$/.exec(text);
+  const matches = intent && state.sessions.filter(s => s.id !== state.sessionId && s.worktreeAvailable !== false &&
+    s.displayTitle === intent[2].trim());
+  suggestion.hidden = !matches || matches.length !== 1;
+  if (!suggestion.hidden) {
+    const mode = ['通知', '告诉'].includes(intent[1]) ? 'notify' : 'ask';
+    suggestion.textContent = '起草跨室' + (mode === 'ask' ? '提问' : '通知') + ' → ' + matches[0].displayTitle;
+    suggestion.onclick = () => openMail({ to: matches[0].id, mode, text: intent[3], onSent() {
+      if (el.msgInput.value.trim() === text) {
+        el.msgInput.value = '';
+        resizeComposerInput();
+        updatePrimaryButton();
+      }
+    } });
+  }
 
   const chip = document.getElementById('draft-target');
   const { targets, absentNames } = resolveDraftTargets(text);
@@ -826,6 +880,7 @@ async function submitComposer(forceMode) {
   const sentWorkspaceId = state.workspaceId;
   const sentSessionId = state.sessionId;
   const sentScope = scopeKey(sentWorkspaceId, sentSessionId);
+  const sentDraft = composerDraft();
   const sentToken = ++submitVersion;
 
   if (busy && state.composerMode !== 'free') return toast('请等当前任务结束后再启动圆桌或投票');
@@ -854,8 +909,8 @@ async function submitComposer(forceMode) {
         setComposerMode('roundtable');
         resizeComposerInput();
         updatePrimaryButton();
-      } else if (scopeKey() !== sentScope && !state.draftsBySession.has(sentScope)) {
-        state.draftsBySession.set(sentScope, { text, quote: null });
+      } else if (scopeKey() !== sentScope && !state.draftsBySession.get(sentScope)?.text) {
+        state.draftsBySession.set(sentScope, sentDraft);
       }
       toast(err.message, 'error');
     }
@@ -882,8 +937,8 @@ async function submitComposer(forceMode) {
         setComposerMode('vote');
         resizeComposerInput();
         updatePrimaryButton();
-      } else if (scopeKey() !== sentScope && !state.draftsBySession.has(sentScope)) {
-        state.draftsBySession.set(sentScope, { text, quote: null });
+      } else if (scopeKey() !== sentScope && !state.draftsBySession.get(sentScope)?.text) {
+        state.draftsBySession.set(sentScope, sentDraft);
       }
       toast(err.message, 'error');
     }
@@ -932,8 +987,8 @@ async function submitComposer(forceMode) {
         toast(`发送失败（已保留你新编辑的草稿）：${err.message}`, 'error');
         return;
       }
-    } else if (!state.draftsBySession.has(sentScope)) {
-      state.draftsBySession.set(sentScope, { text, quote: sentQuote });
+    } else if (!state.draftsBySession.get(sentScope)?.text) {
+      state.draftsBySession.set(sentScope, sentDraft);
     }
     toast(err.message, 'error');
   }
@@ -943,6 +998,13 @@ function detectTriggers() {
   const val = el.msgInput.value;
   const caret = el.msgInput.selectionStart ?? val.length;
   const prefix = val.slice(0, caret);
+
+  if (state.composerMode === 'free' && /^#[^#\s]*$/.test(val) && caret === val.length) {
+    roomChoices = mailTargets().filter(s => s.label.toLowerCase().includes(val.slice(1).toLowerCase()))
+      .map(s => ({ to: s.id, cmd: '#', title: s.label, desc: '打开跨室消息，确认后发送', tag: '讨论室' }));
+    renderCommandPopover('', true);
+    return;
+  }
 
   const slashMatch = /^\s*\/([a-z0-9_-]*)$/i.exec(prefix);
   if (slashMatch && state.composerMode === 'free') {
@@ -960,12 +1022,13 @@ function detectTriggers() {
     return;
   }
 
-  if (state.activePopover === 'mention' || state.activePopover === 'command') {
+  if (['mention', 'command', 'rooms'].includes(state.activePopover)) {
     closeAllPopovers();
   }
 }
 
 export function bindComposerEvents() {
+  document.getElementById('btn-mail').onclick = () => { closeAllPopovers(); openMail(); };
   // Reflow a draft when the sidebars or delivery controls change the available width.
   let inputWidth = el.msgInput.clientWidth;
   new ResizeObserver(() => {
@@ -1002,7 +1065,7 @@ export function bindComposerEvents() {
   el.msgInput.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && e.repeat && !e.shiftKey) { e.preventDefault(); return; }
-    if (state.activePopover === 'mention' || state.activePopover === 'command') {
+    if (['mention', 'command', 'rooms'].includes(state.activePopover)) {
       const items =
         state.activePopover === 'mention'
           ? [
@@ -1022,18 +1085,28 @@ export function bindComposerEvents() {
         e.preventDefault();
         state.popoverIndex = (state.popoverIndex + 1) % Math.max(1, items.length);
         if (state.activePopover === 'mention') renderMentionPopover(state.mentionRange?.query || '');
-        else renderCommandPopover((/^\s*\/([a-z0-9_-]*)/i.exec(el.msgInput.value) || [])[1] || '');
+        else renderCommandPopover((/^\s*\/([a-z0-9_-]*)/i.exec(el.msgInput.value) || [])[1] || '', state.activePopover === 'rooms');
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
         state.popoverIndex = (state.popoverIndex - 1 + items.length) % Math.max(1, items.length);
         if (state.activePopover === 'mention') renderMentionPopover(state.mentionRange?.query || '');
-        else renderCommandPopover((/^\s*\/([a-z0-9_-]*)/i.exec(el.msgInput.value) || [])[1] || '');
+        else renderCommandPopover((/^\s*\/([a-z0-9_-]*)/i.exec(el.msgInput.value) || [])[1] || '', state.activePopover === 'rooms');
         return;
       }
       if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
         const chosen = items[state.popoverIndex];
+        if (e.key === 'Tab' && (state.activePopover !== 'mention' || chosen?.id === '__edit_members__')) {
+          closeAllPopovers();
+          return;
+        }
+        if (items.length === 1 && chosen?.id === '__edit_members__') {
+          e.preventDefault();
+          closeAllPopovers();
+          toast('未找到匹配的智能体，已保留输入');
+          return;
+        }
         if (chosen) {
           e.preventDefault();
           if (state.activePopover === 'mention') void applyMentionChoice(chosen);
@@ -1117,31 +1190,26 @@ export function bindComposerEvents() {
     openBriefPopover();
   });
 
-  el.btnSaveBrief.addEventListener('click', async () => {
-    const val = el.briefInput.value;
-    closeAllPopovers();
-    try {
-      await apiFetch('/api/config', {
-        method: 'PATCH',
-        body: JSON.stringify({ pinnedBrief: val }),
-      });
-    } catch (err) {
-      toast(err.message, 'error');
-    }
-  });
+  el.briefInput.addEventListener('input', () => briefDrafts.set(scopeKey(), el.briefInput.value));
 
-  el.btnClearBrief.addEventListener('click', async () => {
-    el.briefInput.value = '';
+  async function saveBrief(clear) {
+    const key = scopeKey();
+    const text = el.briefInput.value;
+    if (clear && (text || state.pinnedBrief) && !window.confirm('清空本讨论室的约束及未保存草稿？')) return;
+    const previous = briefDrafts.get(key);
     closeAllPopovers();
     try {
       await apiFetch('/api/config', {
         method: 'PATCH',
-        body: JSON.stringify({ pinnedBrief: '' }),
+        body: JSON.stringify({ pinnedBrief: clear ? '' : text }),
       });
+      if (briefDrafts.get(key) === previous) briefDrafts.delete(key);
     } catch (err) {
       toast(err.message, 'error');
     }
-  });
+  }
+  el.btnSaveBrief.addEventListener('click', () => void saveBrief(false));
+  el.btnClearBrief.addEventListener('click', () => void saveBrief(true));
 
   el.btnTokenBreakdown?.addEventListener('click', (e) => {
     e.stopPropagation();

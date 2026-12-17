@@ -65,13 +65,140 @@ function arrange() {
   }));
 }
 
+// A local draft can be incomplete. Only a runnable workflow belongs in the shared library.
+let stored, editingDraft, draftKey;
+const currentDraft = () => ({ flow, topic: field('topic').value });
+const matchesDraft = () => editingDraft && JSON.stringify(currentDraft()) === JSON.stringify(stored);
+
+function readDraft() {
+  try {
+    const data = JSON.parse(sessionStorage.getItem(draftKey));
+    if (!data) return null;
+    const { nodes, edges } = data.flow;
+    if (!Array.isArray(nodes) || !Array.isArray(edges) || nodes.length > 24 || edges.length > 276 ||
+        typeof data.flow.name !== 'string' || typeof data.topic !== 'string' ||
+        !nodes.every(n => /^[a-zA-Z0-9_-]+$/.test(n.id) && Number.isFinite(n.x) && Number.isFinite(n.y) &&
+          typeof n.task === 'string')) return null;
+    const pending = new Set(nodes.map(n => n.id));
+    if (pending.size !== nodes.length || edges.some(e => !pending.has(e.from) || !pending.has(e.to))) return null;
+    while (pending.size) {
+      const next = [...pending].find(id => !edges.some(e => e.to === id && pending.has(e.from)));
+      if (!next) return null;
+      pending.delete(next);
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function refreshLibrary() {
+  const choices = [['', !flow.id && !editingDraft && flow.nodes.length ? '未保存画布' : '空白画布']];
+  if (stored) choices.push([':draft', '本页草稿 · ' + (stored.flow.name || '未命名')]);
+  options(field('library'), [...choices, ...items.map(w => [w.id, w.name])]);
+  field('library').value = editingDraft ? ':draft' : flow.id || '';
+}
+
+field('draft').onclick = () => {
+  if (scope !== scopeKey()) return status('讨论室已切换，请重新打开工作流。', true);
+  if (stored && !editingDraft && !window.confirm('替换本标签页中此讨论室的草稿「' + (stored.flow.name || '未命名') + '」？')) return;
+  try {
+    const data = currentDraft();
+    sessionStorage.setItem(draftKey, JSON.stringify(data));
+    stored = structuredClone(data);
+  } catch {
+    return status('浏览器暂存失败，请保持页面开启。', true);
+  }
+  editingDraft = dirty = true;
+  refreshLibrary();
+  refreshStatus();
+  status('已暂存画布和任务，仅本标签页可恢复。' + field('status').textContent);
+};
+
+function clearLocalDraft() {
+  if (!editingDraft) return;
+  try {
+    sessionStorage.removeItem(draftKey);
+    stored = null;
+  } catch {
+    toast('未能清除浏览器中的旧草稿', 'error');
+  }
+}
+
+field('forget').onclick = () => {
+  if (!window.confirm('清除本标签页的暂存记录？当前画布会保留，刷新后无法恢复。')) return;
+  clearLocalDraft();
+  if (!stored) {
+    editingDraft = false;
+    refreshLibrary();
+    refreshStatus();
+  }
+};
+
+function findIssue() {
+  const remaining = flow.nodes.filter(unassigned);
+  if (remaining.length) return [remaining[0], '还有 ' + remaining.length + ' 个节点待选成员。', 'member'];
+  const unavailable = flow.nodes.find(n => !canRun(n));
+  if (unavailable) return [unavailable, '存在不可用的成员，请重新选择。', 'member'];
+  const ends = leaves();
+  if (ends.length > 1) return [ends.find(isolated) || ends.at(-1),
+    '节点未连通。请连接下游或汇集 ' + ends.length + ' 个末端。'];
+  for (const n of flow.nodes) {
+    const inputs = parents(n.id), outputs = children(n.id);
+    if (n.kind === 'collect' && (inputs.length < 2 || outputs.length)) return [n, '汇集节点应位于末尾，并连接至少两个上游。'];
+    if (n.revisions) {
+      const writer = findNode(inputs[0]?.from);
+      if (inputs.length !== 1 || !writer || inputs[0].when || children(writer.id).length !== 1 ||
+          writer.output === 'decision' || dispatchModes[writer.output]) return [n, '自动返工需要一个仅连接本评审的文本或 JSON 写作节点。'];
+    }
+    if (dispatchModes[n.output]) {
+      const targets = outputs.map(e => findNode(e.to));
+      if (!targets.some(t => t.kind !== 'collect')) return [n, '分派节点需要连接候选成员。'];
+      const canFinish = ['handoff', 'swarm'].includes(n.output);
+      if (canFinish !== targets.some(t => t.kind === 'collect')) {
+        return [n, canFinish ? '此节点还需直连汇集节点。' : '此节点只能直接连接候选成员。'];
+      }
+    }
+    const fallback = outputs.filter(e => e.when === 'otherwise');
+    if (fallback.length > 1 || (fallback.length && !outputs.some(e => e.when && e.when !== 'otherwise'))) {
+      return [n, '「否则」只能设置一次，并且需要其他条件分支。'];
+    }
+    if (!n.task.trim()) return [n, '请填写节点任务。', 'task'];
+  }
+  if (!flow.name.trim()) return [null, '请填写工作流名称。', 'name'];
+}
+
 function refreshStatus() {
-  field('version').textContent = (flow.id ? '版本 ' + flow.revision : '新工作流') + (dirty ? ' · 未保存' : '');
+  const savedHere = matchesDraft();
+  field('version').textContent = (flow.id ? '版本 ' + flow.revision : '新工作流') +
+    (savedHere ? ' · 本页已暂存' : dirty ? ' · 未保存' : '');
   field('run').textContent = dirty || !flow.id ? '保存并运行' : '运行工作流';
-  const remaining = flow.nodes.filter(unassigned).length;
-  field('run').disabled = field('save').disabled = !flow.nodes.length || remaining > 0;
-  field('copy').disabled = !flow.id || remaining > 0;
+  const issue = findIssue();
+  const blocked = !flow.nodes.length || !members.length || !!issue;
+  field('save').disabled = blocked;
+  field('run').disabled = blocked || !field('topic').value.trim() || state.isBusy || !!state.activeProtocol;
+  field('copy').disabled = blocked || !flow.id;
+  field('draft').disabled = savedHere || !(flow.nodes.length || flow.name || field('topic').value);
+  const locate = field('locate');
+  locate.hidden = !issue || !flow.nodes.length || !members.length || !!source;
+  for (const n of flow.nodes) card(n).querySelector('.wf-card').toggleAttribute('data-issue', !source && n === issue?.[0]);
+  if (!locate.hidden) {
+    const [node, , input] = issue;
+    locate.textContent = node ? '定位节点 ' + (order().indexOf(node) + 1) : '填写名称';
+    locate.onclick = () => {
+      if (node) {
+        selected = node;
+        render();
+        reveal(node);
+      }
+      (input ? field(input) : card(node).querySelector('.wf-card')).focus();
+    };
+  }
+  field('forget').hidden = !editingDraft;
   field('remove').hidden = !flow.id;
+  if (!editingDraft && !flow.id && field('library').options.length) {
+    field('library').options[0].text = dirty ? '未保存画布' : '空白画布';
+  }
   const full = flow.nodes.length >= 24;
   const collector = flow.nodes.some(n => n.kind === 'collect');
   field('add').disabled = full;
@@ -92,10 +219,9 @@ function refreshStatus() {
   if (!members.length) return status('当前讨论室没有支持只读执行的成员，请先编辑成员。', true);
   if (source) return status('点击高亮节点完成连线。点击空白处或按 Esc 取消。');
   if (!flow.nodes.length) return status('工作流保存在当前工作区，可在不同讨论室复用。');
-  if (remaining) return status('还有 ' + remaining + ' 个节点待选成员。点击节点，在「执行成员」中选择。');
-  if (flow.nodes.some(n => !canRun(n))) return status('存在不可用的成员，请重新选择。', true);
-  if (leaves().length > 1) return status(collector ? '仍有独立末端，请连到已有流程或汇集节点。'
-    : '节点未连通。用底部圆点连接下游，或选择「综合节点」「汇集结果」合并末端。');
+  if (issue) return status(issue[1]);
+  if (state.isBusy || state.activeProtocol) return status('当前讨论室正在运行，可先编辑和保存。');
+  if (!field('topic').value.trim()) return status('画布已就绪。填写本次任务后可以运行。');
   const busyMember = layers().some(row => new Set(row.map(n => n.agentId)).size < row.length);
   const count = flow.nodes.reduce((sum, n) => {
     if (n.kind === 'collect') return sum;
@@ -274,7 +400,8 @@ function render() {
   field('context').value = inputs[0]?.includeTopic ? 'both' : 'previous';
 }
 
-function load(item, modified = false, fromPreset = false) {
+function load(item, modified = false, fromPreset = false, local = false) {
+  editingDraft = local;
   source = drag = null;
   flow = structuredClone(item || blank());
   if (fromPreset) {
@@ -285,8 +412,7 @@ function load(item, modified = false, fromPreset = false) {
   if (fromPreset || (modified && !flow.id && flow.nodes.length)) field('agent').value = '';
   selected = flow.nodes[0];
   dirty = modified;
-  options(field('library'), [['', !flow.id && flow.nodes.length ? '未保存草稿' : '空白画布'], ...items.map(w => [w.id, w.name])]);
-  field('library').value = flow.id || '';
+  refreshLibrary();
   field('name').value = flow.name;
   field('viewport').scrollTo(0, 0);
   render();
@@ -462,10 +588,6 @@ field('arrange').onclick = () => {
 field('delete').onclick = () => {
   const before = parents(selected.id), after = children(selected.id);
   flow.edges = flow.edges.filter(e => e.to !== selected.id && e.from !== selected.id);
-  // A linear removal bridges its neighbours. Never introduce new cross-branch data flows.
-  if (before.length === 1 && after.length === 1 && !after[0].when && !before[0].when && !parents(after[0].to).length) {
-    flow.edges.push({ ...after[0], from: before[0].from });
-  }
   flow.nodes.splice(flow.nodes.indexOf(selected), 1);
   selected = findNode(after[0]?.to) || findNode(before[0]?.from) || flow.nodes[0];
   change();
@@ -492,6 +614,7 @@ field('context').onchange = e => {
   for (const edge of parents(selected.id)) edge.includeTopic = e.target.value === 'both';
   change();
 };
+field('topic').oninput = refreshStatus;
 field('name').oninput = e => { flow.name = e.target.value; dirty = true; refreshStatus(); };
 field('task').oninput = e => {
   selected.task = e.target.value;
@@ -574,7 +697,7 @@ canvas.onpointerup = canvas.onpointercancel = e => {
 };
 
 function mayDiscard() {
-  return !dirty || window.confirm('放弃当前画布尚未保存的修改？');
+  return !dirty || matchesDraft() || window.confirm('放弃当前画布尚未保存的修改？');
 }
 
 const gallery = field('gallery');
@@ -604,8 +727,12 @@ field('presets').onclick = field('from-preset').onclick = () => {
   gallery.showModal();
 };
 field('library').onchange = e => {
-  if (mayDiscard()) load(items.find(w => w.id === e.target.value));
-  else field('library').value = flow.id || '';
+  const id = e.target.value;
+  if (!mayDiscard()) return refreshLibrary();
+  if (id === ':draft') {
+    field('topic').value = stored.topic;
+    load(stored.flow, true, false, true);
+  } else load(items.find(w => w.id === id));
 };
 field('new').onclick = () => { if (mayDiscard()) { load(); field('name').focus(); } };
 field('close').onclick = () => dialog.close();
@@ -617,7 +744,7 @@ dialog.addEventListener('cancel', e => {
   }
 });
 dialog.addEventListener('close', () => {
-  if (!monitorId && flow) drafts.set(scope, { flow, dirty, topic: field('topic').value });
+  if (!monitorId && flow) drafts.set(scope, { flow, dirty, editingDraft, topic: field('topic').value });
   monitorId = null;
   field('run-name').hidden = true;
   field('monitor').hidden = true;
@@ -667,6 +794,7 @@ async function save(copy = false) {
   const { item } = await post(data);
   items = [item, ...items.filter(w => w.id !== item.id)];
   const oldId = selected?.id;
+  clearLocalDraft();
   load(item);
   selected = findNode(oldId) || selected;
   render();
@@ -680,6 +808,7 @@ field('remove').onclick = () => {
   perform(async () => {
     await post({ action: 'remove', id: flow.id, revision: flow.revision });
     items = items.filter(w => w.id !== flow.id);
+    clearLocalDraft();
     load();
     status('工作流已删除。');
   });
@@ -720,12 +849,14 @@ export function openWorkflow() {
     for (const option of field('format').options) {
       if (dispatchModes[option.value]) option.disabled = !presets.length;
     }
-    const draft = drafts.get(scope);
+    draftKey = 'brainstormic.flow.v1:' + JSON.stringify([state.cwd, scope]);
+    stored = readDraft();
+    const draft = drafts.get(scope) || (stored && { ...stored, dirty: true, editingDraft: true });
     const item = draft?.dirty ? draft.flow : items.find(w => w.id === draft?.flow.id) || items[0];
     options(field('agent'), members.length ? [...members.map(a => [a.id, a.name]), ['', '新增节点成员']] : [['', '无只读成员']]);
-    field('topic').value = draft?.topic || el.msgInput.value;
+    field('topic').value = draft?.topic ?? el.msgInput.value;
     dialog.showModal();
-    load(item, draft?.dirty);
+    load(item, draft?.dirty, false, !!draft?.editingDraft && !!stored);
   });
 }
 
@@ -766,7 +897,12 @@ function showWorkflowRun(runId, call, preferred) {
 }
 
 export function syncWorkflowMonitor() {
-  if (!monitorId || !dialog.open) return;
+  if (!dialog.open) return;
+  if (!monitorId) {
+    if (scope !== scopeKey()) dialog.close();
+    else if (!pending) refreshStatus();
+    return;
+  }
   if (scopeKey() !== scope) return dialog.close();
   const end = runMessage('workflow:end', monitorId);
   const active = state.workflowProgress?.runId === monitorId && !end;

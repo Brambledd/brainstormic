@@ -64,7 +64,7 @@ export async function openMergeWorktreeDialog(wt) {
     }
   };
   el.wsDialog.showModal();
-  if (canConfirm) confirmBtn.focus();
+  el.wsDialogFoot.querySelector('#btn-wt-cancel').focus();
 }
 
 export async function openRemoveWorktreeDialog(wt) {
@@ -123,7 +123,7 @@ export async function openRemoveWorktreeDialog(wt) {
     }
   };
   el.wsDialog.showModal();
-  if (plan.canRemove) confirmBtn.focus();
+  el.wsDialogFoot.querySelector('#btn-wt-cancel').focus();
 }
 
 export async function openForkFromWorktreeDialog(seq) {

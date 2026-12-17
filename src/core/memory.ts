@@ -29,7 +29,7 @@ function clipMemory(raw: string): { readonly content: string; readonly truncated
   };
 }
 
-export function loadProjectMemory(cwd: string): ProjectMemorySnapshot {
+export function loadProjectMemory(cwd: string, options: { fresh?: boolean } = {}): ProjectMemorySnapshot {
   const filePath = getProjectMemoryPath(cwd);
   if (!existsSync(filePath)) {
     memoryCache.delete(filePath);
@@ -38,7 +38,7 @@ export function loadProjectMemory(cwd: string): ProjectMemorySnapshot {
   try {
     const st = statSync(filePath);
     const cached = memoryCache.get(filePath);
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    if (!options.fresh && cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
       return cached.snapshot;
     }
     const raw = readFileSync(filePath, 'utf-8');
@@ -51,7 +51,8 @@ export function loadProjectMemory(cwd: string): ProjectMemorySnapshot {
     };
     memoryCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, snapshot });
     return snapshot;
-  } catch {
+  } catch (err) {
+    if (options.fresh) throw err;
     return { content: '', truncated: false, path: filePath };
   }
 }

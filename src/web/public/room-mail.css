@@ -1,0 +1,42 @@
+#mail-suggest[hidden] { display: none; }
+#mail-suggest { max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: var(--accent-ink); }
+#room-mail {
+  margin: auto; padding: 20px; width: min(530px, 96vw); max-width: 100%; max-height: 92dvh;
+  background: var(--bg-panel); color: var(--text-primary); border: 1px solid var(--border-mid);
+  border-radius: 16px; box-shadow: var(--shadow); font-size: 14px; overflow-wrap: anywhere;
+}
+#room-mail[open] { display: flex; flex-direction: column; gap: 12px; }
+#room-mail::backdrop { background: #171d264d; }
+#room-mail [hidden], #mail-count[hidden], #mail-feedback:empty { display: none; }
+#room-mail header, #room-mail nav { display: flex; align-items: center; gap: 8px; }
+#room-mail header { justify-content: space-between; font-size: 17px; }
+#room-mail nav { border-bottom: 1px solid var(--border-dim); }
+#room-mail :is(button,select,textarea) {
+  padding: 8px 12px; background: var(--bg-panel); color: var(--text-primary); border: 1px solid var(--border-mid);
+  border-radius: 8px; font: inherit; line-height: 1.5; min-width: 0;
+}
+#room-mail button { cursor: pointer; }
+#room-mail button:hover { background: var(--bg-input); }
+#room-mail button:disabled { opacity: .48; cursor: default; }
+#room-mail #mail-close { display: grid; padding: 7px; border: 0; }
+#room-mail nav button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--text-muted); }
+#room-mail nav button[aria-pressed=true] { border-color: var(--accent-ink); color: var(--accent-ink); font-weight: 600; }
+#room-mail :is(select,textarea) { width: 100%; }
+#room-mail textarea { resize: vertical; }
+#room-mail label { display: grid; gap: 5px; margin-bottom: 12px; color: var(--text-secondary); }
+#mail-reason:not(:empty) { margin-top: 8px; font-weight: 600; line-height: 1.5; }
+#room-mail #mail-retry { margin-top: 8px; }
+#room-mail #mail-send { background: var(--accent-ink); color: white; margin-top: 16px; width: 100%; }
+#room-mail section { overflow: auto; overscroll-behavior: contain; }
+#mail-feedback { color: var(--accent-ink); }
+#mail-source, #mail-hint, #room-mail small { color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+#room-mail article { margin: 10px 0; padding: 14px; border: 1px solid var(--border-dim); border-radius: 12px; }
+#room-mail article.unread { border-left: 3px solid var(--accent-sky); background: var(--bg-input); }
+#room-mail article small { display: block; margin-top: 5px; }
+#room-mail p { white-space: pre-wrap; line-height: 1.6; margin: 10px 0; }
+.mail-badge, #mail-count { color: var(--accent-ink); font-size: 11px; padding: 2px 6px; border-radius: 6px;
+  background: var(--accent-ink-soft); white-space: nowrap; }
+@media (max-width: 520px) {
+  #room-mail { padding: 14px; max-height: 96dvh; }
+  #room-mail :is(button,select) { min-height: 42px; }
+}

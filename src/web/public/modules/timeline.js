@@ -1,11 +1,14 @@
+import { bindMessageTools, registerMessageTools, resetMessageTools } from './message-tools.js';
 import { renderMarkdown } from '../markdown.js';
+import { openMail } from './room-mail.js';
 import { registerFileReferences, resetFilePreview } from './file-preview.js';
 import { minimap } from './minimap.js';
 import { scrollController } from './scroll-controller.js';
 import {
   apiFetch,
-  viewParams,
   copyToClipboard,
+  confirmImpact,
+  scopeKey,
   computePendingAgents,
   el,
   escapeAttr,
@@ -420,6 +423,24 @@ export function renderEmptyState() {
 }
 
 export async function triggerCheckpointRollback(turnId) {
+  const scope = scopeKey();
+  const epoch = state.epoch;
+  const message = state.messages.find(m => m.meta?.workspaceChanges &&
+    (m.meta.turnId === turnId || m.meta.workspaceChanges.checkpointId === turnId));
+  const changes = message?.meta.workspaceChanges;
+  const files = [
+    ...(changes?.added || []).map(path => '删除新增文件  ' + path),
+    ...(changes?.modified || []).map(path => '还原修改  ' + path),
+    ...(changes?.deleted || []).map(path => '恢复已删文件  ' + path),
+  ];
+  const details = [
+    state.sessionTitle + ' · 回合 ' + turnId,
+    state.worktree?.branch || state.cwd,
+    '将改写磁盘文件。回滚前会自动创建保护快照。',
+    ...files,
+  ];
+  if (!files.length || files.length < changes?.changedFiles) details.push('文件清单不完整，请先核对本回合差异。');
+  if (!await confirmImpact('回滚此回合的改动？', details.join('\n'), '执行回滚')) return;
   try {
     await apiFetch(`/api/checkpoints/${encodeURIComponent(turnId)}/rollback`, {
       method: 'POST',
@@ -430,7 +451,9 @@ export async function triggerCheckpointRollback(turnId) {
       err.data?.code === 'CHECKPOINT_CONFLICT' ||
       (Array.isArray(err.data?.conflicts) && err.data.conflicts.length > 0);
     if (isFileConflict) {
-      if (window.confirm(`${err.message}\n\n是否强制覆盖当前磁盘改动并执行回滚？（回滚前会自动生成保护快照）`)) {
+      if (scope !== scopeKey() || epoch !== state.epoch) return;
+      const conflicts = (err.data?.conflicts || []).join('\n');
+      if (await confirmImpact('强制覆盖当前磁盘改动？', [turnId, err.message, conflicts].join('\n'), '强制回滚')) {
         try {
           await apiFetch(`/api/checkpoints/${encodeURIComponent(turnId)}/rollback`, {
             method: 'POST',
@@ -573,14 +596,13 @@ function buildVerifyCardElement(msg) {
         if (!added) return;
       }
       const tail = (excerptText || report.summary || '').slice(-260).replace(/\s+/g, ' ').trim();
-      hooks.setComposerMode('free');
-      hooks.setComposerQuote({
+      if (!hooks.setComposerQuote({
         seq: msg.seq,
         senderId: 'system',
         senderName: `Verifier (${report.name})`,
         color: '#aa4746',
         excerpt: tail || report.summary || '验证失败',
-      });
+      })) return;
       hooks.insertIntoComposer(`${fixHandle} 请根据以上客观验证失败信息定位原因并修复：`);
     });
   }
@@ -764,12 +786,13 @@ export function appendMessageCard(msg, scroll = true) {
   const isUnattributable = Boolean(wsChanges && (wsChanges.attribution === 'shared' || wsChanges.attribution === 'unknown'));
   const hasWorkspaceDelta = Boolean(wsChanges && Number(wsChanges.changedFiles || 0) > 0 && checkpointTurnId && !isUnattributable);
   const deltaCardHtml = hasWorkspaceDelta
-    ? `<button type="button" class="turn-delta-card" data-turn-delta="1" title="查看本轮文件改动快照（新增 ${wsChanges.added?.length || 0} / 修改 ${wsChanges.modified?.length || 0} / 删除 ${wsChanges.deleted?.length || 0}）">
+    ? `<div class="turn-delta-group"><button type="button" class="turn-delta-card" data-hover="diff" data-turn-delta="1" title="查看本轮文件改动快照（新增 ${wsChanges.added?.length || 0} / 修改 ${wsChanges.modified?.length || 0} / 删除 ${wsChanges.deleted?.length || 0}）">
         <svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg>
         <strong>本轮改动 · ${wsChanges.changedFiles} 个文件${wsChanges.estimated ? '（行数估算）' : ''}</strong>
         <span class="turn-delta-counts"><span class="git-add">+${wsChanges.insertions || 0}</span><span class="git-del">−${wsChanges.deletions || 0}</span></span>
         <span class="turn-delta-go">查看差异 ›</span>
-      </button>`
+      </button>
+      <button type="button" class="hover-act" data-hover="rollback" title="查看回滚影响并确认">回滚…</button></div>`
     : isUnattributable
       ? `<div class="turn-delta-unattributable" data-turn-unattributable="1">
           <span class="turn-delta-unattr-text">${escapeAttr(
@@ -855,22 +878,26 @@ export function appendMessageCard(msg, scroll = true) {
 
   const isIncompleteTurn = turnStatus === 'failed' || turnStatus === 'canceled';
   const senderExistsGlobally = (state.config?.agents || []).some((a) => a.id === msg.senderId);
+  const forward = '<button type="button" class="hover-act" data-hover="mail">跨室转发</button>';
   const forkBtnHtml = `<button type="button" class="hover-act" data-hover="fork" title="从本条消息处分叉创建新会话">⑂ 分叉</button>`;
   const hoverBarHtml =
     msg.role === 'agent'
       ? `
         <div class="msg-hover-bar">
-          ${isIncompleteTurn && senderExistsGlobally ? `<button type="button" class="hover-act hover-act-retry" data-hover="retry">▶ 让 ${escapeAttr(visual.name)} 继续 / 重试</button>` : ''}
           <button type="button" class="hover-act" data-hover="quote">引用</button>
-          <button type="button" class="hover-act" data-hover="pin">钉为约束</button>
-          ${forkBtnHtml}
-          ${hasWorkspaceDelta ? '<button type="button" class="hover-act" data-hover="diff">Diff</button><button type="button" class="hover-act" data-hover="rollback" title="安全回滚此回合改动">↩ 回滚</button>' : ''}
           <button type="button" class="hover-act" data-hover="copy">复制</button>
-          ${diag ? '<button type="button" class="hover-act" data-hover="trace">TRACE</button>' : ''}
+          <button type="button" class="hover-act msg-more" aria-expanded="false" aria-label="更多消息操作">更多</button>
+          <div class="msg-secondary" role="group" aria-label="更多消息操作">
+            ${isIncompleteTurn && senderExistsGlobally ? '<button type="button" class="hover-act hover-act-retry" data-hover="retry">继续 / 重试</button>' : ''}
+            ${forward}
+            <button type="button" class="hover-act" data-hover="pin">钉为约束…</button>
+            ${forkBtnHtml}
+            ${diag ? '<button type="button" class="hover-act" data-hover="trace">TRACE</button>' : ''}
+          </div>
         </div>
       `
       : msg.role === 'user'
-        ? `<div class="msg-hover-bar">${forkBtnHtml}</div>`
+        ? `<div class="msg-hover-bar">${forward}${forkBtnHtml}</div>`
         : '';
 
   card.innerHTML = `
@@ -952,38 +979,33 @@ export function appendMessageCard(msg, scroll = true) {
   });
 
   const hoverBar = card.querySelector('.msg-hover-bar');
+  hoverBar?.querySelector('[data-hover="mail"]')?.addEventListener('click', () => openMail({ original: msg }));
   if (msg.role === 'agent') {
     let tracePanel = null;
 
-    hoverBar?.querySelector('[data-hover="quote"]')?.addEventListener('click', () => {
+    function quote(selected) {
       const sender = resolveAgentVisual(msg.senderId, { senderName: msg.senderName });
-      hooks.setComposerQuote({
+      if (!hooks.setComposerQuote({
         seq: msg.seq,
         senderId: msg.senderId,
         senderName: sender.name,
         color: sender.color,
-        excerpt: msg.content.replace(/\s+/g, ' ').trim().slice(0, 120),
-      });
+        excerpt: (selected || msg.content).replace(/\s+/g, ' ').trim().slice(0, selected ? 300 : 120),
+      })) return;
+      if (selected.length > 300) toast('引用最多 300 字，请核对输入框上方的预览');
       hooks.setComposerMode('free');
-    });
+    }
 
-    hoverBar?.querySelector('[data-hover="pin"]')?.addEventListener('click', async () => {
-      const firstLine = msg.content.split('\n').find((l) => l.trim()) || msg.content;
-      const excerpt = `[${visual.name}] ${firstLine.replace(/^#+\s*/, '').trim().slice(0, 140)}`;
-      const nextBrief = state.pinnedBrief ? `${state.pinnedBrief}\n${excerpt}` : excerpt;
-      try {
-        await apiFetch('/api/config', {
-          method: 'PATCH',
-          body: JSON.stringify({ pinnedBrief: nextBrief }),
-        });
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    });
+    function pin(selected) {
+      const firstLine = msg.content.split('\n').find(l => l.trim()) || msg.content;
+      const excerpt = selected || firstLine.replace(/^#+\s*/, '').trim().slice(0, 140);
+      hooks.openBriefPopover('[' + visual.name + '] ' + excerpt);
+    }
+    registerMessageTools(card, { quote, pin });
 
     const copyBtn = hoverBar?.querySelector('[data-hover="copy"]');
-    copyBtn?.addEventListener('click', () => {
-      void copyToClipboard(msg.content);
+    copyBtn?.addEventListener('click', async () => {
+      if (!await copyToClipboard(msg.content)) return;
       copyBtn.textContent = '已复制';
       setTimeout(() => {
         copyBtn.textContent = '复制';
@@ -1076,9 +1098,8 @@ export function appendMessageCard(msg, scroll = true) {
       });
 
     card.querySelector('[data-turn-delta]')?.addEventListener('click', openDeltaSnapshot);
-    hoverBar?.querySelector('[data-hover="diff"]')?.addEventListener('click', openDeltaSnapshot);
 
-    hoverBar?.querySelector('[data-hover="rollback"]')?.addEventListener('click', () => {
+    card.querySelector('[data-hover="rollback"]')?.addEventListener('click', () => {
       void triggerCheckpointRollback(checkpointTurnId);
     });
   } else if (isUnattributable) {
@@ -1166,6 +1187,7 @@ export function appendVoteCard(result) {
 }
 
 export function renderTimelineFull() {
+  resetMessageTools();
   resetFilePreview();
   el.timeline.innerHTML = '';
   state.renderedMessageIds.clear();
@@ -1536,121 +1558,79 @@ export function renderLiveBay() {
   minimap.renderLiveIndicators();
 }
 
+const dismissedRounds = new Map();
+
 export function renderContextRibbon() {
-  const busy = state.isBusy || state.activeTurns.size > 0;
-  const typing = el.msgInput.value.trim().length > 0;
-  const hasMsgs = state.messages && state.messages.length > 0;
+  const bar = el.contextRibbon;
+  const hide = () => {
+    bar.classList.add('hidden');
+    bar.replaceChildren();
+    delete bar.dataset.hint;
+  };
+  if (!scopeKey() || state.isBusy || state.activeTurns.size || state.activeProtocol ||
+      state.composerMode !== 'free' || state.activeQuote || el.msgInput.value.trim() || !state.messages.length) return hide();
 
-  if (busy || typing || !hasMsgs) {
-    el.contextRibbon.classList.add('hidden');
-    el.contextRibbon.innerHTML = '';
-    return;
+  const scope = scopeKey();
+  const user = state.messages.findLast(m => m.role === 'user');
+  const round = user?.id || user?.seq || 'initial';
+  if (dismissedRounds.get(scope) === round) return hide();
+
+  const pending = computePendingAgents();
+  let label, action, endpoint;
+  const targets = document.createElement('select');
+  if (pending.length && user) {
+    const names = pending.map(a => resolveAgentDisplayName(a.id, a.name));
+    label = pending.length === 1 ? names[0] + ' 尚未完成回答' : pending.length + ' 位成员未完成回答';
+    if (pending.length > 1) {
+      targets.setAttribute('aria-label', '选择补答成员');
+      targets.add(new Option('全部未完成成员', ''));
+      pending.forEach((a, i) => targets.add(new Option(names[i], a.id)));
+    }
+    action = '继续补答';
+    endpoint = '/api/continue';
+  } else if (state.pingPongHit) {
+    label = '检测到连续交锋';
+    action = '总结分歧';
+    endpoint = '/api/summarize';
+  } else {
+    const latest = state.messages.findLast(m => m.role === 'agent' && m.meta?.diagnostics?.promptSummary);
+    const dropped = latest?.meta.diagnostics.promptSummary.droppedMessages || 0;
+    if (dropped < 8 || latest.seq <= (state.compaction?.upToSeq || 0) ||
+        latest.seq < (user?.seq || 0) || state.messages.some(m => m.phase === 'session:compaction' && m.seq > latest.seq)) return hide();
+    label = '本次上下文已省略 ' + dropped + ' 条消息';
+    action = '压缩早期讨论';
+    endpoint = '/api/compact';
   }
-
-  const actions = [];
-  const pendingAgents = computePendingAgents();
-  const replyToSeq = state.messages.findLast(m => m.role === 'user')?.seq;
-
-  if (pendingAgents.length > 1) {
-    actions.push({
-      label: `▶ 让全部未完成成员继续 (${pendingAgents.length})`,
-      warn: true,
-      onClick: async () => {
-        try {
-          await apiFetch('/api/continue', {
-            method: 'POST',
-            body: JSON.stringify({ replyToSeq, agentIds: pendingAgents.map((a) => a.id) }),
-          });
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      },
-    });
-  }
-  for (const pa of pendingAgents.slice(0, 3)) {
-    actions.push({
-      label: `▶ 让 ${resolveAgentDisplayName(pa.id, pa.name)} 继续 / 补答`,
-      warn: pendingAgents.length === 1,
-      onClick: async () => {
-        try {
-          await apiFetch('/api/continue', {
-            method: 'POST',
-            body: JSON.stringify({ replyToSeq, agentIds: [pa.id] }),
-          });
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      },
-    });
-  }
-
-  if (state.pingPongHit) {
-    actions.push({
-      label: '立即总结分歧交我拍板',
-      warn: true,
-      onClick: () => void apiFetch('/api/summarize', { method: 'POST', body: JSON.stringify({}) }),
-    });
-  } else if (state.lastWaveAgents.size >= 2 || state.messages.length >= 4) {
-    actions.push({
-      label: '提炼共识与分歧',
-      onClick: () => void apiFetch('/api/summarize', { method: 'POST', body: JSON.stringify({}) }),
-    });
-    actions.push({
-      label: '发起投票',
-      onClick: () => hooks.setComposerMode('vote'),
-    });
-  }
-
-  if (state.messages.length >= 2) {
-    actions.push({
-      label: '展开圆桌讨论',
-      onClick: () => hooks.setComposerMode('roundtable'),
-    });
-    actions.push({
-      label: '导出 Markdown',
-      onClick: () => {
-        window.location.href = '/api/export?' + viewParams();
-      },
-    });
-  }
-
-  // Proactive non-destructive compaction hint when older messages start overflowing window budget.
-  const latestAgentDiag = [...(state.messages || [])].reverse().find((m) => m.role === 'agent' && m.meta?.diagnostics?.promptSummary);
-  const droppedCount = Number(latestAgentDiag?.meta?.diagnostics?.promptSummary?.droppedMessages || 0);
-  const compactBoundary = state.compaction?.upToSeq || 0;
-  const hasNewUncovered = (state.messages || []).some((m) => m.seq > compactBoundary && m.phase !== 'session:compaction');
-  if (droppedCount >= 8 && hasNewUncovered) {
-    actions.push({
-      label: `压缩前序里程碑 (已溢出 ${droppedCount} 条)`,
-      onClick: () => void apiFetch('/api/compact', { method: 'POST', body: JSON.stringify({}) }).catch((err) => toast(err.message, 'error')),
-    });
-  }
-
-  if (actions.length === 0) {
-    el.contextRibbon.classList.add('hidden');
-    return;
-  }
-
-  const hintText =
-    pendingAgents.length > 0
-      ? `尚有未完成成员（${pendingAgents.map((a) => resolveAgentDisplayName(a.id, a.name)).join('、')}）：`
-      : state.lastFailureHint
-        ? `上轮异常：${state.lastFailureHint.text.slice(0, 48)}`
-        : state.pingPongHit
-          ? '检测到模型连续交锋，建议收束：'
-          : '建议下一步：';
-
-  el.contextRibbon.innerHTML = `<span class="ribbon-label">${escapeAttr(hintText)}</span><div class="ribbon-actions"></div>`;
-  const box = el.contextRibbon.querySelector('.ribbon-actions');
-  for (const act of actions) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = `ribbon-btn ${act.warn ? 'ribbon-btn-warn' : ''}`;
-    b.textContent = act.label;
-    b.addEventListener('click', act.onClick);
-    box.appendChild(b);
-  }
-  el.contextRibbon.classList.remove('hidden');
+  const key = JSON.stringify([scope, round, endpoint, label, pending.map(a => a.id)]);
+  if (bar.dataset.hint === key) return;
+  bar.dataset.hint = key;
+  bar.innerHTML = '<span class="ribbon-label"></span><div class="ribbon-actions">' +
+    '<button type="button" class="ribbon-btn"></button>' +
+    '<button type="button" class="mini-link" aria-label="本轮忽略建议">本轮忽略</button></div>';
+  bar.querySelector('.ribbon-label').textContent = label;
+  const button = bar.querySelector('.ribbon-btn');
+  if (targets.length) button.before(targets);
+  button.textContent = action;
+  button.onclick = async () => {
+    if (scope !== scopeKey() || button.disabled) return;
+    const payload = endpoint === '/api/continue' ? {
+      replyToSeq: user.seq, agentIds: targets.value ? [targets.value] : pending.map(a => a.id),
+    } : {};
+    button.disabled = true;
+    try {
+      await apiFetch(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+      if (bar.dataset.hint === key) hide();
+    } catch (err) {
+      if (scope === scopeKey()) toast(err.message, 'error');
+    } finally {
+      button.disabled = false;
+    }
+  };
+  bar.querySelector('.mini-link').onclick = () => {
+    dismissedRounds.set(scope, round);
+    hide();
+  };
+  bar.classList.remove('hidden');
 }
 
 export function hydrateActiveTurns(snapshotTurns) {
@@ -1978,6 +1958,7 @@ export function toggleTimelineSearch(forceOpen) {
 }
 
 export function bindTimelineEvents() {
+  bindMessageTools();
   el.btnTimelineSearch?.addEventListener('click', () => toggleTimelineSearch());
   el.btnSearchClose?.addEventListener('click', () => toggleTimelineSearch(false));
 

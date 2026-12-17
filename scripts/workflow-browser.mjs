@@ -20,6 +20,21 @@ export async function verifyWorkflow(page, shotsDir) {
   assert.equal(await page.locator('#wf-parent').inputValue(), '');
   assert.equal(await page.locator('.wf-line').count(), 0);
   await page.locator('#wf-status').getByText(/未连通/).waitFor();
+  await page.locator('#wf-topic').fill('中途草稿');
+  assert.ok(await page.locator('#wf-save').isDisabled());
+  assert.ok(await page.locator('#wf-run').isDisabled());
+  await page.locator('#wf-locate').click();
+  await page.locator('.wf-card[data-issue]:focus').waitFor();
+  await page.locator('#wf-draft').click();
+  await page.locator('#wf-status').getByText(/已暂存/).waitFor();
+  await page.reload();
+  await page.locator('.session-item.active').waitFor();
+  await page.locator('#btn-workflows').click();
+  await page.locator('#wf-library').waitFor();
+  assert.equal(await page.locator('#wf-topic').inputValue(), '中途草稿');
+  assert.equal(await page.locator('.wf-card').count(), 2);
+  assert.equal(await page.locator('.wf-line').count(), 0);
+  assert.ok(await page.locator('#wf-run').isDisabled());
   await page.locator('.wf-out').first().click();
   await page.locator('.wf-in').last().click();
   assert.equal(await page.locator('.wf-line').count(), 1);
@@ -27,6 +42,14 @@ export async function verifyWorkflow(page, shotsDir) {
   await page.locator('#wf-rule-list select').selectOption('contains');
   await page.locator('#wf-cancel').click();
   assert.equal(await page.locator('.wf-line').first().getAttribute('aria-label'), '设置连线 1 → 2 · 始终');
+  await page.locator('.wf-card').first().click();
+  await page.locator('#wf-insert').click();
+  assert.equal(await page.locator('.wf-line').count(), 2);
+  await page.locator('#wf-delete').click();
+  assert.equal(await page.locator('.wf-line').count(), 0, '移除中间节点不能擅自接通上下游');
+  await page.locator('.wf-out').first().click();
+  await page.locator('.wf-in').last().click();
+  await page.locator('.wf-card').last().click();
   await page.locator('#wf-arrange').click();
   await page.locator('#wf-context').selectOption('previous');
   // Adding while a connection is armed must neither complete it nor renumber the existing chain.

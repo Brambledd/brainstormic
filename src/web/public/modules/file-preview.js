@@ -6,6 +6,13 @@ let pending;
 let previewRequest;
 let objectUrl;
 let selected;
+let fileOrigin;
+
+export function takeFileOrigin() {
+  const origin = fileOrigin;
+  fileOrigin = null;
+  if (origin?.isConnected && !byId('panel-files').hidden && !byId('file-reader').hidden) return origin;
+}
 
 function displayPath(reference) {
   let path = reference.replace(/^file:\/\//i, '').replace(/\\/g, '/').replace(/^\/([a-z]:\/)/i, '$1');
@@ -40,6 +47,7 @@ export function registerFileReferences(card, messageId) {
 }
 
 function clearReader() {
+  fileOrigin = null;
   pending?.abort();
   byId('file-render').hidden = true;
   byId('file-render').onclick = null;
@@ -236,6 +244,8 @@ export function bindFilePreview(openPanel) {
     }
     openPanel();
     void preview(link.dataset);
+    fileOrigin = link;
+    byId('file-back').focus({ preventScroll: true });
   });
   byId('panel-files').addEventListener('click', event => {
     const item = event.target.closest('[data-file-ref]');

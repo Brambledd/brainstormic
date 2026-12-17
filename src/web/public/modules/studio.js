@@ -226,6 +226,7 @@ export function renderStudioNodeList() {
       </div>
     `;
     row.addEventListener('click', () => {
+      if (isSelected || !canLeaveStudioForm()) return;
       openStudioEditorForAgent(agent);
       el.fName.focus({ preventScroll: true });
     });
@@ -317,10 +318,17 @@ function openStudioFormFromTemplate(tpl) {
   renderColorSwatches();
   syncFormAdapterSections();
   renderStudioNodeList();
+  originalFields = collectStudioPayload();
   el.fName.focus();
 }
 
 let originalFields;
+
+function canLeaveStudioForm() {
+  if (state.studioView !== 'form' || !originalFields) return true;
+  const changed = Object.entries(collectStudioPayload()).some(([key, value]) => value !== originalFields[key]);
+  return !changed || window.confirm('智能体设置尚未保存，放弃本次修改？');
+}
 
 function openStudioEditorForAgent(agent) {
   el.studioMain.scrollTop = 0;
@@ -416,7 +424,10 @@ export async function openNodeStudio(editAgentId = null, focusRole = false) {
 }
 
 export function closeNodeStudio() {
+  if (!canLeaveStudioForm()) return;
   state.studioOpen = false;
+  el.fApiKey.value = '';
+  originalFields = undefined;
   el.studioBackdrop.classList.add('hidden');
   document.querySelector('.chassis').inert = false;
   const canFocusReturn =
@@ -433,8 +444,11 @@ export function bindStudioEvents() {
   el.studioBackdrop?.addEventListener('click', (e) => {
     if (e.target === el.studioBackdrop) closeNodeStudio();
   });
-  el.btnStudioNew?.addEventListener('click', () => renderTemplateGallery());
-  el.btnBackGallery?.addEventListener('click', () => renderTemplateGallery());
+  for (const button of [el.btnStudioNew, el.btnBackGallery]) {
+    button?.addEventListener('click', () => {
+      if (canLeaveStudioForm()) renderTemplateGallery();
+    });
+  }
 
   document.querySelectorAll('[data-gal-tab]').forEach((tab) => {
     tab.addEventListener('click', () => {
@@ -479,6 +493,7 @@ export function bindStudioEvents() {
       return;
     }
 
+    const editing = originalFields;
     const wantInstallHooks =
       !isApiAdapter(payload.adapter) &&
       (payload.adapter === 'codex' || payload.adapter === 'agy') &&
@@ -506,7 +521,7 @@ export function bindStudioEvents() {
             ...(wantInstallHooks ? { installHooks: true } : {}),
           }),
         });
-        state.studioEditingId = created.agent?.id || null;
+        if (originalFields === editing) state.studioEditingId = created.agent?.id || null;
         hookInstall = created.hookInstall || null;
         toast(`已接入新智能体「${payload.name}」${payload.enabled !== false ? '并加入当前讨论室' : ''}`);
       }
@@ -520,6 +535,8 @@ export function bindStudioEvents() {
         }
       }
       void hooks.runDoctorCheck(true);
+      if (originalFields !== editing) return;
+      originalFields = payload;
       closeNodeStudio();
     } catch (err) {
       toast(err.message, 'error');
@@ -528,6 +545,7 @@ export function bindStudioEvents() {
 
   el.btnCloneNode?.addEventListener('click', () => {
     if (!state.studioEditingId) return;
+    if (!canLeaveStudioForm()) return;
     const srcName = el.fName.value.trim();
     state.studioEditingId = null;
     state.studioColor = pickNextAvailableColor(state.studioColor, state.config?.agents || [], null);
