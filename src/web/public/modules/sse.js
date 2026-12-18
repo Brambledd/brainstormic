@@ -12,7 +12,6 @@ import {
 import { minimap } from './minimap.js';
 import { resetFilePreview } from './file-preview.js';
 import { fetchGitStatus, onSessionChangedForGit, renderGitPanel, renderGitTopbarButton } from './git-panel.js';
-import { primeCommitDraftFromTurn } from './git-commit.js';
 import { scrollController } from './scroll-controller.js';
 import { el, pushTelemetry, scopeKey, state, toast, viewParams } from './state.js';
 import { renderStudioNodeList } from './studio.js';
@@ -321,15 +320,6 @@ export function handleWireEvent(ev) {
       }
       appendMessageCard(ev.message, true);
       if (ev.message.meta?.runId) syncWorkflowMonitor();
-      const wsMeta = ev.message?.meta?.workspaceChanges;
-      if (
-        ev.message?.role !== 'user' &&
-        wsMeta?.changedFiles > 0 &&
-        wsMeta?.attribution !== 'shared' &&
-        wsMeta?.attribution !== 'unknown'
-      ) {
-        primeCommitDraftFromTurn(ev.message);
-      }
       renderContextRibbon();
       refreshSearchAgentOptions();
       if (state.searchOpen) applyTimelineSearch({ jump: false });

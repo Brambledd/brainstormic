@@ -9,6 +9,8 @@ export interface GitHttpContext {
   readonly sessionId: string;
   readonly epoch?: number;
   readonly readBody: () => Promise<Record<string, unknown>>;
+  readonly reviewer?: { id: string; name: string };
+  readonly refine?: (id: string, patch: string) => Promise<string>;
   readonly checkRoom: () => void;
   readonly setPanelVisible: (view: string, visible: boolean) => void;
   readonly sendJson: (res: ServerResponse, status: number, body: unknown) => void;
@@ -118,7 +120,25 @@ export async function handleGitRoute(git: GitService, ctx: GitHttpContext, res: 
         throw new GitServiceError(400, 'INVALID_PARAMS', '缺少当前仓库状态 revision。');
       }
       const plan = await git.prepareCommit({ revision, view, sessionId, epoch });
-      sendJson(res, 200, plan);
+      sendJson(res, 200, { ...plan, reviewer: ctx.reviewer });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/git/refine-commit') {
+      requireViewAndSession(view, sessionId);
+      const body = await readBody();
+      checkRoom();
+      if (!ctx.refine || !ctx.reviewer || ctx.reviewer.id !== body.agentId || typeof body.planId !== 'string') {
+        throw new GitServiceError(400, 'NO_REVIEWER', '需要可只读运行的模型');
+      }
+      const { patch, check } = await git.refinementDiff({ planId: body.planId, view, sessionId, epoch });
+      checkRoom();
+      const message = await ctx.refine(ctx.reviewer.id, patch).catch(() => {
+        throw new GitServiceError(502, 'REFINE_FAILED', 'AI 精炼失败或模型忙碌，原草稿已保留');
+      });
+      checkRoom();
+      await check();
+      sendJson(res, 200, { message });
       return true;
     }
 

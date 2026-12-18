@@ -1,10 +1,5 @@
 import { apiFetch, el, escapeAttr, getActiveWorkspaceLabel, scopeKey, state, toast } from './state.js';
-import {
-  buildCommitMessageSuggestion,
-  collectEditingTurnSummaries,
-  composeCommitSummaryFromTurns,
-  extractTurnFeatureSummary,
-} from './git-commit-summary.js';
+import { buildCommitMessageSuggestion } from './git-commit-summary.js';
 
 let hooks = {
   openPlanFileDiff: () => {},
@@ -33,7 +28,6 @@ export function buildSessionCommitSummary(planFiles = [], sessionId = state.sess
   return buildCommitMessageSuggestion({
     planFiles,
     messages: state.messages,
-    sessionTitle: state.sessionTitle || '',
     lastCommitAtMs,
     headCommittedAtMs,
   });
@@ -60,23 +54,6 @@ export function setCommitDraft(text, sessionId = state.sessionId, source = 'user
   } else {
     state.git.commitDraftBySession.set(key, text);
     state.git.commitDraftSourceBySession.set(key, source);
-  }
-}
-
-export function primeCommitDraftFromTurn(msg, sessionId = state.sessionId) {
-  const key = resolveDraftKey(sessionId);
-  if (!key || !msg || msg.role === 'user') return;
-  const ws = msg.meta?.workspaceChanges;
-  if (!(ws?.changedFiles > 0) || ws?.attribution === 'shared' || ws?.attribution === 'unknown') return;
-  if (getCommitDraftSource(key) === 'user' && getCommitDraft(key).trim()) return;
-  const sinceTs = state.git.lastCommitAtBySession.get(key) || 0;
-  const turns = collectEditingTurnSummaries(state.messages, sinceTs);
-  let text = composeCommitSummaryFromTurns(turns);
-  if (!text) {
-    text = extractTurnFeatureSummary(msg.content);
-  }
-  if (text) {
-    setCommitDraft(text, key, 'auto');
   }
 }
 
@@ -167,16 +144,16 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   const existingDraft = getCommitDraft();
   const existingSource = getCommitDraftSource();
   let autoHintText = '';
-  if (existingSource === 'user' && existingDraft.trim()) {
+  if ((existingSource === 'user' || existingSource === 'ai:' + plan.headOid + ':' + plan.treeOid) && existingDraft.trim()) {
     textarea.value = existingDraft;
   } else {
     const suggested = buildSessionCommitSummary(plan.files, state.sessionId, plan.headCommittedAtMs || 0);
     if (suggested.text) {
       textarea.value = suggested.text;
       setCommitDraft(suggested.text, state.sessionId, 'auto');
-      autoHintText = suggested.fromSession ? '已按本会话功能改动自动简述' : '已按待提交模块自动简述';
+      autoHintText = suggested.fromSession ? '已匹配暂存内容与会话改动' : '已按待提交模块自动简述';
     } else {
-      textarea.value = existingDraft;
+      textarea.value = '';
     }
   }
   draftBadge.textContent = autoHintText;
@@ -188,13 +165,20 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   draftBtn.type = 'button';
   draftBtn.className = 'git-btn-outline';
   draftBtn.textContent = '重新生成总结';
-  draftBtn.title = '结合当前会话的编辑总结与已暂存文件重新填充提交说明';
+  draftBtn.title = '按暂存区重新生成本地摘要';
   const clearBtn = document.createElement('button');
   clearBtn.type = 'button';
   clearBtn.className = 'git-btn-outline';
   clearBtn.textContent = '清空';
   clearBtn.title = '清空提交说明以便手动填写';
-  tools.append(draftBtn, clearBtn);
+  const refineBtn = document.createElement('button');
+  refineBtn.type = 'button';
+  refineBtn.className = 'git-btn-outline';
+  refineBtn.textContent = 'AI 精炼';
+  refineBtn.title = plan.reviewer ? '将暂存差异交给 ' + plan.reviewer.name : '请先启用支持只读的模型';
+  const protectedFiles = plan.files.some(f => f.protected);
+  if (protectedFiles) refineBtn.title = '包含受保护文件，无法精炼';
+  tools.append(draftBtn, refineBtn, clearBtn);
   wrap.appendChild(tools);
 
   el.gitDialogBody.innerHTML = '';
@@ -226,7 +210,36 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   confirmBtn.textContent = `确认本地提交 (${plan.files.length})`;
   el.gitDialogFoot.appendChild(confirmBtn);
 
+  let refining = false;
+  let edits = 0;
+  refineBtn.addEventListener('click', async () => {
+    if (!window.confirm('将本次暂存差异发送给 ' + plan.reviewer.name + '（可能使用远程服务），并替换当前草稿。请确认不含敏感信息。继续吗？')) return;
+    const original = textarea.value;
+    const version = edits;
+    const scope = scopeKey();
+    const epoch = state.epoch;
+    const current = () => scope === scopeKey() && epoch === state.epoch && el.gitDialog.open &&
+      textarea.isConnected && state.git.activePlan === plan && !state.git.busyOp && version === edits && original === textarea.value;
+    refining = true;
+    refineBtn.textContent = '精炼中…';
+    syncControls();
+    try {
+      const result = await apiFetch('/api/git/refine-commit', { method: 'POST',
+        body: JSON.stringify({ planId: plan.planId, agentId: plan.reviewer.id }) });
+      if (!current()) return;
+      textarea.value = result.message;
+      setCommitDraft(result.message, state.sessionId, 'ai:' + plan.headOid + ':' + plan.treeOid);
+      draftBadge.textContent = 'AI 精炼 · 请核对';
+    } catch (error) {
+      if (current()) toast(error.message);
+    } finally {
+      refining = false;
+      refineBtn.textContent = 'AI 精炼';
+      syncControls();
+    }
+  });
   const syncControls = () => {
+    refineBtn.disabled = refining || protectedFiles || !plan.reviewer || isStale || state.git.busyOp;
     const hasText = Boolean(textarea.value.trim());
     confirmBtn.disabled = isStale || !hasText || state.git.busyOp;
     draftBtn.disabled = isStale || state.git.busyOp;
@@ -234,6 +247,7 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   };
 
   textarea.addEventListener('input', () => {
+    edits += 1;
     const trimmed = textarea.value.trim();
     setCommitDraft(textarea.value, state.sessionId, trimmed ? 'user' : 'auto');
     draftBadge.textContent = '';
@@ -241,18 +255,20 @@ export function renderCommitReviewDialog(plan, errorBanner = '', isStale = false
   });
 
   draftBtn.addEventListener('click', () => {
+    edits += 1;
     const suggested = buildSessionCommitSummary(plan.files, state.sessionId, plan.headCommittedAtMs || 0);
     if (!suggested.text) return;
     if (getCommitDraftSource() === 'user' && textarea.value !== suggested.text &&
         !window.confirm('重新生成会覆盖手写的提交说明。确定继续吗？')) return;
     textarea.value = suggested.text;
     setCommitDraft(suggested.text, state.sessionId, 'auto');
-    draftBadge.textContent = suggested.fromSession ? '已按本会话功能改动自动简述' : '已按待提交模块自动简述';
+    draftBadge.textContent = suggested.fromSession ? '已匹配暂存内容与会话改动' : '已按待提交模块自动简述';
     syncControls();
     textarea.focus();
   });
 
   clearBtn.addEventListener('click', () => {
+    edits += 1;
     if (getCommitDraftSource() === 'user' && !window.confirm('清空手写的提交说明？')) return;
     textarea.value = '';
     setCommitDraft('', state.sessionId, 'user');

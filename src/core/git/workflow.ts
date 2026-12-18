@@ -1101,6 +1101,34 @@ export class GitService {
     }
   }
 
+  async refinementDiff(scope: { planId: string; view: string; sessionId: string; epoch: number }) {
+    const plan = this.plans.get(scope.planId);
+    if (!plan || plan.workspaceId !== this.workspaceId || plan.view !== scope.view ||
+        plan.sessionId !== scope.sessionId || plan.epoch !== scope.epoch || plan.consumed ||
+        Date.now() > plan.expiresAt) throw new GitServiceError(409, 'PLAN_EXPIRED', '请重新核对提交计划');
+    if (plan.files.some(f => f.protected)) {
+      throw new GitServiceError(403, 'PROTECTED_FILE', '包含受保护文件，已禁用 AI 精炼');
+    }
+    const check = async () => {
+      const status = await this.getStatus(true);
+      const staged = status.files.filter(f => f.layer === 'staged');
+      const byPath = new Map(staged.map(f => [f.path, f]));
+      if (!status.permissions.canWrite || status.repoId !== plan.repoId || status.branch !== plan.branch ||
+          status.headOid !== plan.headOid || staged.length !== plan.files.length ||
+          plan.files.some(f => byPath.get(f.path)?.indexHash !== f.indexHash || byPath.get(f.path)?.indexMode !== f.indexMode) ||
+          plan.consumed || Date.now() > plan.expiresAt) {
+        throw new GitServiceError(409, 'PLAN_CHANGED', '提交计划已变化，请重新核对');
+      }
+    };
+    await check();
+    const diff = await this.driver.run({ cwd: plan.repoRoot, maxOutputBytes: 24000,
+      args: ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=2', plan.headOid, plan.treeOid, '--'] });
+    if (diff.exitCode !== 0 || diff.truncated || !diff.stdout.length) {
+      throw new GitServiceError(400, 'DIFF_UNAVAILABLE', '差异不可用或超过 24 KB，请使用本地摘要');
+    }
+    return { patch: diff.stdout.toString('utf8'), check };
+  }
+
   async commit(params: {
     readonly planId: string;
     readonly message: string;

@@ -283,7 +283,7 @@ export class CheckpointManager {
     sessionId: string,
     turnId: string,
     pre: WorkspaceSnapshot,
-    options?: { readonly executionRootId?: string },
+    options?: { readonly executionRootId?: string; onSnapshot?: (pre: WorkspaceSnapshot, post: WorkspaceSnapshot) => void },
   ): TurnWorkspaceChangeSummary | undefined {
     if (!isSafeSegment(sessionId) || !isSafeSegment(turnId)) return undefined;
     if (pre.skippedReason) {
@@ -371,6 +371,7 @@ export class CheckpointManager {
 
     if (files.length === 0) return undefined;
 
+    options?.onSnapshot?.(pre, post);
     files.sort((a, b) => a.path.localeCompare(b.path));
     added.sort();
     modified.sort();

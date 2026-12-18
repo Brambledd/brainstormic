@@ -703,6 +703,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
       if (pathname.startsWith('/api/git/')) {
         const targetRoot = runtime.getRoomExecutionRootState(room, true);
+        const reviewer = room.getCommitReviewer();
         if (
           await handleGitRoute(
             targetRoot.git,
@@ -713,6 +714,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
               view,
               sessionId: expected || capturedScope.sessionId,
               epoch: capturedScope.epoch,
+              reviewer: reviewer && { id: reviewer.id, name: reviewer.name },
+              refine: (id, patch) => room.refineCommit(id, patch),
               readBody: () => readBody(!gitRead),
               checkRoom: () => checkRoom(!gitRead),
               setPanelVisible: (v, visible) => hub.setGitPanelVisible(v, visible, runtime.id, targetRoot.id),
