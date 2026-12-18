@@ -74,6 +74,7 @@ initTimeline({
   insertIntoComposer,
   setComposerQuote,
   openMembersPopover,
+  openNodeStudio,
   ensureAgentInRoom,
   openTurnSnapshot,
   openGitPanel: () => openGitPanel('repo'),

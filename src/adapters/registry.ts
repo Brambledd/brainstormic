@@ -13,6 +13,14 @@ import { CodexAdapter } from './codex.js';
 import { CustomCliAdapter } from './custom-cli.js';
 import { GeminiAdapter } from './gemini.js';
 import { OpenAiApiAdapter } from './openai-api.js';
+import { locateCommandPath } from './process.js';
+
+/** Apply only to fresh defaults. Saved choices always win. */
+export function detectLocalAgents(config: BrainstormConfig): void {
+  for (const agent of config.agents) {
+    agent.enabled = Boolean(locateCommandPath(agent.command ?? agent.adapter));
+  }
+}
 
 export interface ProviderTemplate {
   readonly id: string;

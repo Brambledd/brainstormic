@@ -34,12 +34,13 @@ import {
 import { WorktreeManager, type ManagedWorktreeRecord, type WorktreeSummaryItem } from './worktree-manager.js';
 
 export class RequestError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-    readonly code?: string,
-  ) {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(status: number, message: string, code?: string) {
     super(message);
+    this.status = status;
+    this.code = code;
   }
 }
 

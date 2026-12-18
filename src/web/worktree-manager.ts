@@ -272,12 +272,17 @@ export class WorktreeManager {
   private readonly removeReceipts = new Map<string, Record<string, unknown>>();
   private corruptOnLoad = false;
 
+  readonly workspaceId: string;
+  readonly primaryRoot: string;
+
   constructor(
-    readonly workspaceId: string,
-    readonly primaryRoot: string,
+    workspaceId: string,
+    primaryRoot: string,
     startupRootForHash: string,
     customRegistryDir?: string,
   ) {
+    this.workspaceId = workspaceId;
+    this.primaryRoot = primaryRoot;
     const baseDir = resolveWorktreeBaseDir(customRegistryDir);
     const keyHash = createHash('sha256')
       .update(`${normalizeComparablePath(startupRootForHash)}::${workspaceId}`)

@@ -17,7 +17,13 @@ export class TurnTiming {
   private readonly tools = new Map<string, { calls: number; timed: number; sumMs: number }>();
   private readonly intervals: [number, number][] = [];
 
-  constructor(private readonly queuedAt: number, private readonly startedAt: number) {}
+  private readonly queuedAt: number;
+  private readonly startedAt: number;
+
+  constructor(queuedAt: number, startedAt: number) {
+    this.queuedAt = queuedAt;
+    this.startedAt = startedAt;
+  }
 
   beginAttempt(now: number) {
     this.attempts++;

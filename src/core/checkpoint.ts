@@ -144,7 +144,10 @@ export class CheckpointManager {
   private readonly sessionsDir: string;
   private readonly fileCache = new Map<string, CachedFileBlob>();
 
-  constructor(private readonly cwd: string, storageRootDir?: string) {
+  private readonly cwd: string;
+
+  constructor(cwd: string, storageRootDir?: string) {
+    this.cwd = cwd;
     this.rootDir = storageRootDir ? resolve(storageRootDir) : resolve(cwd, '.brainstormic', 'checkpoints');
     this.objectsDir = join(this.rootDir, 'objects');
     this.sessionsDir = join(this.rootDir, 'sessions');

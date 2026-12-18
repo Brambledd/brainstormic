@@ -54,7 +54,10 @@ function asPlainRecord(value: unknown): Record<string, unknown> | null {
 
 function quoteHookCommand(hookScriptPath: string, eventName: string): string {
   const normalized = hookScriptPath.replace(/\\/g, '/').replace(/"/g, '\\"');
-  return `node "${normalized}" ${eventName}`;
+  // Persist the bundled runtime for hooks launched outside the desktop app's PATH.
+  const bundled = resolve(dirname(hookScriptPath), '..', 'runtime', 'node.exe');
+  const node = process.execPath === bundled ? `"${bundled.replace(/\\/g, '/')}"` : 'node';
+  return `${node} "${normalized}" ${eventName}`;
 }
 
 function isBrainstormicHookCommand(cmd: unknown): boolean {

@@ -55,6 +55,8 @@ export interface WebServerOptions {
   readonly workspaceRegistryDir?: string;
   /** Desktop integration. Tests supply an isolated picker. */
   readonly pickFolder?: (signal: AbortSignal) => Promise<string | null>;
+  /** Per-process secret injected by the desktop main process, never by the page. */
+  readonly desktopToken?: string;
 }
 
 export interface WebServerHandle {
@@ -63,6 +65,7 @@ export interface WebServerHandle {
   readonly issueLoginCode?: () => string;
   readonly port: number;
   readonly host: string;
+  readonly hasActiveWork: boolean;
   close(): Promise<void>;
 }
 
@@ -294,6 +297,13 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
   const server = createServer(async (req, res) => {
     try {
+      if (options.desktopToken !== undefined) {
+        if (!options.desktopToken || req.headers['x-brainstormic-desktop'] !== options.desktopToken) {
+          sendJson(res, 403, { error: '请从 Brainstormic 桌面应用访问。' });
+          return;
+        }
+        res.setHeader('X-Frame-Options', 'DENY');
+      }
       const method = req.method ?? 'GET';
       const parsedUrl = new URL(req.url ?? '/', `http://${authority}:${port}`);
       const pathname = parsedUrl.pathname;
@@ -1575,6 +1585,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     ...(remote ? { issueLoginCode } : {}),
     port: actualPort,
     host,
+    get hasActiveWork() { return hub.hasActiveWork; },
     async close() {
       clearInterval(heartbeatTimer);
       picker?.abort();

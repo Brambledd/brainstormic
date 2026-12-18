@@ -35,6 +35,7 @@ let hooks = {
   insertIntoComposer: () => {},
   setComposerQuote: () => {},
   openMembersPopover: () => {},
+  openNodeStudio: () => {},
   ensureAgentInRoom: async () => false,
   openTurnSnapshot: () => {},
   openGitPanel: () => {},
@@ -319,20 +320,29 @@ function modeArt(mode) {
 export function renderEmptyState() {
   const enabled = getRoomAgents();
   if (enabled.length === 0) {
-    const hasGlobal = (state.config?.agents || []).length > 0;
+    const agents = state.config?.agents || [];
+    const needsSetup = !agents.some((agent) => agent.enabled);
     el.timeline.innerHTML = `
       <div class="empty-brief">
         <h1 class="brief-title">当前讨论室暂无智能体</h1>
-        <p class="brief-desc">${hasGlobal ? '从全局智能体库勾选至少 1 位成员即可开始讨论' : '先接入至少 1 位智能体后再开始讨论'}</p>
+        <p class="brief-desc">${needsSetup ? '接入一个模型就能开始。可使用已登录的本地 CLI，也可以填写模型 API。' : '从全局智能体库勾选至少 1 位成员即可开始讨论'}</p>
         <div class="starter-grid">
-          <button type="button" class="starter-card" data-starter="pick-members">
+          ${needsSetup ? `<button type="button" class="starter-card" data-starter="connect">
+            ${modeArt('rt')}
+            <span class="starter-label">添加智能体</span>
+            <span class="starter-sample">连接本地 CLI 或模型 API</span>
+          </button>` : ''}
+          ${agents.length ? `<button type="button" class="starter-card" data-starter="pick-members">
             ${modeArt('pass')}
-            <span class="starter-label">${hasGlobal ? '选择讨论成员' : '添加智能体'}</span>
-            <span class="starter-sample">${hasGlobal ? '勾选需要参与本讨论室的智能体' : '连接本地 CLI 或模型 API'}</span>
-          </button>
+            <span class="starter-label">选择讨论成员</span>
+            <span class="starter-sample">勾选已配置的智能体</span>
+          </button>` : ''}
         </div>
       </div>
     `;
+    el.timeline.querySelector('[data-starter="connect"]')?.addEventListener('click', () => {
+      void hooks.openNodeStudio();
+    });
     el.timeline.querySelector('[data-starter="pick-members"]')?.addEventListener('click', () => {
       hooks.openMembersPopover();
     });

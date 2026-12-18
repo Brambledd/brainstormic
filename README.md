@@ -1,6 +1,49 @@
 # Brainstormic
 
-轻量级、零外部数据库依赖的多 Agent CLI 协同脑暴引擎与终端讨论室（TypeScript / Node.js）。
+让多个 AI 在同一个讨论室里提案、质疑和投票。支持本地 Web 控制台和交互式终端，无需外部数据库。
+
+## 快速开始
+
+### Windows x64 桌面版
+
+从 [Releases](https://github.com/Brambledd/brainstormic/releases) 中包含 Windows 安装包的版本选择一种。如果还没有发布安装包，可使用下方源码入口。
+
+- **安装版** 运行 `Brainstormic-Setup-<版本>-x64.exe`，安装后从开始菜单打开 Brainstormic。
+- **免安装版** 完整解压 `Brainstormic-<版本>-win-x64.zip`，双击文件夹中的 `Brainstormic.exe`。请保留旁边的文件和 `resources` 目录。
+
+应用自带 Node.js，无需打开终端或浏览器。点左下角「添加工作区」选择项目文件夹。首次打开默认只读。模型 CLI、模型账号和 Git 需要自备，也可以在「添加智能体」中接入模型 API。
+
+安装版和免安装版共用当前 Windows 用户的应用数据。默认讨论室、工作区列表和智能体配置保存在 `%APPDATA%\Brainstormic`，挂载项目的讨论记录保存在项目的 `.brainstormic` 中。直接填写的 API 密钥会保存在配置文件中，可改用 `env:变量名`。移动免安装版后如用过 Hook，请在「智能体管理」中重新安装对应 Hook。
+
+再次打开会回到已有窗口。关闭窗口会退出应用并停止本地服务，正在执行任务时请先停止讨论或等待操作完成。需要从其他设备访问时请单独使用 Web 入口。
+
+### 从源码启动 Web 版
+
+1. 安装 [Node.js 24 或更高版本](https://nodejs.org/)。已有合适版本可跳过。
+2. 在 GitHub 点击 **Code → Download ZIP** 并解压，或用 Git 克隆仓库。
+3. **Windows 双击 `start.cmd`**。也可以在解压后的项目根目录打开终端，在 Windows、macOS 或 Linux 上运行这一条命令。
+
+```bash
+node start.mjs
+```
+
+启动器直接运行源码，无需安装 pnpm 或下载项目依赖。浏览器会自动打开 [本地讨论室](http://127.0.0.1:3737)。保留终端窗口，按 Ctrl+C 停止服务。
+
+**发出第一条消息**
+
+- 已安装并登录 Claude Code、Codex、Gemini 或 AGY 的用户可以直接输入问题，例如「帮我梳理这个项目的目录结构」。一个模型就能开始。启动器按 PATH 查找命令，登录状态仍由对应 CLI 管理。
+- 没有本地 CLI 时，点击「添加智能体」→「模型服务 · API」，选择服务并填写连接信息。之后可从左下角「智能体管理」修改。
+- 无配置时默认只读，自动检测只在内存中生效。已有配置会沿用其中的成员和权限。快速启动无需运行 `init`，也不会自动安装 Hook。
+
+默认工作区是启动命令所在目录。可在网页里切换项目，也可以直接指定目录。端口被占用时先检查是否已经启动了讨论室。
+
+| 需要 | 命令 |
+| --- | --- |
+| 打开指定项目 | `node start.mjs --cwd "D:\my project"` |
+| 由系统分配空闲端口 | `node start.mjs --port 0` |
+| 只打印地址，手动打开浏览器 | `node start.mjs --no-open` |
+
+## 讨论方式
 
 直接复用你本机已安装的 **Claude Code (`claude`) / Codex (`codex`) / Gemini (`gemini`) / AGY (`agy`)** CLI，让不同模型在同一个共享讨论室里：
 - **自由传球接力**：行首 `@handle` 自动唤醒队友继续探讨、反驳或补充（正文提及不误触发）；
@@ -8,7 +51,9 @@
 - **独立投票 (`/vote`)**：模型独立论证并打 `[VOTE:选项]` 标签，引擎自动计票；
 - **内置护栏**：跨模型增量上下文同步 + 40/60 截断 + 乒乓提醒 + 自动跳数上限 + 默认只读安全权限。
 
-## 快速开始
+## 终端与开发入口
+
+开发环境使用 Node.js 20+ 和 pnpm。安装依赖后按需选用以下命令。
 
 ```bash
 pnpm install
@@ -16,13 +61,13 @@ pnpm install
 # 1. 检测本机已安装的 Agent CLI
 pnpm doctor
 
-# 2. 按检测结果自动生成 brainstormic.config.json（可选，不生成也会使用内置默认配置）
+# 2. 可选，生成 brainstormic.config.json 并尝试安装可用的 Codex / AGY Hook
 pnpm dev init
 
 # 3. 启动交互式终端讨论室
 pnpm dev
 
-# 4. 启动灰白主题本地 Web 控制台（默认 http://127.0.0.1:3737）
+# 4. 启动本地 Web 控制台（默认 http://127.0.0.1:3737）
 pnpm web
 
 # 指定围绕某个代码仓库脑暴（默认只读，可查看源码但不改文件）
@@ -128,6 +173,23 @@ pnpm dev --allow-edit
 ## 开发与独立 E2E 验证
 
 仓库只收录单元测试。新增单测请命名为 `tests/<名称>.unit.test.ts`。集成测试、浏览器测试、冒烟测试和性能基准脚本仅在本地保留。新克隆的仓库运行 `pnpm verify` 会执行静态检查和单测。有本地测试时会额外运行 Vitest 发现的集成测试及可用的浏览器场景。下方 E2E 和基准命令需要相应的本地脚本。
+
+### 构建 Windows 桌面版
+
+在 Windows x64 上使用 Node.js 24+、npm 和 pnpm。在仓库根目录执行以下命令。桌面工具链独立锁定在 `desktop/package-lock.json`，只运行 Web 版无需安装。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm desktop:setup
+pnpm desktop:dist
+pnpm desktop:test
+```
+
+开发时可用 `pnpm desktop` 编译并打开桌面窗口。打包命令在 `desktop/release/` 下生成当前用户安装包、免安装 ZIP 和 `win-unpacked/`。构建会下载 Electron 和打包工具。未配置签名证书的本地构建可能触发 Windows 信誉提示。
+
+桌面测试运行已打包的程序，使用临时用户目录和模拟 CLI，覆盖单实例、本地接口访问限制、工作区切换、忙时关闭保护及退出清理。文件夹对话框使用模拟返回值。手工检查时请分别确认选择和取消文件夹，并在升级后确认历史记录可读。桌面测试独立于下方 Web 验收。
+
+### Web 和核心模块验收
 
 前端设计遵循[《Brainstormic 前端设计准则》](./DESIGN.md)。让 UI 和能力主动找到人，在用户需要时就地提供下一步，并保留稳定、可随时找到的入口。
 

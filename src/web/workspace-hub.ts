@@ -187,6 +187,10 @@ export class WorkspaceHub {
     return this.runtimes.get(STARTUP_WORKSPACE_ID)!;
   }
 
+  get hasActiveWork(): boolean {
+    return [...this.runtimes.values()].some(runtime => runtime.hasActiveOrGitWork);
+  }
+
   get anyRuntimeBusy(): boolean {
     for (const rt of this.runtimes.values()) {
       if (rt.anyBusy || rt.isAnyRootGitWriteBusy) return true;

@@ -37,7 +37,10 @@ export class RoomMessenger {
   private damaged = false;
   private revision = 0;
 
-  constructor(private readonly runtime: WorkspaceRuntime) {
+  private readonly runtime: WorkspaceRuntime;
+
+  constructor(runtime: WorkspaceRuntime) {
+    this.runtime = runtime;
     this.file = join(runtime.cwd, '.brainstormic', 'room-messages.json');
     if (!existsSync(this.file)) return;
     try {

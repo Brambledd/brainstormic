@@ -21,7 +21,11 @@ interface ActiveTurnTrack {
  *   without garbling stdout, then prints each agent's response cleanly upon completion.
  */
 export class TerminalRenderer {
-  constructor(private readonly editing: () => boolean = () => false) {}
+  private readonly editing: () => boolean;
+
+  constructor(editing: () => boolean = () => false) {
+    this.editing = editing;
+  }
 
   private readonly activeTurns = new Map<string, ActiveTurnTrack>();
   private liveStreamAgentId: string | null = null;

@@ -7,13 +7,20 @@ import { BASE_REMOTE_ENV, resolveRemoteNetworkEnv } from './proxy.js';
 import { isProtectedPath, type GitStatusSnapshot } from './status.js';
 
 export class GitServiceError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+
   constructor(
-    readonly status: number,
-    readonly code: string,
+    status: number,
+    code: string,
     message: string,
-    readonly details?: Readonly<Record<string, unknown>>,
+    details?: Readonly<Record<string, unknown>>,
   ) {
     super(message);
+    this.status = status;
+    this.code = code;
+    this.details = details;
   }
 }
 
@@ -270,17 +277,21 @@ export function pullBlock(s: GitStatusSnapshot, review: RemoteReview) {
 // Fetch only missing objects into a private bare cache. Even in read-only
 // workspaces no tracking refs, FETCH_HEAD, index or project files are changed.
 export class RemoteReader {
+  private readonly driver: GitDriver;
   private dir?: string;
   private cache?: { key: string; review: RemoteReview; cwd: string; env: Record<string, string> };
   private flight?: { key: string; promise: Promise<RemoteReview> };
   private generation = 0;
   private closed = false;
 
+  constructor(driver: GitDriver) {
+    this.driver = driver;
+  }
+
   invalidate() {
     this.generation++;
     this.cache = undefined;
   }
-  constructor(private driver: GitDriver) {}
 
   async refresh(s: GitStatusSnapshot, force = false): Promise<RemoteReview> {
     if (this.closed || !s.repoRoot || !s.headOid || !s.branch || !s.upstream || s.detached) {

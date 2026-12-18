@@ -1,0 +1,14 @@
+{
+  "name": "brainstormic-desktop",
+  "productName": "Brainstormic",
+  "description": "Brainstormic 多模型讨论室",
+  "author": "Brainstormic",
+  "version": "0.1.0",
+  "private": true,
+  "main": "main.cjs",
+  "devDependencies": {
+    "electron": "45.8.1",
+    "electron-builder": "26.18.0",
+    "node-win-x64": "24.24.0"
+  }
+}

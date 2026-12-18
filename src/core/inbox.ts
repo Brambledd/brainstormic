@@ -64,9 +64,12 @@ export class TurnInboxManager {
     readonly items: readonly InboxItem[];
   }) => void;
 
+  private readonly cwd: string;
+  private readonly sessionId: string;
+
   constructor(
-    private readonly cwd: string,
-    private readonly sessionId: string,
+    cwd: string,
+    sessionId: string,
     onDelivered?: (info: {
       readonly turnId: string;
       readonly agentId: string;
@@ -75,6 +78,8 @@ export class TurnInboxManager {
     }) => void,
     runtimeBaseDir?: string,
   ) {
+    this.cwd = cwd;
+    this.sessionId = sessionId;
     this.runtimeDir = resolve(runtimeBaseDir ?? cwd, '.brainstormic', 'runtime');
     this.hookScriptPath = resolveHookScriptPath();
     this.onDelivered = onDelivered;

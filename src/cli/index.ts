@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { execFile } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { createDefaultAdapters, runDoctor } from '../adapters/registry.js';
+import { createDefaultAdapters, detectLocalAgents, runDoctor } from '../adapters/registry.js';
 import { detectCodexHookReadiness } from '../adapters/codex-capabilities.js';
 import { loadConfig } from '../core/config.js';
 import { detectAgyHookReadiness, ensureAdapterHooks, type HookInstallScope } from '../core/hooks.js';
@@ -24,6 +25,8 @@ interface CliArgs {
   hops?: number;
   port?: number;
   host?: string;
+  open?: boolean;
+  detect?: boolean;
   hookAgent?: 'codex' | 'agy' | 'all';
   hookScope?: HookInstallScope;
   help: boolean;
@@ -45,6 +48,10 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       result.help = true;
     } else if (arg === '--new') {
       result.newSession = true;
+    } else if (arg === '--open' || arg === '--no-open') {
+      result.open = arg === '--open';
+    } else if (arg === '--detect') {
+      result.detect = true;
     } else if (arg === '--allow-edit') {
       result.allowEdit = true;
     } else if (arg === '--permission' && argv[i + 1]) {
@@ -60,8 +67,11 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       result.fallback = argv[++i] as FallbackTargetPolicy;
     } else if (arg === '--hops' && argv[i + 1]) {
       result.hops = Number(argv[++i]);
-    } else if ((arg === '--port' || arg === '-p') && argv[i + 1]) {
+    } else if (arg === '--port' || arg === '-p') {
       result.port = Number(argv[++i]);
+      if (!Number.isInteger(result.port) || result.port < 0 || result.port > 65535) {
+        throw new Error('请为 --port 指定 0 到 65535 的整数。');
+      }
     } else if (arg === '--host' && argv[i + 1]) {
       result.host = argv[++i];
     } else if (arg === '--agent' && argv[i + 1]) {
@@ -92,7 +102,7 @@ ${ansi.bold('Brainstormic')} — 轻量级多 Agent CLI 协同脑暴工具
 
 ${ansi.bold('用法：')}
   brainstormic [options]                  启动新的交互式多模型脑暴讨论室
-  brainstormic web [--port 3737]          启动工业科技风本地 Web 控制台（HTTP + SSE）
+  brainstormic web [--port 3737]          启动本地 Web 控制台（HTTP + SSE）
   brainstormic doctor                     探测本机已安装的 Agent CLI（claude / codex / gemini / agy）
   brainstormic init                       根据本机可用 CLI 生成配置并自动挂载可用步间 Hook
   brainstormic hooks [status|install]     查看或安装步间实时插话 Hook（支持 --agent / --scope）
@@ -103,8 +113,10 @@ ${ansi.bold('用法：')}
 ${ansi.bold('选项：')}
   --cwd <dir>                             指定讨论所围绕的工作目录（默认当前目录）
   -c, --config <path>                     指定配置文件路径
-  -p, --port <n>                          Web 服务端口（默认 3737）
+  -p, --port <n>                          Web 服务端口（默认 3737，0 为系统分配）
   --host <addr>                           Web 服务监听地址（默认 127.0.0.1）
+  --open / --no-open                      本机 Web 服务启动后打开 / 不打开浏览器
+  --detect                                无配置时仅启用 PATH 中找到的内置 CLI（Web）
   --permission <read-only|edit|full>      执行权限档位：只读 / 改文件 / 全自动含命令（默认 read-only）
   --allow-edit                            等同于 --permission edit（兼容旧参数）
   --new                                   强制开启全新空对话（默认重启自动恢复最近会话）
@@ -112,6 +124,14 @@ ${ansi.bold('选项：')}
   --hops <n>                              单轮最大自动传球跳数（默认 6）
   -h, --help                              显示帮助
 `);
+}
+
+function openBrowser(url: string): void {
+  const command = process.platform === 'win32' ? 'rundll32.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+  const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url];
+  execFile(command, args, { windowsHide: true }, (error) => {
+    if (error) console.error('无法自动打开浏览器，请手动访问 ' + url);
+  });
 }
 
 async function main(): Promise<void> {
@@ -269,8 +289,11 @@ async function main(): Promise<void> {
   }
 
   if (cli.subcommand === 'web') {
-    const port = cli.port && Number.isInteger(cli.port) && cli.port > 0 ? cli.port : 3737;
+    const port = cli.port ?? 3737;
     const host = cli.host ?? '127.0.0.1';
+    if (cli.detect && !sourcePath && !cli.configPath) {
+      detectLocalAgents(config);
+    }
     const handle = await startWebServer({
       config,
       cwd: cli.cwd,
@@ -292,11 +315,12 @@ ${ansi.bold(ansi.cyan('╰──────────────────
   工作目录: ${ansi.dim(cli.cwd)}
   会话模式: ${cli.newSession ? ansi.yellow('强制新开 (--new)') : ansi.green('自动恢复最近会话')}
   权限模式: ${config.permissionMode === 'full' ? ansi.red('FULL AUTO') : config.permissionMode === 'edit' ? ansi.yellow('EDIT FILES') : ansi.green('READ-ONLY (默认)')}
-  在线成员: ${config.agents.filter((a) => a.enabled).map((a) => colorAgent(a.id, a.name)).join('  ') || ansi.red('无')}
+  已启用成员: ${config.agents.filter((a) => a.enabled).map((a) => colorAgent(a.id, a.name)).join('  ') || ansi.yellow('暂无，请在「智能体管理」中接入 CLI 或模型 API')}
 
   ${ansi.dim('按 Ctrl+C 停止 Web 服务')}
 `);
 
+    if (cli.open && !handle.issueLoginCode) openBrowser(handle.url);
     if (handle.issueLoginCode) {
       const issue = handle.issueLoginCode;
       const printCode = () => console.log('一次性登录码（仅交给可信用户）：' + issue());
@@ -351,6 +375,10 @@ ${ansi.bold(ansi.cyan('╰──────────────────
 }
 
 main().catch((err) => {
-  console.error(ansi.red(err instanceof Error ? err.stack ?? err.message : String(err)));
+  if (err.code === 'EADDRINUSE') {
+    console.error(ansi.red(`端口 ${err.port} 已被占用。请先关闭已运行的服务，或使用 --port 0 自动选择空闲端口。`));
+  } else {
+    console.error(ansi.red(err instanceof Error ? err.stack ?? err.message : String(err)));
+  }
   process.exitCode = 1;
 });

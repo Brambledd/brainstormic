@@ -12,6 +12,11 @@
     "./adapters": "./dist/adapters/index.js"
   },
   "scripts": {
+    "start": "node start.mjs",
+    "desktop:setup": "npm --prefix desktop ci --ignore-scripts --no-audit --no-fund && node desktop/node_modules/electron/install.js",
+    "desktop": "node desktop/build.mjs run",
+    "desktop:dist": "node desktop/build.mjs dist",
+    "desktop:test": "node desktop/smoke.mjs",
     "dev": "tsx src/cli/index.ts",
     "web": "tsx src/cli/index.ts web",
     "web:e2e": "node scripts/e2e.mjs --serve",
@@ -35,7 +40,7 @@
     "@types/node": "^22.10.0",
     "playwright-core": "^1.66.0",
     "tsx": "^4.19.2",
-    "typescript": "^5.7.3",
+    "typescript": "^5.9.3",
     "vitest": "^3.0.5"
   }
 }

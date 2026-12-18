@@ -10,7 +10,11 @@ export class PingPongTracker {
   private lastPairKey: string | null = null;
   private streak = 0;
 
-  constructor(private readonly threshold: number) {}
+  private readonly threshold: number;
+
+  constructor(threshold: number) {
+    this.threshold = threshold;
+  }
 
   reset(): void {
     this.lastPairKey = null;
@@ -54,7 +58,11 @@ export type PassLoopDecision =
  * coordinator hub-and-spoke patterns (`A -> B -> A -> C -> A`).
  */
 export class PassLoopTracker {
-  constructor(private readonly threshold: number) {}
+  private readonly threshold: number;
+
+  constructor(threshold: number) {
+    this.threshold = threshold;
+  }
 
   evaluatePass(
     chain: readonly string[],

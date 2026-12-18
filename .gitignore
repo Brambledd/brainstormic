@@ -1,5 +1,7 @@
 node_modules/
 dist/
+desktop/build/
+desktop/release/
 .brainstormic/
 .agents/
 .codex/
