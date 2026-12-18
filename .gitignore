@@ -9,3 +9,27 @@ brainstormic.config.*.json
 .env.*
 !.env.example
 *.log
+
+# Only unit tests belong in Git. Keep existing unit filenames compatible.
+/e2e/
+/integration/
+/benchmarks/
+/tests/*
+!/tests/*.unit.test.ts
+!/tests/commit-summary.test.ts
+!/tests/context-guards-vote.test.ts
+!/tests/folder-picker.test.ts
+!/tests/handles.test.ts
+!/tests/mention.test.ts
+!/tests/parsers.test.ts
+!/tests/turn-timing.test.ts
+!/tests/workflow-outline.test.ts
+/scripts/e2e*.mjs
+/scripts/smoke*.mjs
+/scripts/integration*.mjs
+/scripts/*-browser.mjs
+/scripts/bench*.mjs
+/desktop/smoke.mjs
+/coverage/
+/playwright-report/
+/test-results/

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { browsers, changedFiles, retryPlan, selectPlan } from './verification-plan.mjs';
+import { availablePlan, browserScript, browsers, changedFiles, retryPlan, selectPlan } from './verification-plan.mjs';
 import { isRunId, readJSON, runOnce } from './verification-run.mjs';
 
 const cwd = process.cwd();
@@ -31,8 +31,10 @@ function resolvePlan(paths) {
   if (!targeted && paths.length) throw Error('This verification mode takes no file arguments');
   const inputs = targeted && !paths.length ? changedFiles(cwd) : paths;
   const plan = selectPlan(mode, inputs);
-  if (plan.files?.some(file => !existsSync(file))) return selectPlan(mode, null);
-  return plan;
+  if (mode === 'e2e') return plan;
+  const available = availablePlan(plan, existsSync);
+  if (available.stages.length !== plan.stages.length) console.log('Skipping unavailable local E2E suites');
+  return available;
 }
 
 async function run() {
@@ -62,8 +64,9 @@ async function run() {
         return { exitCode, ...summary };
       }
       if (!browsers.includes(name)) throw Error('Unknown stage');
-      const script = name === 'room' ? 'e2e' : 'e2e-' + name;
-      return { exitCode: await node(['scripts/' + script + '.mjs'], {BRAINSTORMIC_VERIFY_ID: id}) };
+      const script = browserScript(name);
+      if (!existsSync(script)) throw Error('Local E2E script required: ' + script);
+      return { exitCode: await node([script], {BRAINSTORMIC_VERIFY_ID: id}) };
     },
   });
   for (const s of result.steps) console.log(s.name, s.exitCode === 0 ? 'PASS' : 'FAIL', s.durationMs + 'ms');

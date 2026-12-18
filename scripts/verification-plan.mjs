@@ -49,7 +49,7 @@ export function selectPlan(mode, paths, cwd = process.cwd()) {
     const file = relative(cwd, resolve(cwd, path)).split(sep).join('/');
     if (file === '..' || file.startsWith('../')) throw Error('Verification path outside workspace');
     if (/\.md$/i.test(file)) continue;
-    if (/^tests\/[\w-]+\.test\.ts$/.test(file)) {
+    if (/^tests\/[\w-]+(?:\.unit)?\.test\.ts$/.test(file)) {
       files.add(file);
       continue;
     }
@@ -73,6 +73,24 @@ export function retryPlan(report) {
   if (!stage || !full.includes(stage.name)) throw Error('No known failed stage');
   if (stage.name !== 'tests') return { stages: [stage.name] };
   const files = stage.unhandled ? [] : stage.files?.filter(f => f.failed).map(f => f.file) ?? [];
-  if (!files.every(f => /^tests\/[\w-]+\.test\.ts$/.test(f))) throw Error('Invalid test path');
+  if (!files.every(f => /^tests\/[\w-]+(?:\.unit)?\.test\.ts$/.test(f))) throw Error('Invalid test path');
   return { stages: ['tests'], files };
+}
+
+export function availablePlan(plan, exists) {
+  const stages = plan.stages.filter(name => !browsers.includes(name) ||
+    exists(browserScript(name)));
+  if (!plan.files?.length) return { ...plan, stages };
+  const files = new Set();
+  for (const file of plan.files) {
+    const unit = file.replace(/(?<!\.unit)\.test\.ts$/, '.unit.test.ts');
+    if (exists(file)) files.add(file);
+    if (exists(unit)) files.add(unit);
+  }
+  // No matching local suite remains. Run all Vitest files for coverage.
+  return { ...plan, stages, files: [...files].sort() };
+}
+
+export function browserScript(name) {
+  return name === 'room' ? 'scripts/e2e.mjs' : 'scripts/e2e-' + name + '.mjs';
 }

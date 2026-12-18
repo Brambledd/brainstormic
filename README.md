@@ -127,6 +127,8 @@ pnpm dev --allow-edit
 
 ## 开发与独立 E2E 验证
 
+仓库只收录单元测试。新增单测请命名为 `tests/<名称>.unit.test.ts`。集成测试、浏览器测试、冒烟测试和性能基准脚本仅在本地保留。新克隆的仓库运行 `pnpm verify` 会执行静态检查和单测。有本地测试时会额外运行 Vitest 发现的集成测试及可用的浏览器场景。下方 E2E 和基准命令需要相应的本地脚本。
+
 前端设计遵循[《Brainstormic 前端设计准则》](./DESIGN.md)。让 UI 和能力主动找到人，在用户需要时就地提供下一步，并保留稳定、可随时找到的入口。
 
 日常讨论保留在 `pnpm web` 启动的 3737 服务。修改代码后，在项目根目录运行以下命令之一。
@@ -136,7 +138,7 @@ pnpm dev --allow-edit
 | `pnpm verify:quick` | L0 类型及前端语法检查 |
 | `pnpm verify:unit src/adapters/agy.ts` | L1 按文件选择相关 Vitest 测试，可传多个路径 |
 | `pnpm verify:changed` | L2 按工作区改动选择静态检查、测试文件和浏览器场景 |
-| `pnpm verify` | L3 完整验收，依次运行静态检查、所有 Vitest 测试和四套浏览器 E2E |
+| `pnpm verify` | L3 完整验收，依次运行静态检查、所有 Vitest 测试和本地可用的浏览器 E2E |
 | `pnpm verify:failed [运行ID]` | 复测失败阶段。Vitest 失败按文件重跑，防止用例改名后漏测。省略 ID 时读取最近完成的运行 |
 | `pnpm test:e2e` | 独立运行讨论室、Git、多工作区和工作树的浏览器测试 |
 | `pnpm web:e2e` | 打开终端打印的临时网址手动测试，按 Ctrl+C 结束 |
