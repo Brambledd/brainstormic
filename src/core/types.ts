@@ -37,6 +37,8 @@ export interface AgentConfig {
   adapter: AdapterKind;
   command?: string;
   model?: string;
+  /** Operator-confirmed total input + output capacity for a stateless HTTP model. */
+  contextWindowTokens?: number;
   /** Thinking / reasoning effort tier, adjustable on the fly without recreating the assistant. */
   reasoningEffort?: ReasoningEffort;
   aliases: string[];
@@ -96,6 +98,7 @@ export interface BrainstormConfig {
   contextBudgetChars: number;
   /** Enable SHA-256 static prompt deduplication on verified resumed native CLI sessions (default false). */
   nativeContextDedup?: boolean;
+  contextPolicy?: { dynamicBudget?: boolean; autoHandoff?: boolean; autoRecall?: boolean; reserveTokens?: number };
   /** Max agent turns dispatched within a single wave (0 = unlimited). */
   maxTurnsPerWave?: number;
   /** Max cumulative tokens consumed within a single wave (0 = unlimited). */
@@ -110,6 +113,8 @@ export type MessageRole = 'user' | 'agent' | 'system';
 
 export interface MessageQuote {
   readonly messageId?: string;
+  /** A foreign message must never resolve as a local dependency, even in a fork. */
+  readonly origin?: { readonly workspaceId: string; readonly sessionId: string; readonly messageId: string };
   readonly kind?: 'full' | 'selection' | 'receipt' | 'abstraction';
   readonly sourceIds?: readonly string[];
   readonly truncated?: boolean;
@@ -161,7 +166,20 @@ export interface ModelTokenBreakdown {
 
 export type StaticAction = 'full' | 'skip' | 'refresh' | 'disabled';
 
+export interface WindowSample {
+  readonly usedTokens: number;
+  readonly windowTokens: number;
+  readonly sampledAt: number;
+}
+
 export interface TurnPromptSummary {
+  readonly windowSample?: WindowSample;
+  readonly inputAllowance?: number;
+  readonly estimatedInputBytes?: number;
+  readonly handoff?: 'manual' | 'automatic';
+  readonly autoHandoffEligible?: boolean;
+  readonly recalledMessages?: number;
+  readonly coverageUnknown?: boolean;
   readonly scenario: string;
   readonly promptChars: number;
   readonly totalMessages: number;
@@ -229,6 +247,8 @@ export type AgentEvent =
   | { readonly type: 'error'; readonly message: string }
   | {
       readonly type: 'done';
+      readonly windowSample?: WindowSample;
+      readonly contextCompacted?: boolean;
       readonly finalText?: string;
       readonly stderr?: string;
       readonly exitCode?: number | null;
@@ -437,6 +457,7 @@ export type TurnStatus = 'completed' | 'failed' | 'canceled';
  * (see `SessionStore.appendTurn` / `rebuildTurns`).
  */
 export interface TurnRecord {
+  readonly parentMessageSeq?: number;
   /** Schema version for turn attribution/concurrency semantics (2 = coordinator-aware). */
   readonly recordVersion?: number;
   /** Additional inbox requests answered by this completed turn. */
@@ -613,6 +634,7 @@ export type RoomEvent =
   | { readonly type: 'notice'; readonly level: 'info' | 'warn' | 'error'; readonly text: string };
 
 export interface NativeSessionBinding {
+  readonly compactionGeneration?: string;
   readonly sessionId: string;
   readonly adapter: AdapterKind;
   readonly model?: string;
@@ -637,7 +659,27 @@ export interface StaticDeliveryRecord {
   readonly invalidated?: boolean;
 }
 
+export interface ContextGap {
+  readonly start: number;
+  readonly end: number;
+  readonly kind: 'omitted' | 'truncated';
+  readonly recallable: boolean;
+}
+
+export interface ContextCoverage {
+  readonly through: number;
+  readonly gaps: readonly ContextGap[];
+  readonly scope?: string;
+  readonly versions?: Readonly<Record<number, string>>;
+  readonly unknown?: boolean;
+  readonly requested?: readonly number[];
+}
+
 export interface AgentSessionSlot {
+  windowSample?: WindowSample;
+  /** Last successful response in this binding, for lazy extractive handoff. */
+  lastReplySeq?: number;
+  coverage?: ContextCoverage;
   /** Hook receipts beyond the contiguous snapshot, local to this native session. */
   deliveredSeqs?: number[];
   sessionId?: string;
@@ -706,6 +748,18 @@ export interface TurnWorkspaceChangeSummary {
 }
 
 export interface SessionCompaction {
+  /** Only a verified chain may advance the context boundary. */
+  readonly coverage?: {
+    readonly version: 2;
+    readonly committedSeq: number;
+    readonly previousId?: string;
+    readonly digest: string;
+    readonly layout?: {
+      readonly batchChars: number;
+      readonly batches: readonly { firstSeq: number; offset: number; length: number; digest: string }[];
+    };
+    readonly exclusions: readonly { seq: number; reason: string }[];
+  };
   readonly id: string;
   readonly upToSeq: number;
   readonly createdAt: number;
@@ -715,6 +769,8 @@ export interface SessionCompaction {
 }
 
 export interface SessionRecord {
+  readonly compactionHistory?: readonly SessionCompaction[];
+  readonly latestDisplayedCompaction?: SessionCompaction;
   readonly meta: SessionMeta;
   readonly messages: Message[];
   readonly agentStates: Record<string, AgentRuntimeState>;

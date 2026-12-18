@@ -899,7 +899,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 202, previous.receipt);
           return;
         }
-        const quote = resolveQuote(room, body.quote, text, runtime.messenger);
+        const quote = resolveQuote(room, body.quote, text, runtime.messenger,
+          (workspaceId, sessionId) => hub.resolveQuoteRoom(capturedScope, workspaceId, sessionId));
         const { completion, ...routes } = room.acceptUserMessage(text, {
           mode: requestedMode, priority, quote,
           expectedAgentId: expectedAgentId as string | undefined,

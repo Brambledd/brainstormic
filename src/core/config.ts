@@ -2,6 +2,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { AgentConfig, BrainstormConfig, WorkspaceConcurrencyMode } from './types.js';
 
+export const DEFAULT_CONTEXT_POLICY = Object.freeze({
+  dynamicBudget: true, autoHandoff: true, autoRecall: true, reserveTokens: 8192,
+});
+
 export const DEFAULT_CONFIG: BrainstormConfig = {
   version: 1,
   defaultMode: 'free-pass',
@@ -14,6 +18,7 @@ export const DEFAULT_CONFIG: BrainstormConfig = {
   maxMentionsPerMessage: 2,
   turnTimeoutMs: 900_000,
   contextBudgetChars: 24_000,
+  contextPolicy: DEFAULT_CONTEXT_POLICY,
   nativeContextDedup: false,
   maxTurnsPerWave: 24,
   maxWaveTokens: 0,
@@ -92,6 +97,7 @@ export function loadConfig(cwd: string, explicitConfigPath?: string): {
       config: {
         ...DEFAULT_CONFIG,
         ...raw,
+        contextPolicy: { ...DEFAULT_CONTEXT_POLICY, ...raw.contextPolicy },
         permissionMode,
         workspaceConcurrency,
         allowEdit: permissionMode !== 'read-only',
@@ -104,6 +110,7 @@ export function loadConfig(cwd: string, explicitConfigPath?: string): {
     hasExplicitWorkspaceConcurrency: true,
     config: {
       ...DEFAULT_CONFIG,
+      contextPolicy: { ...DEFAULT_CONTEXT_POLICY },
       agents: DEFAULT_CONFIG.agents.map((a) => ({ ...a, aliases: [...a.aliases] })),
     },
   };

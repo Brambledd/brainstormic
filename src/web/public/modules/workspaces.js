@@ -476,11 +476,45 @@ export function renderWorkspaceGroupedList({ renderSessionCard }) {
   }
 }
 
-export function bindWorkspaceEvents() {
-  el.btnAddWorkspace?.addEventListener('click', async () => {
-    const id = await chooseWorkspace(el.btnAddWorkspace);
+function openWorkspaceList() {
+  if (!state.workspacesEnabled || picking) return;
+  el.wsDialogTitle.textContent = '工作区';
+  el.wsDialogContext.textContent = '选择要打开的项目文件夹';
+  el.wsDialogBody.replaceChildren();
+  for (const ws of state.workspaces) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'ws-choice';
+    row.dataset.workspaceId = ws.id;
+    const current = ws.id === state.workspaceId;
+    if (current) row.setAttribute('aria-current', 'true');
+    const label = ws.displayPath || ws.name;
+    const path = ws.rootPath && ws.rootPath !== label ? ws.rootPath : '';
+    row.innerHTML = `
+      <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>
+      <span>${escapeAttr(label)}${path ? '<small>' + escapeAttr(path) + '</small>' : ''}</span>
+      ${current ? '<span class="ws-choice-current">当前</span>' : ''}`;
+    row.onclick = () => {
+      closeWsDialog();
+      if (ws.id !== state.workspaceId) void selectWorkspace(ws.id);
+    };
+    el.wsDialogBody.append(row);
+  }
+  el.wsDialogFoot.innerHTML = `
+    <button type="button" class="btn-primary-act" id="btn-add-workspace">
+      <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加工作区
+    </button>`;
+  el.wsDialogFoot.querySelector('#btn-add-workspace').onclick = async () => {
+    closeWsDialog();
+    const id = await chooseWorkspace(el.btnWorkspaces);
     if (id) await selectWorkspace(id);
-  });
+  };
+  el.wsDialog.showModal();
+  el.wsDialogBody.querySelector('[aria-current]')?.focus();
+}
+
+export function bindWorkspaceEvents() {
+  el.btnWorkspaces.addEventListener('click', openWorkspaceList);
   el.btnWsDialogClose?.addEventListener('click', closeWsDialog);
   el.wsDialog?.addEventListener('click', (e) => {
     if (e.target === el.wsDialog) closeWsDialog();

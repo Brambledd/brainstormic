@@ -890,6 +890,28 @@ export class WorkspaceHub {
     this.scheduleWorkspaceListBroadcast();
   }
 
+  resolveQuoteRoom(target: CapturedScope, workspaceId: string, sessionId: string) {
+    if (this.isRemote && workspaceId !== STARTUP_WORKSPACE_ID) {
+      throw new RequestError(403, '远程监听模式下仅允许访问启动项目。');
+    }
+    const rec = this.registry.getById(workspaceId);
+    const runtime = this.runtimes.get(workspaceId);
+    if (!rec || !runtime || runtime.draining || runtime.disposed || !verifyRecordIdentity(rec).ok) {
+      throw new RequestError(409, '引用的工作区已不可用，请移除引用。');
+    }
+    const room = runtime.resolveRoom(sessionId);
+    if (!room || room === target.room || !room.isAcceptingWork) {
+      throw new RequestError(409, '引用的讨论室已失效，请重新选择。');
+    }
+    if (room.strictBlind || target.room.strictBlind) {
+      throw new RequestError(409, '严格盲发期间暂停跨室引用。');
+    }
+    runtime.getRoomExecutionRootState(room, true);
+    const workspace = runtime === target.runtime ? '' :
+      (computeWorkspaceDisplayPaths(this.registry.list()).get(workspaceId) ?? rec.name) + ' · ';
+    return { room, label: workspace + room.getTitle() };
+  }
+
   async selectWorkspace(params: {
     readonly view: string;
     readonly workspaceId: string;

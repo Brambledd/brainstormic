@@ -1,6 +1,6 @@
-import { el, getRoomAgents, state, toast } from './state.js';
-import { prepareDirectedQuote, setComposerMode, setComposerQuote } from './composer.js';
-import { mailTargets, openMail } from './room-mail.js';
+import { el, getRoomAgents, scopeKey, state, toast } from './state.js';
+import { prepareDirectedQuote, quoteInRoom, setComposerMode, setComposerQuote } from './composer.js';
+import { availableRooms, mailTargets, openMail } from './room-mail.js';
 
 const picker = document.getElementById('pass-picker');
 const filter = picker.querySelector('input');
@@ -9,12 +9,30 @@ let drag;
 let picking;
 let suppressed;
 
+function roomDestinations(quote) {
+  if (state.strictBlind || state.removedWorkspace || !state.executionAvailable || state.workspaceAvailability !== 'ready') return [];
+  const rooms = [];
+  function add(workspaceId, targets, prefix = '') {
+    for (const room of targets) {
+      const key = 'room:' + scopeKey(workspaceId, room.id);
+      const label = (quote ? '引用到 · ' : '跨室 · ') + prefix + room.label;
+      rooms.push({ key, room, workspaceId, label });
+    }
+  }
+  add(state.workspaceId, mailTargets());
+  if (quote && state.workspacesEnabled) {
+    for (const ws of state.workspaces) {
+      if (ws.id === state.workspaceId || ws.availability !== 'ready') continue;
+      const sessions = state.sessionsByWorkspace.get(ws.id)?.sessions;
+      if (sessions) add(ws.id, availableRooms(sessions), (ws.displayPath || ws.name) + ' · ');
+    }
+  }
+  return rooms;
+}
+
 function destinations(source) {
-  // Only completed agent answers can be resolved as quotes in the current room.
-  const rooms = state.strictBlind ? [] : mailTargets().map(room => ({
-    key: 'room:' + room.id, room, label: '跨室 · ' + room.label,
-  }));
-  if (!source.quote) return rooms;
+  const rooms = roomDestinations(source.quote);
+  if (!source.quote || source.msg.role === 'user') return rooms;
   const items = [{ label: '引用到输入框', key: 'quote' }];
   const memory = document.getElementById('memory-textarea');
   if (memory.getClientRects().length && !memory.disabled && !memory.readOnly) {
@@ -35,7 +53,10 @@ function deliver(source, item) {
   const current = destinations(source).find(i => i.key === item.key);
   if (!current || current.turnId !== item.turnId) return toast('接收对象已变化，请重新选择');
   const { msg, selected, quote } = source;
-  if (item.room) return openMail({ to: item.room.id, original: msg, text: selected || msg.content });
+  if (item.room) {
+    if (quote && !item.mail) return quoteInRoom(quote, item.workspaceId, item.room.id);
+    return openMail({ to: item.room.id, original: msg, text: selected || msg.content });
+  }
   if (item.memory) {
     const field = item.memory;
     const content = (selected || msg.content).replace(/^/gm, '> ');
@@ -50,7 +71,13 @@ function deliver(source, item) {
 function renderPicker() {
   list.replaceChildren();
   const source = picking;
-  for (const item of destinations(source)) {
+  const items = destinations(source);
+  if (source.quote) {
+    for (const item of items.filter(i => i.room && i.workspaceId === state.workspaceId)) {
+      items.push({ ...item, mail: true, label: '信箱转发 · ' + item.room.label });
+    }
+  }
+  for (const item of items) {
     if (!item.label.toLowerCase().includes(filter.value.trim().toLowerCase())) continue;
     const button = document.createElement('button');
     button.textContent = item.label;
@@ -87,7 +114,7 @@ export function cancelPass() {
 const selector = '.node-pill[data-agent-id],[data-pass-agent],[data-pass-room],#msg-input,#memory-textarea';
 function match(node) {
   if (!node) return;
-  const key = node.dataset.passRoom ? 'room:' + node.dataset.passRoom :
+  const key = node.dataset.passRoom ? 'room:' + scopeKey(node.dataset.passWorkspace, node.dataset.passRoom) :
     node.id === 'msg-input' ? 'quote' : node.id === 'memory-textarea' ? 'memory' :
     'agent:' + (node.dataset.passAgent || node.dataset.agentId);
   const item = drag.items.get(key);
@@ -107,12 +134,13 @@ function start() {
   if (el.workspace.classList.contains('left-collapsed') && [...items.values()].some(i => i.room)) {
     const rail = document.createElement('div');
     rail.className = 'pass-rail pass-list';
-    rail.textContent = '递至其他讨论室';
-    for (const { room } of items.values()) {
+    rail.textContent = source.quote ? '引用到其他讨论室' : '递至其他讨论室';
+    for (const { room, workspaceId, label } of items.values()) {
       if (!room) continue;
       const entry = document.createElement('div');
       entry.dataset.passRoom = room.id;
-      entry.textContent = room.label;
+      entry.dataset.passWorkspace = workspaceId;
+      entry.textContent = label;
       rail.append(entry);
     }
     document.body.append(rail);

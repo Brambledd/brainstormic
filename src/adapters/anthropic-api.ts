@@ -1,3 +1,4 @@
+import { anthropicThinkingTokens } from '../core/context-capacity.js';
 import { resolveSecretValue } from '../core/config.js';
 import { createInactivityTimeout, formatAdapterTimeoutError } from './process.js';
 import type {
@@ -89,14 +90,7 @@ export class AnthropicApiAdapter implements AgentAdapter {
     let inputTokens = 0;
     let outputTokens = 0;
 
-    const effort = req.agent.reasoningEffort;
-    const thinkingBudget: Record<string, number> = {
-      low: 2048,
-      medium: 6000,
-      high: 12000,
-      xhigh: 18000,
-      max: 24000,
-    };
+    const thinking = anthropicThinkingTokens(req.agent.reasoningEffort);
     const messages: Array<{ role: 'user' | 'assistant'; content: string }> =
       req.structuredPrompt && req.structuredPrompt.messages.length > 0
         ? req.structuredPrompt.messages.map((m) => ({ role: m.role, content: m.content }))
@@ -104,13 +98,13 @@ export class AnthropicApiAdapter implements AgentAdapter {
 
     const payloadObj: Record<string, unknown> = {
       model,
-      max_tokens: effort && thinkingBudget[effort] ? thinkingBudget[effort] + 4096 : 4096,
+      max_tokens: thinking + 4096,
       stream: true,
       ...(req.structuredPrompt?.system.trim() ? { system: req.structuredPrompt.system } : {}),
       messages,
     };
-    if (effort && thinkingBudget[effort]) {
-      payloadObj.thinking = { type: 'enabled', budget_tokens: thinkingBudget[effort] };
+    if (thinking) {
+      payloadObj.thinking = { type: 'enabled', budget_tokens: thinking };
     }
 
     try {

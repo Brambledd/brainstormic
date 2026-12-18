@@ -12,6 +12,7 @@ import {
   selectWorkspace,
 } from './workspaces.js';
 import { previewWorktree } from './worktrees.js';
+import { openMail } from './room-mail.js';
 
 let hooks = {
   openNodeStudio: () => {},
@@ -102,7 +103,10 @@ const activityLabels = {
 function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspace = true, isActive = false } = {}) {
   const isRenaming = isCurrentWorkspace && state.renamingSessionId === s.id;
   const item = document.createElement('div');
-  if (isCurrentWorkspace && workspaceId === state.workspaceId && !isRenaming) item.dataset.passRoom = s.id;
+  if (!isRenaming) {
+    item.dataset.passRoom = s.id;
+    item.dataset.passWorkspace = workspaceId;
+  }
   item.className = `session-item ${isActive ? 'active' : ''}`;
 
   const activity =
@@ -166,7 +170,10 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
   item.innerHTML = `
     <div class="session-item-top"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>
       <div class="session-item-title"></div>
-      ${s.mailUnread ? '<span class="mail-badge">' + Number(s.mailUnread) + ' 未读</span>' : ''}
+      ${isActive && s.hasMail
+        ? '<button type="button" class="mail-badge" data-act="mail" aria-haspopup="dialog" title="查看本室收发记录">' +
+          (s.mailUnread ? Number(s.mailUnread) + ' 未读' : '收发记录') + '</button>'
+        : s.mailUnread ? '<span class="mail-badge">' + Number(s.mailUnread) + ' 未读</span>' : ''}
       <div class="session-item-actions">${actionsHtml}</div>
     </div>
     <div class="session-item-preview"></div>
@@ -184,6 +191,10 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
     }
   });
   item.title = `Session ID: ${s.id}`;
+  if (isActive && state.worktree) {
+    const badge = item.querySelector('.session-wt-badge');
+    if (badge) badge.title = state.worktree.rootPath || state.cwd || badge.title;
+  }
   item.querySelector('.session-item-title').textContent = s.displayTitle || '新讨论室';
   item.querySelector('.session-item-preview').textContent = s.messageCount ? s.preview || '' : '';
 
@@ -192,7 +203,9 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
     if (actBtn) {
       e.stopPropagation();
       const act = actBtn.getAttribute('data-act');
-      if (act === 'copy-id') {
+      if (act === 'mail' && state.workspaceId === workspaceId && state.sessionId === s.id) {
+        openMail();
+      } else if (act === 'copy-id') {
         void copyToClipboard(s.id, `已复制 Session ID：${s.id}`);
       } else if (act === 'rename' && isCurrentWorkspace) {
         state.renamingSessionId = s.id;
@@ -234,7 +247,7 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
 }
 
 export function renderSessionList() {
-  el.btnAddWorkspace?.classList.toggle('hidden', !state.workspacesEnabled);
+  el.btnWorkspaces.classList.toggle('hidden', !state.workspacesEnabled);
 
   if (state.workspacesEnabled && Array.isArray(state.workspaces) && state.workspaces.length > 0) {
     renderWorkspaceGroupedList({ renderSessionCard: buildSessionCard });

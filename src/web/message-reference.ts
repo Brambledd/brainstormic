@@ -4,10 +4,23 @@ import type { MessageQuote } from '../core/types.js';
 import type { RoomMessenger } from './room-messenger.js';
 import { RequestError } from './workspace-runtime.js';
 
-export function resolveQuote(room: BrainstormRoom, input: unknown, text: string, mail: RoomMessenger): MessageQuote | undefined {
+export function resolveQuote(
+  room: BrainstormRoom, input: unknown, text: string, mail: RoomMessenger,
+  findOrigin: (workspaceId: string, sessionId: string) => { room: BrainstormRoom; label: string },
+): MessageQuote | undefined {
   if (!input || typeof input !== 'object') return;
   const q = input as Record<string, unknown>;
   const excerpt = typeof q.excerpt === 'string' ? q.excerpt.trim() : '';
+  let origin: MessageQuote['origin'];
+  if (q.origin !== undefined) {
+    const ref = q.origin as Record<string, unknown> | null;
+    if (!ref || typeof ref.workspaceId !== 'string' || typeof ref.sessionId !== 'string' ||
+        typeof ref.messageId !== 'string' || !ref.workspaceId || !ref.sessionId || !ref.messageId ||
+        q.messageId !== undefined || (q.kind !== 'full' && q.kind !== 'selection')) {
+      throw new RequestError(400, '跨室引用来源无效。');
+    }
+    origin = { workspaceId: ref.workspaceId, sessionId: ref.sessionId, messageId: ref.messageId };
+  }
   if (q.kind === undefined && q.messageId === undefined) {
     // Existing clients send display metadata and an unverified short excerpt.
     if (!excerpt) return;
@@ -37,21 +50,28 @@ export function resolveQuote(room: BrainstormRoom, input: unknown, text: string,
     });
     return { kind: q.kind, sourceIds, senderName: '讨论提炼', excerpt: blocks.join('\n'), truncated };
   }
-  if (typeof q.messageId !== 'string') throw new RequestError(400, '引用来源无效');
+  const messageId = origin?.messageId ?? q.messageId;
+  if (typeof messageId !== 'string') throw new RequestError(400, '引用来源无效');
   let source: Omit<MessageQuote, 'excerpt'>;
   let content: string;
   if (q.kind === 'receipt') {
-    const letter = mail.answerFor(room, q.messageId);
+    const letter = mail.answerFor(room, messageId);
     if (!letter?.answer) throw new RequestError(409, '回执已失效，请重新选择。');
     source = { kind: 'receipt', messageId: letter.id, senderName: letter.toTitle + ' · ' + letter.agentName };
     content = letter.answer;
   } else {
-    const msg = room.getMessages().find(m => m.id === q.messageId && m.role === 'agent');
+    const foreign = origin && findOrigin(origin.workspaceId, origin.sessionId);
+    const allowUser = !!foreign && q.kind === 'full';
+    const msg = (foreign?.room ?? room).getMessages().find(m =>
+      m.id === messageId && (m.role === 'agent' || (allowUser && m.role === 'user')));
     if (!msg || ['failed', 'canceled'].includes(String(msg.meta?.status))) {
       throw new RequestError(409, '引用消息已失效，请重新选择。');
     }
     if (q.kind !== 'full' && q.kind !== 'selection') throw new RequestError(400, '引用方式无效');
-    source = { kind: q.kind, messageId: msg.id, seq: msg.seq, senderId: msg.senderId, senderName: msg.senderName };
+    const senderName = foreign
+      ? '跨室 · ' + foreign.label.replace(/[\r\n]+/g, ' ').slice(0, 100) + ' · ' + msg.senderName
+      : msg.senderName;
+    source = { kind: q.kind, ...(origin ? { origin } : { messageId: msg.id }), seq: msg.seq, senderId: msg.senderId, senderName };
     // Selection text comes from rendered Markdown and is explicitly labelled as a user excerpt.
     content = q.kind === 'full' ? msg.content.trim() : excerpt;
   }

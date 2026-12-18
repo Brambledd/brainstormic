@@ -1,5 +1,5 @@
 import { matchMentionTrigger } from '../mention-trigger.js';
-import { openMail, mailTargets } from './room-mail.js';
+import { crossRoomQuote, openMail, mailTargets } from './room-mail.js';
 import {
   apiFetch,
   COMMAND_ITEMS,
@@ -55,7 +55,7 @@ export function renderComposerQuote() {
   el.composerQuoteTitle.textContent = `↩ 引用 ${q.senderName || ''}${seqStr}`.trim();
   if (q.kind === 'abstraction') el.composerQuoteTitle.textContent = '工作流提炼 · ' + q.sources.length + ' 条回答（按预算分配）';
   else if (q.kind === 'note') el.composerQuoteTitle.textContent = '递给 ' + q.senderName;
-  else if (q.kind) el.composerQuoteTitle.textContent += q.kind === 'full' ? ' · 完整回答（超预算时截断）' :
+  else if (q.kind) el.composerQuoteTitle.textContent += q.kind === 'full' ? ' · 完整消息（超预算时截断）' :
     q.kind === 'receipt' ? ' · 跨室回执' : ' · 用户摘录';
   const actions = document.getElementById('quote-actions');
   actions.replaceChildren();
@@ -66,14 +66,8 @@ export function renderComposerQuote() {
     button.onclick = run;
     actions.append(button);
   }
-  if (q.messageId && q.kind !== 'receipt') action('定位原文', () => {
-    const card = el.timeline.querySelector('[data-msg-id="' + CSS.escape(q.messageId) + '"]');
-    if (card) {
-      card.classList.add('density-open');
-      card.scrollIntoView({ block: 'center' });
-    }
-    else toast('原消息已失效，请重新选择');
-  });
+  if (q.origin) action('定位原文', () => visitRoom(q.origin, () => locateMessage(q.origin.messageId)));
+  else if (q.messageId && q.kind !== 'receipt') action('定位原文', () => locateMessage(q.messageId));
   if (q.expectedAgentId) {
     el.composerQuoteTitle.textContent += q.expectedTurnId ? ' · 本轮纸条' : ' · 定向';
     action('转为普通追问', () => {
@@ -131,6 +125,47 @@ export function saveSessionDraft(key) {
   if (key) state.draftsBySession.set(key, composerDraft());
 }
 
+function locateMessage(id) {
+  const card = el.timeline.querySelector('[data-msg-id="' + CSS.escape(id) + '"]');
+  if (!card) return toast('原消息已失效，请重新选择');
+  card.classList.add('density-open');
+  card.scrollIntoView({ block: 'center' });
+}
+
+// The state sync can arrive before the HTTP response. Only the next navigation
+// may consume the action, after the destination has restored its own draft.
+let pendingVisit;
+async function visitRoom({ workspaceId, sessionId }, onRestore) {
+  if (pendingVisit) return toast('正在切换讨论室，请稍候。');
+  const visit = { key: scopeKey(workspaceId, sessionId), epoch: state.epoch + 1, onRestore };
+  pendingVisit = visit;
+  visit.timer = setTimeout(() => {
+    if (pendingVisit !== visit) return;
+    pendingVisit = null;
+    toast('切换讨论室超时，请重试。', 'error');
+  }, 15000);
+  try {
+    await apiFetch('/api/sessions/' + encodeURIComponent(sessionId) + '/load', {
+      method: 'POST', body: JSON.stringify({ workspaceId }),
+    });
+  } catch (err) {
+    clearTimeout(visit.timer);
+    if (pendingVisit !== visit) return;
+    pendingVisit = null;
+    toast(err.message, 'error');
+  }
+}
+
+export function quoteInRoom(quote, workspaceId, sessionId) {
+  const workspace = workspaceId === state.workspaceId ? '' : (state.workspaceDisplayPath || state.workspaceName) + ' · ';
+  const draft = crossRoomQuote(quote, state.sessionId, workspace + state.sessionTitle);
+  return visitRoom({ workspaceId, sessionId }, () => {
+    if (state.strictBlind) return toast('严格盲发期间暂停跨室引用。');
+    if (!state.executionAvailable || state.workspaceAvailability !== 'ready') return toast('目标讨论室已不可用。');
+    if (setComposerQuote(draft)) setComposerMode('free');
+  });
+}
+
 // Restore only after the new room's agents and verifiers have been rendered.
 export function restoreSessionDraft(key) {
   const saved = state.draftsBySession.get(key);
@@ -145,6 +180,12 @@ export function restoreSessionDraft(key) {
   }
   setComposerMode(saved?.mode ?? 'free', false);
   resizeComposerInput();
+  const visit = pendingVisit;
+  if (visit) {
+    pendingVisit = null;
+    clearTimeout(visit.timer);
+    if (visit.key === key && visit.epoch === state.epoch) visit.onRestore();
+  }
 }
 
 export function insertIntoComposer(handle, { focus = true } = {}) {
@@ -325,7 +366,7 @@ function getMentionCandidates(query) {
   const q = (query || '').toLowerCase();
   const agents = getRoomAgents();
   const items = [
-    ...(agents.length > 0
+    ...(agents.length > 0 && !/^\s*\/(recall|handoff)\s/i.test(el.msgInput.value)
       ? [
           {
             id: '__all__',
@@ -557,6 +598,17 @@ async function applyCommandChoice(item) {
         toast(err.message, 'error');
       }
       break;
+    case 'handoff':
+    case 'recall': {
+      const draft = el.msgInput.value.trimStart();
+      const prefix = item.cmd + ' @';
+      el.msgInput.value = prefix + (draft.startsWith('@') ? draft.slice(1) : draft ? ' ' + draft : '');
+      el.msgInput.focus();
+      const caret = draft.startsWith('@') ? el.msgInput.value.length : prefix.length;
+      el.msgInput.setSelectionRange(caret, caret);
+      el.msgInput.dispatchEvent(new Event('input', { bubbles: true }));
+      break;
+    }
     case 'compact':
       try {
         await apiFetch('/api/compact', { method: 'POST', body: JSON.stringify({}) });
@@ -1082,6 +1134,7 @@ async function submitComposer(forceMode) {
               expectedTurnId: sentQuote.expectedTurnId,
               quote: sentQuote.kind === 'note' ? undefined : {
                 messageId: sentQuote.messageId,
+                origin: sentQuote.origin,
                 kind: sentQuote.kind,
                 sources: sentQuote.sources,
                 seq: sentQuote.seq,
@@ -1147,7 +1200,6 @@ function detectTriggers() {
 }
 
 export function bindComposerEvents() {
-  document.getElementById('btn-mail').onclick = () => { closeAllPopovers(); openMail(); };
   // Reflow a draft when the sidebars or delivery controls change the available width.
   let inputWidth = el.msgInput.clientWidth;
   new ResizeObserver(() => {

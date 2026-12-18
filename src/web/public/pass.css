@@ -45,6 +45,7 @@
   background: var(--bg-input);
 }
 #quote-actions { display: flex; flex-wrap: wrap; gap: 3px; }
+#composer-quote-title, .msg-quote-ref { max-width: 100%; overflow-wrap: anywhere; }
 #quote-actions button, .mail-receipts button { font-size: 12px; padding: 4px 6px; margin-top: 4px; }
 .mail-receipts { margin-top: 6px; font-size: 12px; color: var(--text-secondary); }
 .mail-receipts summary { cursor: pointer; color: var(--accent-ink); }

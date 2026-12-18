@@ -1,4 +1,4 @@
-import { apiFetch, scopeKey, state } from './state.js';
+import { apiFetch, el, scopeKey, state } from './state.js';
 
 const dialog = document.getElementById('room-mail');
 const field = key => document.getElementById('mail-' + key);
@@ -23,9 +23,21 @@ function label(s) {
   return (s.displayTitle || '新讨论室') + ' · ' + s.id.slice(-6) + (s.worktreeBranch ? ' · ' + s.worktreeBranch : '');
 }
 
-export function mailTargets() {
-  return state.sessions.filter(s => s.id !== state.sessionId && s.worktreeAvailable !== false)
+export function availableRooms(sessions, excludeId) {
+  return sessions.filter(s => s.id !== excludeId && s.worktreeAvailable !== false)
     .map(s => ({ id: s.id, label: label(s) + (['running', 'waiting'].includes(s.activity) ? ' · 忙碌' : '') }));
+}
+
+export function mailTargets() {
+  return availableRooms(state.sessions, state.sessionId);
+}
+
+export function crossRoomQuote({ messageId, senderName, ...preview }, sessionId, title) {
+  return {
+    ...preview,
+    origin: { workspaceId: state.workspaceId, sessionId, messageId },
+    senderName: '跨室 · ' + title.replace(/[\r\n]+/g, ' ').slice(0, 100) + ' · ' + senderName,
+  };
 }
 
 let receiptKey, receiptOwner, receipts = new Map();
@@ -88,8 +100,6 @@ export function syncMail() {
   const current = state.sessions.find(s => s.id === state.sessionId);
   void syncReceipts(current);
   const unread = current?.mailUnread || 0;
-  field('count').hidden = !unread;
-  field('count').textContent = unread;
   field('history').textContent = '收发记录' + (unread ? ' · ' + unread + ' 未读' : '');
   if (!dialog.open) return;
   if (owner !== scopeKey()) { dialog.close(); return; }
@@ -131,6 +141,18 @@ async function refreshList() {
       if (!incoming && item.status === 'queued') {
         block(card, 'button', '取消排队').onclick = () => act({ action: 'cancel', id: item.id });
       } else if (incoming && !item.agentId) {
+        if (item.messageId && !state.strictBlind) {
+          block(card, 'button', '引用到本室草稿').onclick = () => {
+            if (owner !== scopeKey() || !dialog.open || !card.isConnected || state.strictBlind) return;
+            const quote = crossRoomQuote({
+              kind: 'full', messageId: item.messageId, senderName: item.author, excerpt: item.content.slice(0, 120),
+            }, item.from, item.fromTitle);
+            if (quoteAnswer?.(quote)) {
+              dialog.close();
+              el.msgInput.focus();
+            }
+          };
+        }
         block(card, 'button', '回复来源室').onclick = () => {
           if (field('text').value && !confirm('已有跨室草稿，放弃后回复？')) return;
           compose({ to: peer });

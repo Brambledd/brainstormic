@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { verifiedHistory } from './compaction.js';
 import {
   appendFileSync,
   closeSync,
@@ -99,11 +100,12 @@ export function derivePreviewFromMessages(messages: readonly Message[]): string 
 
 type JournalEntry =
   | { readonly type: 'meta'; readonly meta: SessionMeta }
-  | { readonly type: 'message'; readonly message: Message }
-  | { readonly type: 'agent_state'; readonly agentId: string; readonly state: AgentRuntimeState }
+  | { readonly type: 'message'; readonly message: Message; readonly commit?: SessionCompaction }
+  | { readonly type: 'agent_state'; readonly agentId: string; readonly state: AgentRuntimeState; readonly pendingReset?: string }
   | { readonly type: 'turn'; readonly turn: TurnRecord }
   | { readonly type: 'ledger'; readonly ledger: DecisionLedger | null }
   | { readonly type: 'compaction'; readonly compaction: SessionCompaction }
+  | { readonly type: 'compaction_v2'; readonly compaction: SessionCompaction }
   | { readonly type: 'verify_stale'; readonly messageIds: readonly string[]; readonly reason?: string };
 
 /**
@@ -430,8 +432,16 @@ export class SessionStore {
     this.append(id, { type: 'verify_stale', messageIds, ...(reason ? { reason } : {}) });
   }
 
-  appendCompaction(id: string, compaction: SessionCompaction): void {
-    this.append(id, { type: 'compaction', compaction });
+  appendCompaction(id: string, compaction: SessionCompaction, output?: Message, resetIds?: Iterable<string>): void {
+    if (output) {
+      // Older readers honor the tombstones. Current readers apply the reset only on the commit line.
+      for (const agentId of resetIds ?? []) {
+        this.append(id, { type: 'agent_state', agentId, state: { lastSeenSeq: 0 }, pendingReset: compaction.id });
+      }
+      this.append(id, { type: 'message', message: output, commit: compaction });
+      return;
+    }
+    this.append(id, { type: compaction.coverage ? 'compaction_v2' : 'compaction', compaction });
   }
 
   version(id: string): string | undefined {
@@ -453,7 +463,7 @@ export class SessionStore {
     const turns: TurnRecord[] = [];
     const turnIndex = new Map<string, number>();
     let decisionLedger: DecisionLedger | undefined;
-    let compaction: SessionCompaction | undefined;
+    const entries: SessionCompaction[] = [];
 
     for (const line of lines) {
       const trimmed = line.trim();
@@ -464,7 +474,11 @@ export class SessionStore {
           meta = entry.meta;
         } else if (entry.type === 'message') {
           messages.push(entry.message);
-        } else if (entry.type === 'agent_state') {
+          if (entry.commit) {
+            entries.push(entry.commit);
+            for (const key of Object.keys(agentStates)) delete agentStates[key];
+          }
+        } else if (entry.type === 'agent_state' && !entry.pendingReset) {
           agentStates[entry.agentId] = entry.state;
         } else if (entry.type === 'turn') {
           const at = turnIndex.get(entry.turn.id);
@@ -476,8 +490,8 @@ export class SessionStore {
           }
         } else if (entry.type === 'ledger') {
           decisionLedger = entry.ledger ?? undefined;
-        } else if (entry.type === 'compaction') {
-          compaction = entry.compaction;
+        } else if (entry.type === 'compaction' || entry.type === 'compaction_v2') {
+          entries.push(entry.compaction);
         } else if (entry.type === 'verify_stale') {
           const idSet = new Set(entry.messageIds);
           for (let i = 0; i < messages.length; i += 1) {
@@ -504,6 +518,8 @@ export class SessionStore {
     }
 
     if (!meta || meta.id !== sessionId) return null;
+    const compactionHistory = verifiedHistory(messages, entries);
+    const compaction = compactionHistory.at(-1);
     const updatedAt = Math.max(messages.at(-1)?.timestamp ?? 0, meta.updatedAt);
     return {
       meta: { ...meta, updatedAt },
@@ -511,6 +527,7 @@ export class SessionStore {
       agentStates,
       turns,
       ...(decisionLedger ? { decisionLedger } : {}),
+      ...(entries.length ? { latestDisplayedCompaction: entries.at(-1), compactionHistory } : {}),
       ...(compaction ? { compaction } : {}),
     };
   }
@@ -623,10 +640,8 @@ export class SessionStore {
       source.decisionLedger && (!source.decisionLedger.sourceMessageId || msgIdSet.has(source.decisionLedger.sourceMessageId))
         ? source.decisionLedger
         : undefined;
-    const compaction =
-      source.compaction && source.compaction.upToSeq <= upToSeq
-        ? source.compaction
-        : undefined;
+    const compactionHistory = verifiedHistory(messages, source.compactionHistory ?? []);
+    const compaction = compactionHistory.at(-1);
 
     const now = Date.now();
     const newId =
@@ -667,9 +682,7 @@ export class SessionStore {
     if (decisionLedger) {
       this.appendLedger(newId, decisionLedger);
     }
-    if (compaction) {
-      this.appendCompaction(newId, compaction);
-    }
+    for (const milestone of compactionHistory) this.appendCompaction(newId, milestone);
 
     return {
       meta,
@@ -677,7 +690,7 @@ export class SessionStore {
       agentStates: {},
       turns,
       ...(decisionLedger ? { decisionLedger } : {}),
-      ...(compaction ? { compaction } : {}),
+      ...(compaction ? { compaction, compactionHistory, latestDisplayedCompaction: compaction } : {}),
     };
   }
 

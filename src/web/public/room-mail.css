@@ -7,7 +7,7 @@
 }
 #room-mail[open] { display: flex; flex-direction: column; gap: 12px; }
 #room-mail::backdrop { background: #171d264d; }
-#room-mail [hidden], #mail-count[hidden], #mail-feedback:empty { display: none; }
+#room-mail [hidden], #mail-feedback:empty { display: none; }
 #room-mail header, #room-mail nav { display: flex; align-items: center; gap: 8px; }
 #room-mail header { justify-content: space-between; font-size: 17px; }
 #room-mail nav { border-bottom: 1px solid var(--border-dim); }
@@ -34,8 +34,10 @@
 #room-mail article.unread { border-left: 3px solid var(--accent-sky); background: var(--bg-input); }
 #room-mail article small { display: block; margin-top: 5px; }
 #room-mail p { white-space: pre-wrap; line-height: 1.6; margin: 10px 0; }
-.mail-badge, #mail-count { color: var(--accent-ink); font-size: 11px; padding: 2px 6px; border-radius: 6px;
+.mail-badge { color: var(--accent-ink); font-size: 11px; padding: 2px 6px; border-radius: 6px;
   background: var(--accent-ink-soft); white-space: nowrap; }
+button.mail-badge { cursor: pointer; border: 0; min-height: 24px; }
+button.mail-badge:hover, button.mail-badge:focus-visible { text-decoration: underline; }
 @media (max-width: 520px) {
   #room-mail { padding: 14px; max-height: 96dvh; }
   #room-mail :is(button,select) { min-height: 42px; }

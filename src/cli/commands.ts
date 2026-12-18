@@ -21,6 +21,9 @@ ${ansi.bold('可用命令（成员与执行设置仅当前进程生效）：')}
   ${ansi.cyan('/stop [成员ID]')}                         停止指定成员或全部回合
   ${ansi.cyan('/vote <问题> | 选项A | 选项B ...')}    发起独立投票并自动计票
   ${ansi.cyan('/summarize [@成员]')}                   让指定成员总结当前讨论室（共识/分歧/下一步）
+  ${ansi.cyan('/compact [@成员]')}                     全室压缩，最多 4 批加 1 次合并，保留原文
+  ${ansi.cyan('/recall @成员 #12 #15 [问题]')}           补读普通讨论中该成员遗漏的记录，每次最多 4 条
+  ${ansi.cyan('/handoff @成员 本轮任务')}                用新线程处理本轮任务，成功后仅切换该成员
   ${ansi.cyan('/agents')}                              查看房间成员、别名与启用状态
   ${ansi.cyan('/toggle <id|@别名>')}                   临时启用或静音某位成员
   ${ansi.cyan('/fallback <last-responder|all|first>')} 设置未写 @ 时的默认路由策略
@@ -128,6 +131,15 @@ export async function handleSlashCommand(
       await room.runVote(question, options);
       return {};
     }
+
+    case '/handoff':
+    case '/recall':
+      await room.dispatchUserMessage(trimmed);
+      return {};
+
+    case '/compact':
+      await room.compactSession(rest || undefined);
+      return {};
 
     case '/summarize':
     case '/sum': {

@@ -16,7 +16,6 @@ import {
   escapeAttr,
   formatTime,
   formatTokenCount,
-  getActiveWorkspaceLabel,
   getNodeColor,
   getRoomAgents,
   isAgentInRoom,
@@ -248,13 +247,6 @@ export function renderHeaderAndConsole() {
     } else {
       el.btnCopySessionId.classList.add('hidden');
     }
-  }
-  if (state.worktree) {
-    el.cwdDisplay.textContent = `${state.worktree.available ? '独立工作树' : '已移除·只读'} · ${state.worktree.branch}`;
-    el.cwdDisplay.title = state.worktree.rootPath || state.cwd;
-  } else {
-    el.cwdDisplay.textContent = getActiveWorkspaceLabel(state.cwd);
-    el.cwdDisplay.title = state.cwd;
   }
 
   const busy = state.isBusy || state.activeTurns.size > 0;
@@ -788,7 +780,27 @@ export function appendMessageCard(msg, scroll = true) {
       usage.totalTokens >= 1000 ? `${(usage.totalTokens / 1000).toFixed(1)}k tok` : `${usage.totalTokens} tok`,
     );
   }
-  const telemHtml = telemParts.length > 0 ? `<span class="msg-telemetry">${telemParts.join(' · ')}</span>` : '';
+  const summary = diag?.promptSummary;
+  const sample = summary?.windowSample;
+  const details = [];
+  if (summary) {
+    const { usedTokens: used, windowTokens: limit } = sample || {};
+    if (Number.isSafeInteger(used) && Number.isSafeInteger(limit) && used > 0 && used <= limit) {
+      const percent = Math.floor(100 * used / limit);
+      details.push(`本轮末次请求占用 ${used} / ${limit} tokens`);
+      if (percent >= 75) telemParts.push(`窗口 ${percent}%`);
+      if (summary.autoHandoffEligible) details.push('下次普通发言时将复核窗口占用，按需自动交接');
+      else if (percent >= 85 && msg.meta.sessionSlot === 'primary') details.push('可用 /handoff @成员 本轮任务 进行单成员交接');
+    } else if (summary.contextMode !== 'structured-http') {
+      details.push('原生窗口占用未知');
+    }
+    if (summary.handoff) telemParts.push(summary.handoff === 'manual' ? '手动交接' : '自动交接');
+    if (Number.isSafeInteger(summary.recalledMessages) && summary.recalledMessages > 0) {
+      details.push(`本轮补读 ${summary.recalledMessages} 条历史记录`);
+    }
+    details.push(`本轮省略 ${summary.droppedMessages} 条，截断 ${summary.truncatedMessages} 条`);
+  }
+  const telemHtml = telemParts.length > 0 ? `<span class="msg-telemetry" title="${escapeAttr(details.join(' · '))}">${telemParts.join(' · ')}</span>` : '';
 
   const isLongCard =
     msg.role !== 'user' && (msg.content.length > 480 || msg.content.split('\n').length > 14);
@@ -849,8 +861,9 @@ export function appendMessageCard(msg, scroll = true) {
 
   const isIncompleteTurn = turnStatus === 'failed' || turnStatus === 'canceled';
   const senderExistsGlobally = (state.config?.agents || []).some((a) => a.id === msg.senderId);
-  const canQuote = msg.role === 'agent' && !isIncompleteTurn;
-  const passLabel = canQuote ? '拖动或点击选择接收对象' : '拖动或点击选择其他讨论室';
+  const canQuote = (msg.role === 'agent' || msg.role === 'user') && !isIncompleteTurn;
+  const passLabel = !canQuote ? '拖动或点击选择信箱转发' :
+    msg.role === 'user' ? '拖到其他讨论室引用，点击选择引用或信箱转发' : '拖到输入框或其他讨论室引用，点击选择更多操作';
   const forkBtnHtml = `<button type="button" class="hover-act" data-hover="fork" title="从本条消息处分叉创建新会话">⑂ 分叉</button>`;
   const hoverBarHtml =
     msg.role === 'agent'
@@ -1504,7 +1517,8 @@ export function renderContextRibbon() {
     if (dropped < 8 || latest.seq <= (state.compaction?.upToSeq || 0) ||
         latest.seq < (user?.seq || 0) || state.messages.some(m => m.phase === 'session:compaction' && m.seq > latest.seq)) return hide();
     label = '本次上下文已省略 ' + dropped + ' 条消息';
-    action = '压缩早期讨论';
+    label += '，可用 /recall 按序号补读';
+    action = '压缩全室历史';
     endpoint = '/api/compact';
   }
   const key = JSON.stringify([scope, round, endpoint, label, pending.map(a => a.id)]);
@@ -1866,7 +1880,9 @@ export function toggleTimelineSearch(forceOpen) {
 export function bindTimelineEvents() {
   bindMessageTools();
   bindReceiptQuote(quote => {
-    if (hooks.setComposerQuote(quote)) hooks.setComposerMode('free');
+    if (!hooks.setComposerQuote(quote)) return false;
+    hooks.setComposerMode('free');
+    return true;
   });
   el.btnTimelineSearch?.addEventListener('click', () => toggleTimelineSearch());
   el.btnSearchClose?.addEventListener('click', () => toggleTimelineSearch(false));

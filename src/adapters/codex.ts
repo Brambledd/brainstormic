@@ -6,7 +6,8 @@ import type {
   AgentEvent,
   TokenUsage,
 } from '../core/types.js';
-import { normalizeCodexProjectPath, checkCodexHealth, probeHelpAsync } from './codex-capabilities.js';
+import { normalizeCodexProjectPath, checkCodexHealth, probeHelpAsync, resolveCodexHome } from './codex-capabilities.js';
+import { readCodexWindow } from './codex-window.js';
 import { buildCodexInvocationArgs, formatCodexFailureMessage, type CodexInvocationOptions } from './codex-policy.js';
 import { formatAdapterTimeoutError, spawnNdjsonCli } from './process.js';
 
@@ -186,6 +187,8 @@ export class CodexAdapter implements AgentAdapter {
 
     const state = createCodexParseState();
     let hadError = false;
+    const started = Date.now();
+    let threadId: string | undefined;
 
     const mergedEnv =
       req.agent.env || req.inbox?.env
@@ -205,6 +208,7 @@ export class CodexAdapter implements AgentAdapter {
       if (raw.kind === 'json') {
         for (const ev of parseCodexNdjsonEvent(raw.data, state)) {
           if (ev.type === 'error') hadError = true;
+          if (ev.type === 'session_init') threadId = ev.sessionId;
           yield ev;
         }
       } else if (raw.kind === 'exit') {
@@ -222,6 +226,8 @@ export class CodexAdapter implements AgentAdapter {
         yield {
           type: 'done',
           usage: state.usage,
+          ...(threadId && !hadError && raw.code === 0 && !req.signal.aborted
+            ? await readCodexWindow(resolveCodexHome(mergedEnv), threadId, started) : {}),
           stderr: raw.stderr || undefined,
           exitCode: raw.code,
           command,

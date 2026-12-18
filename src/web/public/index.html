@@ -116,21 +116,14 @@
           <div class="session-list" id="session-list"></div>
           <div class="rail-footer">
             <div class="rail-tools" role="group" aria-label="讨论工具">
-              <button type="button" id="btn-mail" aria-haspopup="dialog" title="向同一工作区的其他讨论室发送消息">
-                <svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>跨室消息<span id="mail-count" hidden></span>
+              <button type="button" class="hidden" id="btn-workspaces" aria-haspopup="dialog" aria-controls="ws-dialog" title="切换或添加工作区">
+                <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>工作区
               </button>
               <button type="button" id="btn-workflows" aria-haspopup="dialog" title="编辑和运行当前工作区的工作流">
                 <svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>工作流
               </button>
               <button type="button" id="btn-manage-agents" aria-haspopup="dialog" title="所有工作区共享智能体定义与凭据">
                 <svg class="icon" aria-hidden="true"><use href="#i-team"/></svg>智能体管理<span id="agent-count"></span>
-              </button>
-            </div>
-            <div class="rail-folder">
-              <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>
-              <span id="cwd-display"></span>
-              <button class="rail-add-ws hidden" type="button" id="btn-add-workspace" aria-haspopup="dialog">
-                <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加工作区
               </button>
             </div>
           </div>
