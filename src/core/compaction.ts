@@ -110,14 +110,16 @@ export function verifiedHistory(messages: readonly Message[], entries: readonly 
   let start = 0;
   for (const entry of entries) {
     const proof = entry.coverage;
-    const prev = history.at(-1);
+    // A withdrawn memory can invalidate the previous summary. Recheck the entire
+    // prefix from zero before accepting any replacement chain.
+    const prev = proof?.restart ? undefined : history.at(-1);
     if (proof?.version !== 2 || proof.previousId !== prev?.id || !entry.summary?.trim()) continue;
     const end = positions.get(entry.upToSeq);
     const commit = positions.get(proof.committedSeq);
-    if (end === undefined || end < start || commit === undefined || commit <= end) continue;
+    if (end === undefined || (!proof.restart && end < start) || commit === undefined || commit <= end) continue;
     const output = messages[commit]!;
     if (!output.meta?.compactionOutput || output.content.trim() !== entry.summary) continue;
-    const plan = planCompaction(messages.slice(start, end + 1));
+    const plan = planCompaction(messages.slice(proof.restart ? 0 : start, end + 1));
     if (proof.layout) {
       const { batchChars } = proof.layout;
       const packed = packSources(plan.sources, batchChars);

@@ -1,3 +1,4 @@
+import { anthropicContent, withImages } from './image-content.js';
 import { anthropicThinkingTokens } from '../core/context-capacity.js';
 import { resolveSecretValue } from '../core/config.js';
 import { createInactivityTimeout, formatAdapterTimeoutError } from './process.js';
@@ -101,7 +102,7 @@ export class AnthropicApiAdapter implements AgentAdapter {
       max_tokens: thinking + 4096,
       stream: true,
       ...(req.structuredPrompt?.system.trim() ? { system: req.structuredPrompt.system } : {}),
-      messages,
+      messages: withImages(messages, req.images, anthropicContent),
     };
     if (thinking) {
       payloadObj.thinking = { type: 'enabled', budget_tokens: thinking };

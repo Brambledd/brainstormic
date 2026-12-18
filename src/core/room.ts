@@ -9,6 +9,7 @@ import { CodexAdapter } from '../adapters/codex.js';
 import { CheckpointManager, type RollbackResult, type TurnDiffReport, type TurnDiffResult, type WorkspaceSnapshot } from './checkpoint.js';
 import { assembleTurnPrompts, ContextCapacityError, truncateHeadTail, type PromptScenario, type StaticDeliveryDecision } from './context.js';
 import { RoomTimeline, afterSeq, fixedSnapshot, type RoomSnapshot } from './timeline.js';
+import { imageInstructions, imagePath, saveImages, turnImages, type UploadedImage } from './images.js';
 import { assembleWithinWindow, currentWindow } from './context-capacity.js';
 import { canAutoRecall, canRecall, parseRecallReply, recallableMessage, recallVersion, userRecall, visibleRecallReply } from './context-coverage.js';
 import { batchLayout, exclusionReason, isSummary, planBatches, planCompaction, verifiedHistory } from './compaction.js';
@@ -18,7 +19,8 @@ import { DEFAULT_CONTEXT_POLICY, resolveSecretValue } from './config.js';
 import { PassLoopTracker } from './guards.js';
 import { TurnInboxManager } from './inbox.js';
 import { extractDecisionLedger, mergeLedgerIntoPinnedBrief } from './ledger.js';
-import { loadProjectMemory, mergeLedgerIntoProjectMemory } from './memory.js';
+import { loadProjectMemory } from './memory.js';
+import { changeMemory, digest, evidence, suggestMemory, readMemories, readEvidence, recallMemories, type MemoryInput } from './memory-store.js';
 import {
   formatVerificationMessageMarkdown,
   resolveAvailableVerifiers,
@@ -495,8 +497,9 @@ export class BrainstormRoom {
   // An invalidated proof must not authenticate a thread that used to rely on it.
   private get compactionGeneration(): string | undefined {
     const latest = this.latestDisplayedCompaction;
-    if (!latest || latest.id === this.activeCompaction?.id) return latest?.id;
-    return 'rebuild:' + latest.id + ':' + (this.activeCompaction?.id ?? 'origin');
+    const current = this.currentCompaction();
+    if (!latest || latest.id === current?.id) return latest?.id;
+    return 'rebuild:' + latest.id + ':' + (current?.id ?? 'origin');
   }
   private persisted = false;
   private nextSeq = 1;
@@ -912,6 +915,7 @@ export class BrainstormRoom {
     this.decisionLedger = ledger;
     this.ensurePersisted();
     this.store?.appendLedger(this.meta.id, ledger);
+    this.captureCandidate(() => this.promoteLedgerToProjectMemory()?.addedCount);
     this.emit({ type: 'ledger_update', ledger });
   }
 
@@ -959,18 +963,31 @@ export class BrainstormRoom {
     });
   }
 
+  private captureCandidate(run: () => unknown) {
+    if (!this.store || !this.isProjectMemoryEnabled() || this.strictBlind) return;
+    try {
+      if (run()) this.emit({ type: 'notice', level: 'info', text: '已添加待确认候选，见「结论与记忆」。' });
+    } catch {
+      this.emit({ type: 'notice', level: 'warn', text: '记忆候选未保存，请检查内容、权限和记忆日志。讨论不受影响。' });
+    }
+  }
+
+  private proposeMemory(message: Message, fields: Partial<MemoryInput>) {
+    if (!this.store || !this.isProjectMemoryEnabled() || this.strictBlind) return false;
+    const source = evidence(this.sessionId, message);
+    const requestId = digest([source, fields]);
+    return changeMemory(this.memoryCwd, this.executionRootId, { ...fields, action: 'propose', requestId }, source);
+  }
+
   promoteLedgerToProjectMemory() {
     if (!this.decisionLedger) return null;
-    const res = mergeLedgerIntoProjectMemory(this.memoryCwd, this.decisionLedger, this.meta.id);
-    this.emit({
-      type: 'notice',
-      level: 'info',
-      text:
-        res.addedCount > 0
-          ? `已将 ${res.addedCount} 条共识/推翻条件沉淀至 .brainstormic/memory.md`
-          : '当前账本条目已全部在项目记忆中，无需重复写入。',
-    });
-    return res;
+    const ledger = this.decisionLedger;
+    const message = this.messages.find(m => m.id === ledger.sourceMessageId);
+    let addedCount = 0;
+    if (message) for (const content of ledger.consensus.slice(0, 3)) {
+      if (this.proposeMemory(message, { type: 'decision', content })) addedCount++;
+    }
+    return { addedCount, snapshot: loadProjectMemory(this.memoryCwd) };
   }
 
   getAvailableVerifiers(): ResolvedVerifier[] {
@@ -1112,7 +1129,7 @@ export class BrainstormRoom {
   }
 
   getCompaction(): SessionCompaction | undefined {
-    return this.activeCompaction;
+    return this.currentCompaction();
   }
 
   checkTurnCheckpointAttribution(turnId: string): {
@@ -1497,6 +1514,8 @@ export class BrainstormRoom {
         this.emit({ type: 'notice', level: 'warn', text: '消息已保存，自动标题未能写入。' });
       }
     }
+    const proposal = suggestMemory(msg);
+    if (proposal) this.captureCandidate(() => this.proposeMemory(msg, proposal));
     this.emit({ type: 'message', message: msg });
     return msg;
   }
@@ -1556,6 +1575,31 @@ export class BrainstormRoom {
     };
   }
 
+  private memoryGeneration() {
+    try { return readMemories(this.memoryCwd).generations.get(this.executionRootId); }
+    catch { return 'unavailable'; }
+  }
+
+  private currentCompaction() {
+    if (!this.activeCompaction) return;
+    const generation = this.memoryGeneration();
+    if (generation !== 'unavailable' && generation === this.activeCompaction.memoryGeneration) return this.activeCompaction;
+  }
+
+  private memoryBindingValid(binding: NativeSessionBinding) {
+    if (binding.memoryUncertain) return false;
+    if (!binding.memoryDelivery?.length) return true;
+    if (!this.isProjectMemoryEnabled()) return false;
+    try {
+      const { entries } = readMemories(this.memoryCwd);
+      return binding.memoryDelivery.every(({ id, revision }) => {
+        const item = entries.get(id);
+        return item?.root === this.executionRootId && item.status === 'active' && item.revision === revision &&
+          (!item.source || !!readEvidence(this.memoryCwd, item.source));
+      });
+    } catch { return false; }
+  }
+
   private isSessionBindingValid(
     state: AgentRuntimeState,
     agent: AgentConfig,
@@ -1565,6 +1609,7 @@ export class BrainstormRoom {
     const b = state.binding;
     return (
       b.sessionId === state.sessionId &&
+      this.memoryBindingValid(b) &&
       b.compactionGeneration === this.compactionGeneration &&
       b.adapter === agent.adapter &&
       (b.model ?? '') === (agent.model ?? '') &&
@@ -1795,7 +1840,7 @@ export class BrainstormRoom {
    * its predecessor and has taken over the room, so two quick steers queue up instead of
    * racing for the same slot.
    */
-  async steerUserMessage(text: string, quote?: MessageQuote): Promise<void> {
+  async steerUserMessage(text: string, quote?: MessageQuote, images?: Message['images']): Promise<void> {
     // Checked before joining the queue as well as after leaving it: a room that is
     // sealing must not be left with a steer that only fails once it reaches the front.
     this.assertAcceptsWork();
@@ -1826,7 +1871,7 @@ export class BrainstormRoom {
         // room was being switched: run the stale steer now would be a surprise.
         throw new TaskNotAcceptedError('这条消息因房间切换已被取消，请重新发送。');
       }
-      await this.sendUserMessage(text, markAcquired, quote);
+      await this.sendUserMessage(text, markAcquired, quote, images);
     } finally {
       // Never keep later steers waiting, even if this one was rejected before acquiring.
       markAcquired();
@@ -2515,7 +2560,8 @@ export class BrainstormRoom {
                   : {}),
               };
       let sessionState: 'fresh' | 'resumed' | 'unbound' = runtimeState.sessionId ? 'resumed' : 'fresh';
-      if (runtimeState.sessionId && !this.isSessionBindingValid(runtimeState, agent, effectivePermissionMode)) {
+      const revoked = runtimeState.binding && !this.memoryBindingValid(runtimeState.binding);
+      if (runtimeState.sessionId && (revoked || !this.isSessionBindingValid(runtimeState, agent, effectivePermissionMode))) {
         runtimeState = { sessionId: undefined, lastSeenSeq: 0 };
         sessionState = 'unbound';
         saveSlot(runtimeState);
@@ -2523,7 +2569,7 @@ export class BrainstormRoom {
           this.emit({
             type: 'notice',
             level: 'info',
-            text: `${agent.name} 的运行配置或权限已变化，已重置原生会话绑定并切换为完整上下文。`,
+            text: `${agent.name} 的运行配置、权限或已读记忆已变化，已重置原生会话绑定并切换为完整上下文。`,
           });
         }
       }
@@ -2598,6 +2644,13 @@ export class BrainstormRoom {
       let ttftMs: number | undefined;
       let promptSummary: TurnPromptSummary | undefined;
       const promptAttempts: TurnPromptSummary[] = [];
+      // Store the precise versions sent, even across attempts. Never label an old
+      // prompt with versions read from disk after the model has returned.
+      const delivered = new Map(runtimeState.binding?.memoryDelivery?.map(ref => [ref.id, ref]));
+      let sentGeneration = this.compactionGeneration;
+      let ambiguous = false;
+      const memoryBinding = () => ambiguous || delivered.size > 64 ? { memoryUncertain: true }
+        : delivered.size ? { memoryDelivery: [...delivered.values()] } : {};
       let lastStaticDecision: StaticDeliveryDecision | undefined;
       const adapterCaps = resolveAdapterCapabilities(adapter, agent.adapter);
       // Recorded on the turn as it happens: what the agent may have changed outside the timeline.
@@ -2642,6 +2695,17 @@ export class BrainstormRoom {
         const projectMemory = !isolated && !this.meta.disableProjectMemory ? loadProjectMemory(this.memoryCwd).content : '';
         const snapshot = opts.visibleMessagesSnapshot ?? this.timeline.snapshot();
         latestVisibleSeq = snapshot.lastSeq;
+        const activeCompaction = this.currentCompaction();
+        sentGeneration = this.compactionGeneration;
+        let memoryHits: ReturnType<typeof recallMemories> | undefined;
+        if (!isolated && this.isProjectMemoryEnabled() && !this.strictBlind) {
+          const seq = opts.replyToSeq;
+          const item = seq && snapshot.view.ordered
+            ? snapshot.messages[afterSeq(snapshot.messages, snapshot.view.end, seq - 1)] : undefined;
+          const query = item && item.seq === seq && item.role === 'user' ? item.content : '';
+          try { memoryHits = recallMemories(this.memoryCwd, this.executionRootId, query); }
+          catch { this.emit({ type: 'notice', level: 'warn', text: '结构化记忆读取失败，本轮未注入，请检查记忆日志。' }); }
+        }
         const requiredSeqs = [isolated ? undefined : opts.replyToSeq, opts.parentMessageSeq, ...reviewSeqs]
           .filter((seq): seq is number => seq !== undefined && !opts.inboxRelaySource?.seqs.includes(seq));
         const recallable = slotKind === 'primary' && snapshot.view.ordered && (scenario === 'free-pass' || scenario === 'summarize');
@@ -2686,7 +2750,9 @@ export class BrainstormRoom {
             permissionMode: effectivePermissionMode,
             ...(projectMemory ? { projectMemory } : {}),
             pinnedBrief: isolated ? undefined : this.meta.pinnedBrief,
-            ...((!isolated || opts.compacting === 'final') && this.activeCompaction ? { activeCompaction: this.activeCompaction } : {}),
+            memoryHits,
+            memoryChanged: !isolated && (revoked || (!!this.activeCompaction && !activeCompaction)),
+            ...((!isolated || opts.compacting === 'final') && activeCompaction ? { activeCompaction } : {}),
             scenario,
             taskInstruction: reviewSeqs.length
               ? [taskInstruction, '以下历史纸条投递结果不明，请先核对当前状态，避免重复执行已有副作用的操作：' +
@@ -2727,6 +2793,10 @@ export class BrainstormRoom {
           break;
         }
         promptAttempts.push(assembled.summary);
+        for (const { id, revision } of assembled.summary.memoryHits ?? []) {
+          if (delivered.has(id) && delivered.get(id)!.revision !== revision) ambiguous = true;
+          delivered.set(id, { id, revision });
+        }
         lastStaticDecision = assembled.staticDecision;
         promptSummary = {
           ...assembled.summary,
@@ -2737,11 +2807,15 @@ export class BrainstormRoom {
         };
 
         try {
+          const seqs = opts.inboxRelaySource?.seqs ?? (!hop && opts.replyToSeq ? [opts.replyToSeq] : []);
+          const images = isolated ? [] : turnImages(this.memoryCwd, snapshot, agent.id, seqs);
+          const usePaths = images.length && !isStatelessHttp && agent.adapter !== 'codex' && agent.adapter !== 'claude';
           timing.beginAttempt(Date.now());
           for await (const event of adapter.invoke({
             onSpawn: () => timing.spawned(Date.now()),
             agent,
-            prompt,
+            prompt: usePaths ? prompt + imageInstructions(images.map(image => image.path)) : prompt,
+            ...(images.length ? { images } : {}),
             ...(structuredPrompt ? { structuredPrompt } : {}),
             cwd: this.cwd,
             sessionId: runtimeState.sessionId,
@@ -2776,6 +2850,8 @@ export class BrainstormRoom {
                   binding: {
                     sessionId: discoveredSessionId,
                     ...this.buildSessionBindingMeta(agent, effectivePermissionMode),
+                    ...memoryBinding(),
+                    compactionGeneration: sentGeneration,
                   },
                   ...(baselineUsage && baselineSessionId === discoveredSessionId
                     ? { lastCumulativeSessionId: baselineSessionId, lastCumulativeUsage: baselineUsage }
@@ -2875,6 +2951,8 @@ export class BrainstormRoom {
         if (canSelfHeal) {
           const staleId = runtimeState.sessionId!;
           runtimeState = { sessionId: undefined, lastSeenSeq: 0 };
+          delivered.clear();
+          ambiguous = false;
           baselineSessionId = undefined;
           baselineUsage = undefined;
           sessionState = 'unbound';
@@ -3048,7 +3126,7 @@ export class BrainstormRoom {
           runtimeState.staticDelivery.sessionId === discoveredSessionId
             ? { ...runtimeState.staticDelivery, invalidated: true }
             : undefined;
-        if (!canKeepBaseline && !invalidatedStaticDelivery && !runtimeState.staticDelivery && !runtimeState.windowSample) {
+        if (!canKeepBaseline && !invalidatedStaticDelivery && !runtimeState.staticDelivery && !runtimeState.windowSample && !delivered.size) {
           return;
         }
         const { staticDelivery: _prevStatic, ...runtimeWithoutStatic } = runtimeState;
@@ -3062,6 +3140,8 @@ export class BrainstormRoom {
                 binding: {
                   sessionId: targetSessionId,
                   ...this.buildSessionBindingMeta(agent, effectivePermissionMode),
+                  ...memoryBinding(),
+                  compactionGeneration: sentGeneration,
                 },
               }
             : {}),
@@ -3148,6 +3228,8 @@ export class BrainstormRoom {
               binding: {
                 sessionId: discoveredSessionId,
                 ...this.buildSessionBindingMeta(agent, effectivePermissionMode),
+                ...memoryBinding(),
+                compactionGeneration: sentGeneration,
               },
             }
           : {}),
@@ -3490,7 +3572,7 @@ export class BrainstormRoom {
   }
 
   private recallSource(seq: number, coverage: ContextCoverage | undefined, snapshot: RoomSnapshot): Message | undefined {
-    if (!snapshot.view.ordered || !canRecall(coverage, seq) || seq <= (this.activeCompaction?.upToSeq ?? 0)) return;
+    if (!snapshot.view.ordered || !canRecall(coverage, seq) || seq <= (this.currentCompaction()?.upToSeq ?? 0)) return;
     const index = afterSeq(snapshot.messages, snapshot.view.end, seq - 1);
     if (index >= snapshot.view.end) return;
     const message = snapshot.messages[index]!;
@@ -3549,7 +3631,7 @@ export class BrainstormRoom {
    * Mode 1: Free-pass discussion with deterministic @mention routing and
    * line-start A2A pass-the-ball relays.
    */
-  async sendUserMessage(text: string, onAcquired?: () => void, quote?: MessageQuote): Promise<void> {
+  async sendUserMessage(text: string, onAcquired?: () => void, quote?: MessageQuote, images?: Message['images']): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) return;
 
@@ -3589,6 +3671,7 @@ export class BrainstormRoom {
           senderId: 'user',
           senderName: 'You',
           content: trimmed,
+          ...(images && { images }),
           targets: initialTargets.map((a) => a.id),
           ...(quote ? { meta: { quote } } : {}),
         }).seq;
@@ -3635,6 +3718,7 @@ export class BrainstormRoom {
 
   /** All capacity checks precede the first mutation, in the same JS tick. */
   acceptUserMessage(text: string, options: {
+    images?: readonly UploadedImage[];
     expectedAgentId?: string;
     expectedTurnId?: string;
     mode?: 'auto' | 'steer';
@@ -3685,14 +3769,16 @@ export class BrainstormRoom {
         throw new TaskNotAcceptedError(target.name + ' 的信箱已满或已关闭，本条消息未发送给任何成员。');
       }
     }
+    const images = options.images && saveImages(this.memoryCwd, options.images);
     const completion = this.executeAcceptedMessage(trimmed, enabled, resolvedTargets, busyTargets, idleTargets,
-      resolved.hasExplicitTargets, mode, options.priority ?? 'normal', options.quote);
+      resolved.hasExplicitTargets, mode, options.priority ?? 'normal', options.quote, images);
     return { inboxTargets: busyTargets.map(a => a.id), startedTargets: idleTargets.map(a => a.id), completion };
   }
 
   private async executeAcceptedMessage(
     trimmed: string, enabled: AgentConfig[], resolvedTargets: AgentConfig[], busyTargets: AgentConfig[],
     idleTargets: AgentConfig[], hasExplicitTargets: boolean, mode: 'auto' | 'steer', priority: InboxPriority, quote?: MessageQuote,
+    images?: Message['images'],
   ): Promise<{ mode: 'started' | 'concurrent' | 'inbox' | 'mixed' | 'steered'; inboxTargets: string[]; startedTargets: string[] }> {
     if (mode === 'steer') {
       const otherBusyNow = [...this.busyTurnByAgent.keys()].some(
@@ -3756,6 +3842,7 @@ export class BrainstormRoom {
                 senderId: 'user',
                 senderName: 'You',
                 content: trimmed,
+                ...(images && { images }),
                 targets: targetIds,
                 ...(asideAfterWait ? { phase: 'roundtable:aside' } : {}),
                 ...(quote || asideAfterWait
@@ -3777,13 +3864,13 @@ export class BrainstormRoom {
         }
       }
 
-      await this.steerUserMessage(trimmed, quote);
+      await this.steerUserMessage(trimmed, quote, images);
       return { mode: 'steered', inboxTargets: [], startedTargets: resolvedTargets.map((a) => a.id) };
     }
 
     // Normal idle room start
     if (this.activeWaves.size === 0 && busyTargets.length === 0) {
-      await this.sendUserMessage(trimmed, undefined, quote);
+      await this.sendUserMessage(trimmed, undefined, quote, images);
       return { mode: 'started', inboxTargets: [], startedTargets: idleTargets.map((a) => a.id) };
     }
 
@@ -3808,6 +3895,7 @@ export class BrainstormRoom {
       senderId: 'user',
       senderName: 'You',
       content: trimmed,
+      ...(images && { images }),
       targets: resolvedTargets.map((a) => a.id),
       ...(isRoundtableAside ? { phase: 'roundtable:aside' } : {}),
       ...(Object.keys(userMsgMeta).length > 0 ? { meta: userMsgMeta } : {}),
@@ -3823,7 +3911,9 @@ export class BrainstormRoom {
           seq: userMsg.seq,
           fromId: 'user',
           fromName: 'You',
-          content: inboxContent,
+          content: images && target.adapter !== 'openai-api' && target.adapter !== 'anthropic-api'
+            ? inboxContent + imageInstructions(images.map(image => imagePath(this.memoryCwd, image)))
+            : inboxContent,
           priority,
         })
       ) {
@@ -4719,7 +4809,9 @@ export class BrainstormRoom {
         // Register the exclusive wave before notices or a synchronous adapter can re-enter the room.
         await Promise.resolve();
         if (wave.signal.aborted) return null;
-        const previous = this.activeCompaction;
+        const generation = this.memoryGeneration();
+        if (generation === 'unavailable') throw new TaskNotAcceptedError('记忆日志不可用，未修改压缩边界。');
+        const previous = this.currentCompaction();
         const start = previous?.upToSeq ?? 0;
         const snapshot = this.timeline.snapshot();
         if (!snapshot.view.ordered) throw new TaskNotAcceptedError('消息序号异常，无法验证压缩范围。');
@@ -4789,16 +4881,17 @@ export class BrainstormRoom {
         if (output.content.trim().length > Math.min(1200, Math.floor(budget / 3))) {
           throw new TaskNotAcceptedError('最终摘要超出预留长度，已保留原边界。');
         }
-        if (wave.signal.aborted || previous !== this.activeCompaction || identity() !== initialIdentity ||
+        if (wave.signal.aborted || generation !== this.memoryGeneration() || previous !== this.currentCompaction() || identity() !== initialIdentity ||
             planCompaction(this.messages.slice(first, stop)).digest !== plan.digest) {
           throw new TaskNotAcceptedError('压缩期间来源或权限发生变化，已保留原会话。');
         }
         const committed = { ...output, seq: this.nextSeq };
         const compaction: SessionCompaction = {
           id: randomUUID(), upToSeq: end, createdAt: Date.now(), summary: committed.content.trim(),
-          coveredMessageCount, sourceAgentId: target.id,
+          coveredMessageCount, sourceAgentId: target.id, memoryGeneration: generation,
           coverage: {
             version: 2, committedSeq: committed.seq, previousId: previous?.id,
+            ...(!previous && this.activeCompaction ? { restart: true as const } : {}),
             exclusions: plan.exclusions, digest: plan.digest, layout: batchLayout(batchChars, parts),
           },
         };
@@ -4810,6 +4903,18 @@ export class BrainstormRoom {
         this.asideSessions.clear();
         this.timeline.append(committed);
         this.nextSeq++;
+        this.captureCandidate(() => {
+          // Confine extraction to the consensus section. Later headings include
+          // rejected options, file names and open tasks.
+          const section = committed.content.split(/^## 已定结论与共识[ \t]*\r?$/m)[1]?.split(/^## /m)[0];
+          if (!section) return;
+          const { consensus } = extractDecisionLedger('## 共识\n' + section);
+          let added = 0;
+          for (const content of consensus.slice(0, 3)) {
+            if (this.proposeMemory(committed, { type: 'decision', content })) added++;
+          }
+          return added;
+        });
         this.emit({ type: 'message', message: committed });
 
         const endTag = String(compaction.upToSeq).padStart(3, '0');

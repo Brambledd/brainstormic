@@ -1,6 +1,7 @@
 import { el, getRoomAgents, scopeKey, state, toast } from './state.js';
 import { prepareDirectedQuote, quoteInRoom, setComposerMode, setComposerQuote } from './composer.js';
 import { availableRooms, mailTargets, openMail } from './room-mail.js';
+import { editEntry } from './memory.js';
 
 const picker = document.getElementById('pass-picker');
 const filter = picker.querySelector('input');
@@ -86,6 +87,17 @@ function renderPicker() {
       deliver(source, item);
     };
     list.append(button);
+  }
+  if (source.quote && !state.strictBlind && !source.msg.meta?.quote?.origin &&
+      !source.msg.meta?.compactionOutput && source.msg.phase !== 'roundtable:aside' &&
+      '收藏为记忆'.includes(filter.value.trim())) {
+    const save = document.createElement('button');
+    save.textContent = '收藏为记忆';
+    save.onclick = () => {
+      picker.close();
+      if (source.valid()) editEntry('create', undefined, source.msg, source.selected);
+    };
+    list.append(save);
   }
   if (!list.children.length) list.textContent = '没有可用的接收对象';
 }

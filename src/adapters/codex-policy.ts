@@ -58,6 +58,7 @@ export function buildCodexInvocationArgs(
     args.push(...req.agent.extraArgs);
   }
 
+  for (const image of req.images ?? []) args.push('--image=' + image.path);
   // Always read the prompt cleanly from stdin
   args.push('-');
   return args;

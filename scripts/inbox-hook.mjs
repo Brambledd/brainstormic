@@ -5,11 +5,6 @@ import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 
 const inboxFile = process.env.BRAINSTORMIC_INBOX_FILE;
 const dialect = (process.env.BRAINSTORMIC_HOOK_DIALECT || '').trim().toLowerCase();
 
-if (!inboxFile || !dialect) {
-  process.stdout.write('{}');
-  process.exit(0);
-}
-
 function readStdinSync(timeoutMs = 150) {
   return new Promise((resolve) => {
     if (process.stdin.isTTY) {
@@ -96,7 +91,7 @@ function buildDialectResponse(dialectName, eventName, noticeText, isUrgentBlock)
     return {};
   }
 
-  if (dialectName === 'codex' || dialectName === 'claude') {
+  if (dialectName === 'codex' || dialectName === 'claude' || dialectName === 'dsh') {
     if (eventName === 'PreToolUse' && isUrgentBlock) {
       return {
         hookSpecificOutput: {
@@ -140,22 +135,23 @@ async function main() {
     (typeof payload.hook_event_name === 'string' && payload.hook_event_name) ||
     '';
 
+  const delivery = claimInbox(eventName);
+  process.stdout.write(JSON.stringify(delivery?.output ?? {}), err => {
+    if (!err) delivery?.ack();
+  });
+}
+
+export function claimInbox(eventName) {
   const inbox = readInbox(inboxFile);
-  if (!inbox) {
-    process.stdout.write('{}');
-    return;
-  }
+  if (!inbox) return;
 
   const pending = inbox.items.filter((it) => it && it.status === 'pending');
-  if (pending.length === 0) {
-    process.stdout.write('{}');
-    return;
-  }
+  if (!pending.length) return;
 
   const urgent = eventName === 'PreToolUse';
   const candidates = urgent ? pending.filter(it => it.priority === 'urgent') : pending;
   const response = items => buildDialectResponse(dialect, eventName, formatInboxNotice(items, urgent), urgent);
-  if (!candidates.length || !Object.keys(response(candidates)).length) return process.stdout.write('{}');
+  if (!candidates.length || !Object.keys(response(candidates)).length) return;
 
   const dir = inboxFile + '.mail';
   const managed = inbox.format === 'maildir';
@@ -169,12 +165,12 @@ async function main() {
           writeFileSync(join(dir, 'stop-' + slot), '', {flag: 'wx'});
           break;
         } catch (err) {
-          if (err.code !== 'EEXIST') return process.stdout.write('{}');
+          if (err.code !== 'EEXIST') return;
         }
       }
-      if (slot === limit) return process.stdout.write('{}');
+      if (slot === limit) return;
     } else {
-      if ((inbox.stopCount || 0) >= limit) return process.stdout.write('{}');
+      if ((inbox.stopCount || 0) >= limit) return;
       inbox.stopCount = (inbox.stopCount || 0) + 1;
     }
   }
@@ -193,11 +189,10 @@ async function main() {
       return true;
     } catch { return false; }
   }) : candidates;
-  if (!claimed.length) return process.stdout.write('{}');
+  if (!claimed.length) return;
 
-  // The callback only establishes stdout emission, never model consumption.
-  process.stdout.write(JSON.stringify(response(claimed)), err => {
-    if (err) return;
+  // The caller acknowledges emission to the host, never model consumption.
+  function ack() {
     for (const item of claimed) {
       if (managed) {
         const path = join(dir, item.id);
@@ -210,9 +205,11 @@ async function main() {
     }
     // Existing hosts may still have an in-flight legacy single-file inbox.
     if (!managed) writeInboxAtomic(inboxFile, inbox);
-  });
+  }
+  return { output: response(claimed), ack };
 }
 
-main().catch(() => {
-  process.stdout.write('{}');
-});
+if (process.env.BRAINSTORMIC_HOOK_DIALECT !== 'dsh') {
+  if (!inboxFile || !dialect) process.stdout.write('{}');
+  else main().catch(() => process.stdout.write('{}'));
+}

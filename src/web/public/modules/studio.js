@@ -1,5 +1,4 @@
 import {
-  API_QUICK_PRESETS,
   apiFetch,
   EFFORT_LABELS,
   el,
@@ -97,28 +96,6 @@ function syncModelOptionsDatalist(adapterKind) {
   }
 }
 
-function renderApiPresetsBar() {
-  el.apiPresetsBar.innerHTML = '<span style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted)">快捷填入:</span>';
-  for (const p of API_QUICK_PRESETS) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'api-preset-chip';
-    btn.textContent = p.label;
-    btn.addEventListener('click', () => {
-      el.fAdapter.value = p.adapter;
-      el.fBaseUrl.value = p.baseUrl;
-      if (!state.studioEditingId) {
-        el.fModel.value = p.model;
-        if (!el.fName.value.trim() || el.fName.value === 'OpenAI') {
-          el.fName.value = p.label.replace(/\s+本地$/, '');
-        }
-      }
-      syncFormAdapterSections();
-    });
-    el.apiPresetsBar.appendChild(btn);
-  }
-}
-
 function isHookConfiguredForEdit(agentId, adapterKind) {
   if (!agentId) return false;
   const doctor = state.doctorById.get(agentId);
@@ -135,12 +112,14 @@ function isHookConfiguredForEdit(agentId, adapterKind) {
 
 function syncHookSetupBox(adapterKind) {
   if (!el.fHookBox) return;
-  if (adapterKind === 'claude') {
+  if (adapterKind === 'claude' || adapterKind === 'dsh') {
     el.fHookBox.classList.remove('hidden');
     el.fInstallHooksWrap?.classList.add('hidden');
     if (el.fInstallHooks) el.fInstallHooks.checked = false;
     if (el.fHookNote) {
-      el.fHookNote.textContent = 'Claude Code 会在每次对话时自动动态注入临时 Hook，无需额外配置。';
+      el.fHookNote.textContent = adapterKind === 'dsh'
+        ? 'DSH 自动加载步间信箱，支持普通和紧急纸条。'
+        : 'Claude Code 会在每次对话时自动动态注入临时 Hook，无需额外配置。';
     }
     return;
   }
@@ -180,12 +159,22 @@ function syncHookSetupBox(adapterKind) {
   }
 }
 
-function syncFormAdapterSections() {
-  const adapterKind = el.fAdapter.value;
+function syncFormAdapterSections(adapterKind = el.fAdapter.value) {
   const api = isApiAdapter(adapterKind);
   el.secCli.classList.toggle('hidden', api);
-  el.secApi.classList.toggle('hidden', !api);
-  if (api) renderApiPresetsBar();
+  const dsh = adapterKind === 'dsh';
+  const managed = dsh || adapterKind === 'claude';
+  el.secApi.classList.toggle('hidden', !api && !managed);
+  el.fExtraArgs.closest('label').classList.toggle('hidden', dsh);
+  const hint = document.getElementById('cli-provider-hint');
+  hint.classList.toggle('hidden', !managed);
+  hint.textContent = dsh
+    ? '地址留空使用 DeepSeek，默认读取 DEEPSEEK_API_KEY。其他模型请填 OpenAI 兼容地址（含 /v1）和对应型号。'
+    : '留空沿用本机 Claude Code。自定义服务请填写 Anthropic 兼容地址、模型和独立密钥。';
+  el.fBaseUrl.placeholder = dsh ? '可选，例如 http://127.0.0.1:11434/v1'
+    : managed ? '可选，例如 https://api.deepseek.com/anthropic' : 'https://api.deepseek.com/v1';
+  el.fApiKey.placeholder = dsh ? '官方服务默认读取 DEEPSEEK_API_KEY' : '支持 env:变量名';
+  el.btnTestNode.textContent = managed ? '检查 CLI 配置' : '测试连通';
   syncModelOptionsDatalist(adapterKind);
   renderEffortBar(adapterKind);
   syncHookSetupBox(adapterKind);
@@ -242,17 +231,11 @@ function renderTemplateGallery() {
   el.studioForm.classList.add('hidden');
   renderStudioNodeList();
 
-  document.querySelectorAll('[data-gal-tab]').forEach((tab) => {
-    const selected = tab.dataset.galTab === state.studioTab;
-    tab.classList.toggle('active', selected);
-    tab.setAttribute('aria-pressed', String(selected));
-  });
-
-  const list = (state.providersCatalog || []).filter((p) => p.category === state.studioTab);
+  const list = state.providersCatalog;
   el.templateGrid.innerHTML = '';
 
   if (list.length === 0) {
-    el.templateGrid.innerHTML = '<div class="session-empty">正在探测本机可用 CLI 与 API 模板...</div>';
+    el.templateGrid.innerHTML = '<div class="session-empty">正在探测本机 CLI…</div>';
     return;
   }
 
@@ -309,7 +292,6 @@ function openStudioFormFromTemplate(tpl) {
   el.fExtraArgs.placeholder = tpl.extraArgsHint || '附加命令行参数（可选）';
   el.fBaseUrl.value = tpl.defaultBaseUrl || '';
   el.fApiKey.value = '';
-  el.fApiKey.placeholder = tpl.apiKeyEnvHint ? `sk-... 或 ${tpl.apiKeyEnvHint}` : '本地 Ollama 可留空';
   el.fApiKey.type = 'password';
   el.btnToggleSecret.textContent = '显示';
   el.fRole.value = tpl.suggestedRole || '';
@@ -341,7 +323,9 @@ function openStudioEditorForAgent(agent) {
   el.studioGallery.classList.add('hidden');
   el.studioForm.classList.remove('hidden');
   el.btnBackGallery.classList.add('hidden');
-  el.btnCloneNode.classList.remove('hidden');
+  const api = isApiAdapter(agent.adapter);
+  el.btnCloneNode.classList.toggle('hidden', api);
+  document.getElementById('clone-hint').hidden = api;
   el.btnDeleteNode.classList.remove('hidden');
   el.lockedIdentity.classList.remove('hidden');
   el.providerModelFields.classList.add('hidden');
@@ -350,7 +334,6 @@ function openStudioEditorForAgent(agent) {
   el.btnSaveNode.textContent = '保存更改';
   el.formBannerTitle.textContent = `编辑智能体 · ${agent.name}`;
 
-  const api = isApiAdapter(agent.adapter);
   el.fName.value = agent.name || '';
   el.fAliases.value = (agent.aliases || []).join(' ');
   el.fAdapter.value = agent.adapter;
@@ -365,15 +348,15 @@ function openStudioEditorForAgent(agent) {
   el.fEnabled.checked = agent.enabled !== false;
 
   renderColorSwatches();
-  syncFormAdapterSections();
+  syncFormAdapterSections(agent.adapter);
   renderStudioNodeList();
-  // A role edit must not resubmit CLI flags, masked secrets or the model binding.
-  originalFields = collectStudioPayload();
+  // Existing HTTP members have no option in the CLI picker. Keep their binding for edits and probes.
+  originalFields = collectStudioPayload(agent.adapter);
 }
 
-function collectStudioPayload() {
-  const adapter = el.fAdapter.value;
+function collectStudioPayload(adapter = state.studioEditingId ? originalFields?.adapter : el.fAdapter.value) {
   const api = isApiAdapter(adapter);
+  const connection = api || adapter === 'dsh' || adapter === 'claude';
   return {
     name: el.fName.value.trim(),
     aliases: el.fAliases.value.trim(),
@@ -382,9 +365,9 @@ function collectStudioPayload() {
     reasoningEffort: state.studioEffort,
     color: state.studioColor,
     command: api ? '' : el.fCommand.value.trim(),
-    extraArgs: api ? '' : el.fExtraArgs.value.trim(),
-    apiBaseUrl: api ? el.fBaseUrl.value.trim() : '',
-    apiKey: api ? el.fApiKey.value.trim() : '',
+    extraArgs: api || adapter === 'dsh' ? '' : el.fExtraArgs.value.trim(),
+    apiBaseUrl: connection ? el.fBaseUrl.value.trim() : '',
+    apiKey: connection ? el.fApiKey.value.trim() : '',
     role: el.fRole.value.trim(),
     enabled: el.fEnabled.checked,
   };
@@ -422,7 +405,7 @@ export async function openNodeStudio(editAgentId = null) {
 
   try {
     const data = await apiFetch('/api/providers');
-    state.providersCatalog = data.providers || [];
+    state.providersCatalog = (data.providers || []).filter(t => t.category === 'cli');
     if (state.studioView === 'gallery') {
       renderTemplateGallery();
     }
@@ -485,14 +468,16 @@ export function bindStudioEvents() {
     });
   }
 
-  document.querySelectorAll('[data-gal-tab]').forEach((tab) => {
-    tab.addEventListener('click', () => {
-      state.studioTab = tab.getAttribute('data-gal-tab') || 'cli';
-      renderTemplateGallery();
-    });
+  el.fAdapter?.addEventListener('change', () => {
+    const template = state.providersCatalog.find(t => t.adapter === el.fAdapter.value);
+    el.fCommand.value = template?.defaultCommand || '';
+    el.fExtraArgs.value = '';
+    el.fApiKey.value = '';
+    el.fBaseUrl.value = '';
+    el.fModel.value = template?.defaultModel || '';
+    state.studioEffort = 'auto';
+    syncFormAdapterSections();
   });
-
-  el.fAdapter?.addEventListener('change', syncFormAdapterSections);
 
   el.btnToggleSecret?.addEventListener('click', () => {
     const isPwd = el.fApiKey.type === 'password';
@@ -540,6 +525,11 @@ export function bindStudioEvents() {
         const changes = Object.fromEntries(
           Object.entries(payload).filter(([key, value]) => value !== originalFields[key]),
         );
+        if (changes.apiBaseUrl !== undefined && payload.apiKey.startsWith('env:') &&
+            (payload.adapter === 'dsh' || payload.adapter === 'claude')) {
+          if (!window.confirm('确认在新服务地址使用这个环境变量中的 API Key？')) return;
+          changes.apiKey = payload.apiKey;
+        }
         if (!Object.keys(changes).length && !wantInstallHooks) return closeNodeStudio();
         const updated = await apiFetch(`/api/agents/${encodeURIComponent(state.studioEditingId)}`, {
           method: 'PATCH',
@@ -579,9 +569,10 @@ export function bindStudioEvents() {
   });
 
   el.btnCloneNode?.addEventListener('click', () => {
-    if (!state.studioEditingId) return;
+    if (!state.studioEditingId || !originalFields || isApiAdapter(originalFields.adapter)) return;
     if (!canLeaveStudioForm()) return;
     const srcName = el.fName.value.trim();
+    if (el.fApiKey.value.includes('••••')) el.fApiKey.value = '';
     state.studioEditingId = null;
     state.studioColor = pickNextAvailableColor(state.studioColor, state.config?.agents || [], null);
     el.lockedIdentity.classList.add('hidden');
@@ -592,6 +583,7 @@ export function bindStudioEvents() {
     el.formBannerTitle.textContent = `克隆为新智能体 · ${srcName}`;
     el.btnCloneNode.classList.add('hidden');
     el.btnDeleteNode.classList.add('hidden');
+    el.btnBackGallery.classList.remove('hidden');
     renderColorSwatches();
     syncFormAdapterSections();
     el.fName.focus();

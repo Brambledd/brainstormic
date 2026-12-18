@@ -1,4 +1,5 @@
 import { prepareDirectedQuote } from './composer.js';
+import { renderMessageImages } from './images.js';
 import { decorateDiscussionCard, syncDiscussion } from './discussion.js';
 import { bindMessageTools, registerMessageTools, resetMessageTools } from './message-tools.js';
 import { renderMarkdown } from '../markdown.js';
@@ -317,12 +318,12 @@ export function renderEmptyState() {
     el.timeline.innerHTML = `
       <div class="empty-brief">
         <h1 class="brief-title">当前讨论室暂无智能体</h1>
-        <p class="brief-desc">${needsSetup ? '接入一个模型就能开始。可使用已登录的本地 CLI，也可以填写模型 API。' : '从全局智能体库勾选至少 1 位成员即可开始讨论'}</p>
+        <p class="brief-desc">${needsSetup ? '添加一个本地 CLI 智能体即可开始讨论。' : '从全局智能体库勾选至少 1 位成员即可开始讨论'}</p>
         <div class="starter-grid">
           ${needsSetup ? `<button type="button" class="starter-card" data-starter="connect">
             ${modeArt('rt')}
             <span class="starter-label">添加智能体</span>
-            <span class="starter-sample">连接本地 CLI 或模型 API</span>
+            <span class="starter-sample">选择本机已安装的命令行工具</span>
           </button>` : ''}
           ${agents.length ? `<button type="button" class="starter-card" data-starter="pick-members">
             ${modeArt('pass')}
@@ -795,6 +796,11 @@ export function appendMessageCard(msg, scroll = true) {
       details.push('原生窗口占用未知');
     }
     if (summary.handoff) telemParts.push(summary.handoff === 'manual' ? '手动交接' : '自动交接');
+    if (summary.memoryHits?.length) {
+      telemParts.push('记忆 ' + summary.memoryHits.length + ' 条');
+      details.push('本轮注入记忆 ' + summary.memoryHits.map(hit =>
+        hit.id.slice(0, 8) + ' v' + hit.revision + ' · ' + hit.match).join('，'));
+    }
     if (Number.isSafeInteger(summary.recalledMessages) && summary.recalledMessages > 0) {
       details.push(`本轮补读 ${summary.recalledMessages} 条历史记录`);
     }
@@ -913,6 +919,7 @@ export function appendMessageCard(msg, scroll = true) {
     button.addEventListener('click', () => hooks.openWorkflowRun(msg.meta.runId, msg.meta.approvalNode));
     card.append(button);
   }
+  renderMessageImages(card, msg);
   if (msg.role !== 'system') renderReceipts(card);
   if (msg.role === 'agent') registerFileReferences(card, msg.id);
   const collapseBtn = card.querySelector('.msg-collapse-btn');

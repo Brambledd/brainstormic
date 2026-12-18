@@ -101,14 +101,16 @@ export class TurnInboxManager {
     let hookSupported = false;
     let hookStatus: CodexHookStatus | undefined;
 
-    const dialect = adapter === 'claude' || adapter === 'agy' || adapter === 'codex' ? adapter : undefined;
+    const dialect = adapter === 'dsh' || adapter === 'claude' || adapter === 'agy' || adapter === 'codex' ? adapter : undefined;
 
     try {
       mkdirSync(inboxDir, { recursive: true });
       const initial: InboxFilePayload = { format: 'maildir', turnId, agentId, agentName, items: [] };
       writeFileSync(filePath, JSON.stringify(initial, null, 2), 'utf-8');
 
-      if (adapter === 'claude' && existsSync(this.hookScriptPath)) {
+      if (adapter === 'dsh') {
+        hookSupported = existsSync(join(dirname(this.hookScriptPath), 'dsh-inbox.mjs')) && existsSync(this.hookScriptPath);
+      } else if (adapter === 'claude' && existsSync(this.hookScriptPath)) {
         claudeSettingsPath = join(this.runtimeDir, `claude-hooks-${turnId}.json`);
         writeFileSync(claudeSettingsPath, buildClaudeHookSettingsJson(this.hookScriptPath), 'utf-8');
         hookSupported = true;

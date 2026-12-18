@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { validateCliProvider } from '../adapters/cli-provider.js';
 import { existsSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import { join } from 'node:path';
@@ -1502,7 +1503,7 @@ export class WorkspaceHub {
   // ── Global Shared Agent Library ────────────────────────────────────────────
   async getProvidersWithStatus(runtime: WorkspaceRuntime, cwdOverride?: string) {
     const cliStatus = new Map<string, Awaited<ReturnType<AgentAdapter['checkAvailable']>>>();
-    const cliKinds: AdapterKind[] = ['claude', 'codex', 'gemini', 'agy'];
+    const cliKinds: AdapterKind[] = ['claude', 'codex', 'gemini', 'agy', 'dsh'];
     const targetCwd = cwdOverride ?? runtime.cwd;
     await Promise.all(
       cliKinds.map(async (kind) => {
@@ -1567,6 +1568,7 @@ export class WorkspaceHub {
       ...(typeof raw.color === 'string' && /^#[0-9a-f]{3,8}$/i.test(raw.color.trim()) ? { color: raw.color.trim() } : {}),
     };
 
+    validateCliProvider(agent);
     this.sharedAgents.push(agent);
     if (raw.addToCurrentRoom === true && agent.enabled !== false && targetRoom) {
       targetRoom.addRoomMember(agent.id);
@@ -1588,6 +1590,17 @@ export class WorkspaceHub {
     const agent = this.sharedAgents.find((a) => a.id === id);
     if (!agent) return null;
 
+    // Validate the whole connection before mutating the shared member. Never forward an
+    // existing member's secret to a different endpoint without explicit re-entry.
+    if (agent.adapter === 'dsh' || agent.adapter === 'claude') {
+      const apiBaseUrl = typeof raw.apiBaseUrl === 'string' ? raw.apiBaseUrl.trim() || undefined : agent.apiBaseUrl;
+      const newKey = typeof raw.apiKey === 'string' && !raw.apiKey.includes('••••') ? raw.apiKey.trim() : undefined;
+      if (apiBaseUrl !== agent.apiBaseUrl && agent.apiKey && newKey === undefined) {
+        throw new Error('更改 API 地址时请重新填写或清空 API Key。');
+      }
+      validateCliProvider({ ...agent, apiBaseUrl, apiKey: newKey ?? agent.apiKey,
+        extraArgs: raw.extraArgs === undefined ? agent.extraArgs : helpers.normalizeExtraArgs(raw.extraArgs) });
+    }
     if (typeof raw.name === 'string' && raw.name.trim()) agent.name = raw.name.trim();
     if (typeof raw.avatar === 'string') {
       agent.avatar = raw.avatar.trim() ? raw.avatar.trim().slice(0, 8) : undefined;
@@ -1673,17 +1686,21 @@ export class WorkspaceHub {
     const adapter = this.adapters.get(adapterKind);
     if (!adapter) return { ok: false, error: `未注册适配器：${adapterKind}` };
 
+    const existing = this.sharedAgents.find(a => a.id === raw.existingId && a.adapter === adapterKind);
+    const apiBaseUrl = typeof raw.apiBaseUrl === 'string' ? raw.apiBaseUrl.trim() || undefined : existing?.apiBaseUrl;
     let apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : undefined;
-    if (typeof raw.existingId === 'string' && (!apiKey || apiKey.includes('••••'))) {
-      const existing = this.sharedAgents.find((a) => a.id === raw.existingId);
-      if (existing?.apiKey) apiKey = existing.apiKey;
+    if (apiKey === undefined || apiKey.includes('••••')) {
+      if (existing?.apiKey && existing.apiBaseUrl !== apiBaseUrl) {
+        return { ok: false, error: '更改地址后请重新填写 API Key。' };
+      }
+      apiKey = existing?.apiKey;
     }
 
     const draft: Partial<AgentConfig> = {
       adapter: adapterKind,
       command: typeof raw.command === 'string' && raw.command.trim() ? raw.command.trim() : undefined,
       model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : undefined,
-      apiBaseUrl: typeof raw.apiBaseUrl === 'string' && raw.apiBaseUrl.trim() ? raw.apiBaseUrl.trim() : undefined,
+      apiBaseUrl,
       apiKey,
     };
 

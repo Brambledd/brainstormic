@@ -1,5 +1,6 @@
 export * from './process.js';
 export * from './claude.js';
+export * from './dsh.js';
 export * from './codex.js';
 export * from './gemini.js';
 export * from './agy.js';

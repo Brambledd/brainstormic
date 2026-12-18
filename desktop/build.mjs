@@ -21,6 +21,7 @@ execFileSync(process.execPath, [
 writeFileSync(join(backend, 'package.json'), '{"type":"module"}\n');
 cpSync(join(root, 'src/web/public'), join(backend, 'dist/web/public'), { recursive: true });
 cpSync(join(root, 'scripts/inbox-hook.mjs'), join(backend, 'scripts/inbox-hook.mjs'));
+cpSync(join(root, 'scripts/dsh-inbox.mjs'), join(backend, 'scripts/dsh-inbox.mjs'));
 cpSync(join(desktop, 'backend.mjs'), join(backend, 'backend.mjs'));
 cpSync(join(desktop, 'node_modules/node-win-x64/bin/node.exe'), join(backend, 'runtime/node.exe'));
 cpSync(join(desktop, 'LICENSE.node.txt'), join(backend, 'runtime/LICENSE.txt'));

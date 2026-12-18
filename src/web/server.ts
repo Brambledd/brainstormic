@@ -6,8 +6,10 @@ import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeAgentForClient } from '../core/config.js';
 import { resolveQuote } from './message-reference.js';
-import { loadProjectMemory, saveProjectMemory } from '../core/memory.js';
+import { MemoryError, changeMemory, evidence, readEvidence, readMemories, withMemoryLock, type MemoryInput } from '../core/memory-store.js';
+import { getProjectMemoryPath, loadProjectMemory, saveProjectMemory } from '../core/memory.js';
 import { TaskNotAcceptedError } from '../core/room.js';
+import { ImageInputError, parseImages, readImage } from '../core/images.js';
 import { SessionStore } from '../core/store.js';
 import { WorkflowLibrary, WorkflowError, previewBranches } from '../core/workflow.js';
 import { workflowOutline } from '../core/workflow-outline.js';
@@ -107,7 +109,7 @@ export function resolveStaticFile(publicDir: string, pathname: string): string |
   }
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(req: IncomingMessage, maxBytes = 1_048_576): Promise<Record<string, unknown>> {
   // Browsers can submit `text/plain` and form bodies cross-site without a CORS preflight,
   // so a request that declares any non-JSON content type is refused outright.
   const contentType = req.headers['content-type'];
@@ -116,11 +118,10 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   }
   const chunks: Buffer[] = [];
   let total = 0;
-  const MAX_BYTES = 1_048_576; // 1 MB
   for await (const chunk of req) {
     const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
     total += buf.length;
-    if (total > MAX_BYTES) {
+    if (total > maxBytes) {
       throw new RequestError(413, 'Request payload too large');
     }
     chunks.push(buf);
@@ -158,6 +159,7 @@ function normalizeEffort(raw: unknown): ReasoningEffort | undefined {
 
 const VALID_ADAPTER_KINDS = new Set<AdapterKind>([
   'claude',
+  'dsh',
   'codex',
   'gemini',
   'agy',
@@ -775,9 +777,47 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         return;
       }
 
+      if (pathname === '/api/memory/entries' && (method === 'GET' || method === 'POST')) {
+        const root = room.getExecutionRootId();
+        if (room.strictBlind) throw new RequestError(409, '严格盲发期间暂停记忆管理');
+        if (method === 'POST') {
+          const body = await readBody(true);
+          if (body.workspaceId !== runtime.id || body.root !== root || body.sessionId !== room.sessionId ||
+              room.strictBlind || body.action === 'propose') throw new RequestError(409, '讨论室或工作区已变化');
+          const msg = typeof body.messageId === 'string' ? room.getMessages().find(m => m.id === body.messageId) : undefined;
+          if (body.messageId !== undefined && (!msg || !['user','agent'].includes(msg.role) ||
+              msg.meta?.status || (msg.meta?.quote as { origin?: unknown } | undefined)?.origin || msg.phase === 'roundtable:aside' ||
+              msg.meta?.compactionOutput || body.action !== 'create')) throw new RequestError(409, '消息不可用');
+          const changed = changeMemory(runtime.cwd, root, body as unknown as MemoryInput,
+            msg ? evidence(room.sessionId, msg) : undefined);
+          if (changed) hub.broadcastStateSync(runtime);
+          sendJson(res, 200, { changed });
+          return;
+        }
+        const store = readMemories(runtime.cwd);
+        const id = parsedUrl.searchParams.get('source');
+        if (id) {
+          const item = store.entries.get(id);
+          const record = item?.root === root && item.source && readEvidence(runtime.cwd, { ...item.source }, true);
+          if (!record) throw new RequestError(409, '来源已删除或变更');
+          sendJson(res, 200, { text: record.content, author: record.senderName });
+          return;
+        }
+        const q = parsedUrl.searchParams.get('q')?.toLowerCase().trim();
+        const offset = Math.max(0, Number(parsedUrl.searchParams.get('offset')) || 0);
+        const entries = store.list(root).filter(e => e.status !== 'rejected' &&
+          (!q || [e.id,e.content,e.reason,...e.topics,...e.files].join(' ').toLowerCase().includes(q)));
+        entries.sort((a,b) => Number(b.status === 'candidate') - Number(a.status === 'candidate') ||
+          b.updatedAt - a.updatedAt);
+        sendJson(res, 200, { entries: entries.slice(offset, offset + 30).map(e => ({
+          ...e, stale: !!e.source && e.status === 'active' && !readEvidence(runtime.cwd, e.source),
+        })), total: entries.length, root });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/memory') {
         sendJson(res, 200, {
-          memory: loadProjectMemory(runtime.cwd),
+          memory: loadProjectMemory(runtime.cwd, parsedUrl.searchParams.has('full') ? { fresh: true, full: true } : {}),
           enabled: room.isProjectMemoryEnabled(),
         });
         return;
@@ -789,16 +829,17 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 400, { error: 'content 必须是字符串' });
           return;
         }
-        // Browser editors must prove both ownership and the version they began editing.
-        // Keep the view-less HTTP API compatible with existing local clients.
-        if (view || body.baseContent !== undefined || body.workspaceId !== undefined) {
-          if (body.workspaceId !== runtime.id) throw new RequestError(409, '项目已切换，请回到原项目保存记忆。');
-          const current = loadProjectMemory(runtime.cwd, { fresh: true });
-          if (current.truncated || current.content !== body.baseContent || (current.updatedAt ?? null) !== body.baseUpdatedAt) {
-            throw new RequestError(409, '项目记忆已变化，草稿已保留。请核对最新内容后再编辑。', 'MEMORY_CHANGED');
+        const content = body.content;
+        const memory = withMemoryLock(getProjectMemoryPath(runtime.cwd), () => {
+          if (view || body.baseContent !== undefined || body.workspaceId !== undefined || body.baseRevision !== undefined) {
+            if (body.workspaceId !== runtime.id) throw new RequestError(409, '项目已切换，请回到原项目保存记忆。');
+            const current = loadProjectMemory(runtime.cwd, { fresh: true });
+            const changed = body.baseRevision !== undefined ? body.baseRevision !== (current.revision ?? null)
+              : current.truncated || current.content !== body.baseContent || (current.updatedAt ?? null) !== body.baseUpdatedAt;
+            if (changed) throw new RequestError(409, '项目记忆已变化，草稿已保留。请核对最新内容后再编辑。', 'MEMORY_CHANGED');
           }
-        }
-        const memory = saveProjectMemory(runtime.cwd, body.content);
+          return saveProjectMemory(runtime.cwd, content);
+        });
         hub.broadcastStateSync(runtime);
         sendJson(res, 200, { memory, enabled: room.isProjectMemoryEnabled() });
         return;
@@ -862,9 +903,33 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         return;
       }
 
-      if (method === 'POST' && pathname === '/api/message') {
-        const body = await readBody(true);
-        const text = typeof body.text === 'string' ? body.text.trim() : '';
+      const imageRoute = /^\/api\/images\/([a-f0-9-]+)\/([0-3])$/.exec(pathname);
+      if (method === 'GET' && imageRoute) {
+        checkRoom();
+        const message = room.getMessages().find(m => m.id === imageRoute[1] && m.role === 'user');
+        const image = message?.images?.[Number(imageRoute[2])];
+        if (!image) throw new RequestError(404, '图片不存在。');
+        let bytes;
+        try { bytes = readImage(runtime.cwd, image).bytes; }
+        catch { throw new RequestError(404, '图片不可用。'); }
+        res.writeHead(200, {
+          'Content-Type': image.mime, 'Content-Length': bytes.length, 'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin',
+        });
+        res.end(bytes);
+        return;
+      }
+
+      const imagePost = pathname === '/api/message/images';
+      if (method === 'POST' && (pathname === '/api/message' || imagePost)) {
+        // Only the image endpoint needs room for 8 MiB expanded to base64.
+        const { images: uploads, ...body } = await readJsonBody(req, imagePost ? 12 * 1024 * 1024 : undefined);
+        checkRoom(true);
+        if (imagePost && Buffer.byteLength(JSON.stringify(body)) > 1_048_576) {
+          throw new RequestError(413, '消息正文过长。');
+        }
+        const images = imagePost || uploads !== undefined ? parseImages(uploads) : undefined;
+        const text = (typeof body.text === 'string' ? body.text.trim() : '') || (images ? '请查看附图。' : '');
         if (!text) {
           sendJson(res, 400, { error: '消息内容不能为空' });
           return;
@@ -891,7 +956,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         }
         const key = id ? JSON.stringify([runtime.id, room.sessionId, id]) : '';
         const digest = key
-          ? createHash('sha256').update(JSON.stringify([text, requestedMode, priority, body.quote, expectedAgentId, expectedTurnId])).digest('hex')
+          ? createHash('sha256').update(JSON.stringify([text, requestedMode, priority, body.quote, expectedAgentId, expectedTurnId,
+              images?.map(image => image.hash)])).digest('hex')
           : '';
         const previous = admissions.get(key);
         if (previous) {
@@ -902,7 +968,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const quote = resolveQuote(room, body.quote, text, runtime.messenger,
           (workspaceId, sessionId) => hub.resolveQuoteRoom(capturedScope, workspaceId, sessionId));
         const { completion, ...routes } = room.acceptUserMessage(text, {
-          mode: requestedMode, priority, quote,
+          mode: requestedMode, priority, quote, images,
           expectedAgentId: expectedAgentId as string | undefined,
           expectedTurnId: expectedTurnId as string | undefined,
         });
@@ -1556,9 +1622,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       const status =
         err instanceof RequestError || err instanceof WorkflowError
           ? err.status
-          : err instanceof TaskNotAcceptedError
+          : err instanceof TaskNotAcceptedError || err instanceof MemoryError
             ? 409
-            : err instanceof URIError
+            : err instanceof URIError || err instanceof ImageInputError
               ? 400
               : 500;
       const code = err instanceof RequestError ? err.code : undefined;

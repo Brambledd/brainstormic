@@ -103,7 +103,7 @@ ${ansi.bold('Brainstormic')} — 轻量级多 Agent CLI 协同脑暴工具
 ${ansi.bold('用法：')}
   brainstormic [options]                  启动新的交互式多模型脑暴讨论室
   brainstormic web [--port 3737]          启动本地 Web 控制台（HTTP + SSE）
-  brainstormic doctor                     探测本机已安装的 Agent CLI（claude / codex / gemini / agy）
+  brainstormic doctor                     探测已配置的智能体（含 claude / codex / gemini / agy / dsh）
   brainstormic init                       根据本机可用 CLI 生成配置并自动挂载可用步间 Hook
   brainstormic hooks [status|install]     查看或安装步间实时插话 Hook（支持 --agent / --scope）
   brainstormic sessions                   列出历史讨论会话
@@ -245,6 +245,7 @@ async function main(): Promise<void> {
     const agyReadiness = detectAgyHookReadiness(cli.cwd);
     console.log(`\n${ansi.bold('Brainstormic 步间实时插话 Hook 状态')}`);
     console.log(`  ${ansi.cyan('claude')} : 运行时自动注入临时 --settings（无需配置）`);
+    console.log(`  ${ansi.cyan('dsh')}    : 运行时通过 --patch 挂载原生信箱插件（无需配置）`);
     console.log(
       `  ${ansi.cyan('codex')}  : ${codexReadiness.hookUsable ? ansi.green('可用') : ansi.yellow('未就绪')} — ${codexReadiness.inboxModeLabel}`,
     );

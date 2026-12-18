@@ -17,6 +17,7 @@ import {
   toast,
 } from './state.js';
 import { minimap } from './minimap.js';
+import { bindImages, draftImages, setImages } from './images.js';
 import { resolveAgentVisual } from './visuals.js';
 
 let hooks = {
@@ -114,6 +115,7 @@ export function clearComposerQuote() {
 
 function composerDraft() {
   return {
+    images: draftImages,
     text: el.msgInput.value, quote: state.activeQuote, mode: state.composerMode,
     options: [...state.voteOptions], pendingOption: el.voteOptionInput.value,
     rounds: el.rtRounds.value, strict: el.rtStrict.checked,
@@ -169,6 +171,7 @@ export function quoteInRoom(quote, workspaceId, sessionId) {
 // Restore only after the new room's agents and verifiers have been rendered.
 export function restoreSessionDraft(key) {
   const saved = state.draftsBySession.get(key);
+  state.draftsBySession.delete(key);
   el.msgInput.value = saved?.text ?? '';
   state.activeQuote = saved?.quote ?? null;
   state.voteOptions = [...(saved?.options ?? ['方案 A', '方案 B'])];
@@ -178,6 +181,7 @@ export function restoreSessionDraft(key) {
   for (const [select, id] of [[el.rtSynth, saved?.synth], [el.rtVerifier, saved?.verifier]]) {
     if (id && [...select.options].some(o => o.value === id)) select.value = id;
   }
+  setImages(saved?.images);
   setComposerMode(saved?.mode ?? 'free', false);
   resizeComposerInput();
   const visit = pendingVisit;
@@ -406,8 +410,8 @@ function renderMentionPopover(query) {
     {
       id: '__edit_members__',
       handle: hasGlobal ? '✎ 编辑智能体' : '+ 添加智能体',
-      name: hasGlobal ? '调整本室成员' : 'CLI / HTTP API',
-      desc: hasGlobal ? '从全局智能体库添加或移出本讨论室' : '选择本地工具或模型服务',
+      name: hasGlobal ? '调整本室成员' : '本地 CLI',
+      desc: hasGlobal ? '从全局智能体库添加或移出本讨论室' : '选择本机已安装的命令行工具',
       color: '#755e44',
       enabled: true,
     },
@@ -722,6 +726,8 @@ function openBriefPopover() {
 
 export function setComposerMode(mode, focus = true) {
   state.composerMode = mode;
+  document.getElementById('attach-image').classList.toggle('hidden', mode !== 'free');
+  document.getElementById('draft-images').classList.toggle('hidden', mode !== 'free');
   el.morphRt.classList.toggle('hidden', mode !== 'roundtable');
   el.morphVote.classList.toggle('hidden', mode !== 'vote');
 
@@ -905,12 +911,13 @@ function directedDraftIssue(text) {
 export function updatePrimaryButton() {
   const busy = state.isBusy || state.activeTurns.size > 0 || state.activeProtocol === 'workflow';
   const text = el.msgInput.value.trim();
-  const hasText = text.length > 0;
+  const hasImages = state.composerMode === 'free' && draftImages.length > 0;
+  const hasText = hasImages ? draftImages.every(item => item.src) : text.length > 0;
   const suggestion = document.getElementById('mail-suggest');
   const intent = state.composerMode === 'free' && /^(?:请)?(?:帮我)?(问一下|问问|询问|通知|告诉)\s*([^，,：:\n]{1,64})[，,：:]\s*([\s\S]+)$/.exec(text);
   const matches = intent && state.sessions.filter(s => s.id !== state.sessionId && s.worktreeAvailable !== false &&
     s.displayTitle === intent[2].trim());
-  suggestion.hidden = !matches || matches.length !== 1;
+  suggestion.hidden = hasImages || !matches || matches.length !== 1;
   if (!suggestion.hidden) {
     const mode = ['通知', '告诉'].includes(intent[1]) ? 'notify' : 'ask';
     suggestion.textContent = '起草跨室' + (mode === 'ask' ? '提问' : '通知') + ' → ' + matches[0].displayTitle;
@@ -1030,7 +1037,9 @@ async function submitComposer(forceMode) {
   const busy = state.isBusy || state.activeTurns.size > 0;
   const text = el.msgInput.value.trim();
 
-  if (!text) return;
+  const images = state.composerMode === 'free' ? draftImages : [];
+  if (!text && !images.length) return;
+  if (images.some(item => !item.src)) return toast('请等图片读取完成，或移除读取失败的图片。');
   if (state.activeProtocol === 'workflow') return toast('请先等待工作流完成或停止本会话');
   if (state.removedWorkspace) {
     return toast('当前工作区已从列表移除，请先返回启动项目或选择其他工作区。', 'error');
@@ -1113,18 +1122,20 @@ async function submitComposer(forceMode) {
   const sentQuote = state.activeQuote ? { ...state.activeQuote } : null;
   el.msgInput.value = '';
   el.msgInput.style.height = 'auto';
+  if (images.length) setImages();
   clearComposerQuote();
   updatePrimaryButton();
   hooks.renderContextRibbon();
   const mode = forceMode === 'steer' ? 'steer' : 'auto';
-  const signature = JSON.stringify([sentWorkspaceId, sentSessionId, text, mode, sentQuote]);
+  const signature = JSON.stringify([sentWorkspaceId, sentSessionId, text, mode, sentQuote, images.map(item => item.id)]);
   const clientRequestId = retryDraft?.signature === signature ? retryDraft.clientRequestId : (crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-'));
   retryDraft = undefined;
   try {
-    const receipt = await apiFetch('/api/message', {
+    const receipt = await apiFetch(images.length ? '/api/message/images' : '/api/message', {
       method: 'POST',
       body: JSON.stringify({
         text,
+        ...(images.length && { images: images.map(item => item.src) }),
         sessionId: sentSessionId,
         clientRequestId,
         mode,
@@ -1149,9 +1160,10 @@ async function submitComposer(forceMode) {
     if (receipt.quoteTruncated && sentScope === scopeKey()) toast('引文超出上下文预算，已保留首尾并标注省略');
   } catch (err) {
     if (scopeKey() === sentScope) {
-      if (!el.msgInput.value.trim() && submitVersion === sentToken) {
+      if (!el.msgInput.value.trim() && !draftImages.length && submitVersion === sentToken) {
         retryDraft = { signature, clientRequestId };
         el.msgInput.value = text;
+        if (images.length) setImages(images);
         if (sentQuote && !state.activeQuote) setComposerQuote(sentQuote);
         resizeComposerInput();
         updatePrimaryButton();
@@ -1159,7 +1171,7 @@ async function submitComposer(forceMode) {
         toast(`发送失败（已保留你新编辑的草稿）：${err.message}`, 'error');
         return;
       }
-    } else if (!state.draftsBySession.get(sentScope)?.text) {
+    } else if (!state.draftsBySession.get(sentScope)?.text && !state.draftsBySession.get(sentScope)?.images?.length) {
       state.draftsBySession.set(sentScope, sentDraft);
     }
     toast(err.message, 'error');
@@ -1200,6 +1212,7 @@ function detectTriggers() {
 }
 
 export function bindComposerEvents() {
+  bindImages(updatePrimaryButton);
   // Reflow a draft when the sidebars or delivery controls change the available width.
   let inputWidth = el.msgInput.clientWidth;
   new ResizeObserver(() => {
@@ -1300,7 +1313,7 @@ export function bindComposerEvents() {
 
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (el.msgInput.value.trim()) void submitComposer();
+      void submitComposer();
     }
   });
 

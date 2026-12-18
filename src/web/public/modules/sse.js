@@ -13,6 +13,7 @@ import { minimap } from './minimap.js';
 import { resetFilePreview } from './file-preview.js';
 import { fetchGitStatus, onSessionChangedForGit, renderGitPanel, renderGitTopbarButton } from './git-panel.js';
 import { scrollController } from './scroll-controller.js';
+import { refreshMemories } from './memory.js';
 import { el, pushTelemetry, scopeKey, state, toast, viewParams } from './state.js';
 import { renderStudioNodeList } from './studio.js';
 import { renderWorkspaceRecoveryBanner } from './workspaces.js';
@@ -319,6 +320,7 @@ export function handleWireEvent(ev) {
         renderHeaderAndConsole();
       }
       appendMessageCard(ev.message, true);
+      refreshMemories();
       if (ev.message.meta?.runId) syncWorkflowMonitor();
       renderContextRibbon();
       refreshSearchAgentOptions();
@@ -490,6 +492,7 @@ export function handleWireEvent(ev) {
     }
 
     case 'ledger_update':
+      refreshMemories();
       state.decisionLedger = ev.ledger || null;
       renderDecisionLedger();
       if (ev.ledger) {

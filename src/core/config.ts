@@ -151,6 +151,7 @@ export function maskSecretValue(raw?: string): string | undefined {
 export function sanitizeAgentForClient(agent: AgentConfig): AgentConfig & { readonly hasApiKey?: boolean } {
   return {
     ...agent,
+    env: undefined,
     aliases: [...agent.aliases],
     ...(agent.extraArgs ? { extraArgs: [...agent.extraArgs] } : {}),
     ...(agent.apiKey ? { apiKey: maskSecretValue(agent.apiKey), hasApiKey: true } : {}),

@@ -1,4 +1,9 @@
-import type { AdapterHealth, AdapterInvokeRequest, AgentAdapter, AgentEvent, TokenUsage } from '../core/types.js';
+import { createHash } from 'node:crypto';
+import { anthropicContent } from './image-content.js';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { AdapterHealth, AdapterInvokeRequest, AgentAdapter, AgentConfig, AgentEvent, TokenUsage } from '../core/types.js';
+import { cliProviderEnv, cliProviderKey } from './cli-provider.js';
 import { formatAdapterTimeoutError, probeCliVersionAsync, spawnNdjsonCli } from './process.js';
 
 export interface ClaudeParseState {
@@ -164,6 +169,7 @@ export function buildClaudeArgs(req: AdapterInvokeRequest): string[] {
     '--verbose',
   ];
 
+  if (req.images?.length) args.push('--input-format', 'stream-json');
   if (req.agent.model) {
     args.push('--model', req.agent.model);
   }
@@ -184,6 +190,7 @@ export function buildClaudeArgs(req: AdapterInvokeRequest): string[] {
     args.push('--allowedTools', CLAUDE_READONLY_TOOLS);
   }
 
+  if (req.agent.apiKey || req.agent.apiBaseUrl) args.push('--setting-sources', 'user');
   if (req.inbox?.claudeSettingsPath) {
     args.push('--settings', req.inbox.claudeSettingsPath);
   }
@@ -194,6 +201,33 @@ export function buildClaudeArgs(req: AdapterInvokeRequest): string[] {
   return args;
 }
 
+export function buildClaudeEnv(req: AdapterInvokeRequest): NodeJS.ProcessEnv | undefined {
+  const { agent, inbox } = req;
+  const key = cliProviderKey(agent);
+  if (!key) {
+    return agent.env || inbox?.env ? { ...process.env, ...agent.env, ...inbox?.env } : undefined;
+  }
+  const env = cliProviderEnv(agent);
+  for (const name of Object.keys(env)) {
+    if (/^(ANTHROPIC_|CLAUDE_CODE_|CLAUDE_CONFIG_DIR$)/i.test(name)) delete env[name];
+  }
+  const scope = createHash('sha256').update(JSON.stringify([agent.id, agent.apiBaseUrl, agent.model])).digest('hex');
+  return {
+    ...env, ...inbox?.env,
+    CLAUDE_CONFIG_DIR: join(homedir(), '.brainstormic', 'claude', scope),
+    ...(agent.apiBaseUrl
+      ? { ANTHROPIC_BASE_URL: agent.apiBaseUrl.replace(/\/+$/, ''), ANTHROPIC_AUTH_TOKEN: key }
+      : { ANTHROPIC_API_KEY: key }),
+    ...(agent.model ? {
+      ANTHROPIC_MODEL: agent.model,
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: agent.model,
+      ANTHROPIC_DEFAULT_SONNET_MODEL: agent.model,
+      ANTHROPIC_DEFAULT_OPUS_MODEL: agent.model,
+      CLAUDE_CODE_SUBAGENT_MODEL: agent.model,
+    } : {}),
+  };
+}
+
 export class ClaudeAdapter implements AgentAdapter {
   readonly kind = 'claude' as const;
   readonly capabilities = {
@@ -202,8 +236,11 @@ export class ClaudeAdapter implements AgentAdapter {
     supportsNativeResume: true,
   } as const;
 
-  async checkAvailable(command = 'claude'): Promise<AdapterHealth> {
-    return probeCliVersionAsync(command);
+  async checkAvailable(command = 'claude', agent?: Partial<AgentConfig>): Promise<AdapterHealth> {
+    const health = await probeCliVersionAsync(command);
+    if (!health.ok || !agent) return health;
+    try { cliProviderKey(agent); } catch (error) { return { ...health, ok: false, error: (error as Error).message }; }
+    return { ...health, detail: 'Claude Code 已安装，配置检查通过，未调用模型' };
   }
 
   async *invoke(req: AdapterInvokeRequest): AsyncIterable<AgentEvent> {
@@ -213,17 +250,16 @@ export class ClaudeAdapter implements AgentAdapter {
     const state = createClaudeParseState();
     let lastDone: Extract<AgentEvent, { type: 'done' }> | undefined;
 
-    const mergedEnv =
-      req.agent.env || req.inbox?.env
-        ? { ...process.env, ...(req.agent.env ?? {}), ...(req.inbox?.env ?? {}) }
-        : undefined;
+    const mergedEnv = buildClaudeEnv(req);
 
     for await (const raw of spawnNdjsonCli({
       command,
       args,
       cwd: req.cwd,
       env: mergedEnv,
-      stdinText: req.prompt,
+      stdinText: req.images?.length ? JSON.stringify({
+        type: 'user', message: { role: 'user', content: anthropicContent(req.prompt, req.images) },
+      }) + '\n' : req.prompt,
       timeoutMs: req.timeoutMs,
       onSpawn: req.onSpawn,
       signal: req.signal,

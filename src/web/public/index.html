@@ -20,6 +20,7 @@
       <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
       <symbol id="i-settings" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3M12 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm6 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"/></symbol>
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m4 18 5-5 3 3 5-6 4 5"/></symbol>
       <symbol id="i-flow" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="15" width="8" height="6" rx="1.5"/><path d="M7 9v7q0 2 2 2h4"/></symbol>
       <symbol id="i-tools" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 14h6v6h-6zM4 14h6v6H4zM14 7h6m-3-3v6"/></symbol>
       <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v5q0 6 8 10 8-4 8-10V6zM9 12l2 2 4-4"/></symbol>
@@ -287,7 +288,12 @@
               </div>
 
               <button type="button" class="foot-btn" id="mail-suggest" hidden aria-haspopup="dialog"></button>
+              <input hidden type="file" id="image-picker" multiple accept="image/png,image/jpeg,image/webp">
+              <div id="draft-images" class="image-strip" aria-label="待发送图片" aria-live="polite"></div>
               <div class="composer-line">
+                <button type="button" id="attach-image" class="foot-btn" aria-label="添加图片" title="添加图片，也可粘贴或拖入。最多 4 张，每张 5 MB，合计 8 MB">
+                  <svg class="icon" aria-hidden="true"><use href="#i-image"/></svg>
+                </button>
                 <textarea
                   id="msg-input"
                   class="composer-input"
@@ -421,16 +427,21 @@
               <h3 class="insp-title">讨论结论<span class="scope-label">当前会话</span></h3>
               <div class="ledger-panel" id="insp-ledger"></div>
               <div class="insp-actions" id="ledger-actions">
-                <button type="button" id="btn-promote-ledger" class="top-btn hidden" title="写入项目记忆，供其他会话使用">存为项目记忆</button>
+                <button type="button" id="btn-promote-ledger" class="top-btn hidden" title="将最多三条共识加入待确认列表">提取候选</button>
                 <button type="button" id="btn-pin-ledger" class="top-btn hidden" title="将结论钉入当前会话背景">钉入背景</button>
                 <button type="button" id="btn-clear-ledger" class="mini-link hidden">清空</button>
               </div>
             </section>
             <section class="insp-sec" id="insp-memory-sec">
-              <h3 class="insp-title">项目记忆<span class="scope-label">项目共享</span></h3>
+              <h3 class="insp-title">项目记忆<span id="memory-scope" class="scope-label">主目录共享</span></h3>
               <label class="memory-toggle">在当前会话中使用<input type="checkbox" id="chk-project-memory" role="switch" checked /></label>
+              <div id="memory-library">
+                <div class="insp-actions"><input type="search" id="memory-search" placeholder="搜索记忆" aria-label="搜索记忆"><button type="button" id="memory-add" class="top-btn">新增</button></div>
+                <div id="memory-items"></div>
+              </div>
+              <h3 class="insp-title">手写规范<span class="scope-label">工作树共享</span></h3>
               <div class="memory-panel" id="insp-memory"></div>
-              <button type="button" id="btn-edit-memory" class="top-btn">编辑项目记忆</button>
+              <button type="button" id="btn-edit-memory" class="top-btn">编辑手写规范</button>
               <div class="memory-editor hidden" id="memory-editor">
                 <p id="memory-conflict" role="status" hidden>上方是最新记忆。下方草稿基于旧版，请复制需要的部分，取消后重新编辑。</p>
                 <textarea id="memory-textarea" class="memory-textarea" aria-label="项目记忆" rows="7" placeholder="记录架构决策、项目约定与长期约束…"></textarea>
@@ -569,6 +580,22 @@
       </form>
     </dialog>
 
+    <dialog id="memory-dialog" class="git-dialog ws-dialog" aria-labelledby="memory-heading">
+      <form id="memory-form">
+        <div class="git-dialog-head"><h2 id="memory-heading">新增记忆</h2></div>
+        <div class="git-dialog-body">
+          <p id="memory-context"></p>
+          <label>类型<select name="kind"><option value="decision">决策</option><option value="constraint">约束</option><option value="lesson">经验</option></select></label>
+          <label>内容<textarea name="content" rows="4" maxlength="1200" required></textarea></label>
+          <label>原因<input name="reason" maxlength="500"></label>
+          <label>主题（逗号分隔）<input name="topics"></label>
+          <label>相关文件（每行一个）<textarea name="files" rows="2"></textarea></label>
+          <label><input name="pinned" type="checkbox"> 常驻约束（总计最多 1500 字符）</label>
+          <p role="alert"></p>
+        </div>
+        <div class="git-dialog-foot"><button type="button" class="top-btn">取消</button><button type="submit" class="btn-primary-act">确认保存</button></div>
+      </form>
+    </dialog>
     <dialog id="ws-dialog" class="git-dialog ws-dialog" aria-label="工作区管理">
       <div class="git-dialog-head">
         <div class="git-dialog-title-wrap">
@@ -768,7 +795,7 @@
       <div id="wf-templates"></div>
       <p>选择预设会创建可编辑的草稿。保存后可在本工作区复用。</p>
     </dialog>
-    <!-- ── Node Studio Modal (Manual CLI / API Onboarding & Management) ─── -->
+    <!-- Node Studio Modal -->
     <div class="modal-backdrop hidden" id="studio-backdrop">
       <div class="studio-modal" role="dialog" aria-modal="true" aria-label="智能体管理">
         <div class="studio-head">
@@ -805,12 +832,8 @@
                   </div>
                 </div>
               </div>
-              <h2>选择接入方式</h2>
-              <p class="gallery-help">使用本机已安装的命令行工具，或通过 API 连接模型服务。</p>
-              <div class="gallery-tabs">
-                <button type="button" class="gallery-tab active" data-gal-tab="cli">本地工具 · CLI</button>
-                <button type="button" class="gallery-tab" data-gal-tab="api">模型服务 · API</button>
-              </div>
+              <h2>选择本地 CLI</h2>
+              <p class="gallery-help">选择已安装的命令行工具。DSH 和 Claude Code 支持在下一步配置模型服务。</p>
               <div class="template-grid" id="template-grid"></div>
             </div>
 
@@ -844,7 +867,7 @@
 
               <!-- Locked Provider / Model Badge (shown in Edit mode) -->
               <div class="locked-identity hidden" id="locked-identity">
-                <span class="locked-badge">提供方与模型已定死（创建后不可更改，如需换模型请点下方「复制副本」）</span>
+                <span class="locked-badge">创建后提供方和模型固定。<span id="clone-hint">如需更换，可选择「复制副本」。</span></span>
                 <div class="locked-vals">
                   <span id="locked-provider-val"></span>
                   <span class="sep">·</span>
@@ -856,15 +879,14 @@
               <div id="provider-model-fields">
                 <div class="form-grid-2">
                   <label class="field">
-                    <span>提供方 / 接入协议</span>
+                    <span>本地 CLI</span>
                     <select id="f-adapter" class="ctrl-select">
                       <option value="claude">Claude Code CLI (claude)</option>
+                      <option value="dsh">DeepSeek Harness (dsh)</option>
                       <option value="codex">OpenAI Codex CLI (codex)</option>
                       <option value="gemini">Google Gemini CLI (gemini)</option>
                       <option value="agy">Antigravity CLI (agy)</option>
                       <option value="custom-cli">自定义本地 CLI (stdin / {prompt})</option>
-                      <option value="openai-api">OpenAI 兼容 HTTP API</option>
-                      <option value="anthropic-api">Anthropic Messages HTTP API</option>
                     </select>
                   </label>
                   <label class="field">
@@ -904,7 +926,7 @@
 
               <!-- API Section -->
               <div class="form-section hidden" id="sec-api">
-                <div class="api-presets-bar" id="api-presets-bar"></div>
+                <div id="cli-provider-hint" class="hook-setup-note hidden"></div>
                 <div class="form-grid-2">
                   <label class="field">
                     <span>API Base URL</span>

@@ -1,3 +1,4 @@
+import { openAiContent, withImages } from './image-content.js';
 import { resolveSecretValue } from '../core/config.js';
 import { createInactivityTimeout, formatAdapterTimeoutError } from './process.js';
 import type {
@@ -158,7 +159,7 @@ export class OpenAiApiAdapter implements AgentAdapter {
       model,
       stream: true,
       stream_options: { include_usage: true },
-      messages,
+      messages: withImages(messages, req.images, openAiContent),
     };
     if (effort && effort !== 'auto' && effort !== 'none') {
       payloadObj.reasoning_effort = effort === 'max' || effort === 'xhigh' ? 'high' : effort;

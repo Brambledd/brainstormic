@@ -1,3 +1,4 @@
+import { refreshMemories } from './memory.js';
 import { minimap } from './minimap.js';
 import { bindFilePreview, takeFileOrigin } from './file-preview.js';
 import { apiFetch, confirmImpact, viewParams, copyToClipboard, el, escapeAttr, formatCompactSessionTime, getNodeColor, getRoomAgents, state, toast } from './state.js';
@@ -531,7 +532,8 @@ export function renderProjectMemory() {
   const pm = state.projectMemory || { content: '', enabled: true, truncated: false };
   document.getElementById('memory-summary').textContent = pm.enabled === false ? '项目记忆已关闭' : '项目记忆已开启';
   const draft = state.sessionId && memoryDrafts.get(state.workspaceId);
-  const changed = draft && (draft.baseContent !== pm.content || draft.baseUpdatedAt !== (pm.updatedAt ?? null) || pm.truncated);
+  const changed = draft && draft.baseRevision !== (pm.revision ?? null);
+  refreshMemories();
   const notice = document.getElementById('memory-conflict');
   notice.hidden = !changed;
   el.btnSaveMemory.disabled = Boolean(changed || draft?.saving);
@@ -540,9 +542,9 @@ export function renderProjectMemory() {
   if (el.chkProjectMemory) {
     el.chkProjectMemory.checked = pm.enabled !== false;
   }
-  el.btnEditMemory.classList.toggle('hidden', Boolean(!state.sessionId || draft || pm.truncated));
-  el.btnPromoteLedger.disabled = Boolean(draft);
-  el.btnPromoteLedger.title = draft ? '请先保存或取消记忆编辑' : '写入项目记忆，供其他会话使用';
+  el.btnEditMemory.classList.toggle('hidden', Boolean(!state.sessionId || draft));
+  el.btnPromoteLedger.disabled = pm.enabled === false || state.strictBlind;
+  document.getElementById('memory-scope').textContent = state.executionRootId === 'primary' ? '主目录共享' : '仅当前工作树';
   if (draft && !changed) {
     el.inspMemory.classList.add('hidden');
     el.memoryEditor?.classList.remove('hidden');
@@ -553,11 +555,11 @@ export function renderProjectMemory() {
   const text = (pm.content || '').trim();
   if (!text) {
     el.inspMemory.innerHTML =
-      '<div class="log-empty">还没有项目记忆。可以写入长期约定，或从讨论结论中保存。</div>';
+      '<div class="log-empty">暂无手写规范。可填写所有工作树都适用的长期约定。</div>';
     return;
   }
   el.inspMemory.innerHTML = `<pre class="memory-preview">${escapeAttr(text)}</pre>${
-    pm.truncated ? '<div class="memory-trunc-note">仅显示部分内容。请在 .brainstormic/memory.md 中编辑完整记忆。</div>' : ''
+    pm.truncated ? '<div class="memory-trunc-note">预览与模型注入仅含前 3000 字符内的内容。编辑可查看全文。</div>' : ''
   }`;
 }
 
@@ -639,6 +641,7 @@ function showInspectorPage(id = 'panel-rules', focus = true) {
   if (current !== next) {
     current.hidden = true;
     next.hidden = false;
+    if (id === 'panel-memory') refreshMemories(true);
   }
   back.hidden = next === home;
   document.getElementById('inspector-title').textContent = next.getAttribute('aria-label') || '讨论面板';
@@ -1158,8 +1161,8 @@ export function bindInspectorEvents() {
       const res = await apiFetch('/api/memory/promote', { method: 'POST', body: '{}' });
       toast(
         res.addedCount > 0
-          ? `已沉淀 ${res.addedCount} 条决策到 .brainstormic/memory.md`
-          : '账本条目已在项目记忆中，无需重复写入',
+          ? `新增 ${res.addedCount} 条待确认记忆`
+          : '没有新增候选，请检查记忆开关与已有条目',
       );
     } catch (err) {
       toast(err.message, 'error');
@@ -1180,10 +1183,17 @@ export function bindInspectorEvents() {
     }
   });
 
-  el.btnEditMemory?.addEventListener('click', () => {
-    const pm = state.projectMemory;
-    memoryDrafts.set(state.workspaceId, { workspaceId: state.workspaceId, text: pm.content,
-      baseContent: pm.content, baseUpdatedAt: pm.updatedAt ?? null });
+  el.btnEditMemory?.addEventListener('click', async () => {
+    const id = state.workspaceId;
+    let pm = state.projectMemory;
+    if (pm.truncated) {
+      try {
+        const { memory } = await apiFetch('/api/memory?full=1');
+        if (id !== state.workspaceId || memoryDrafts.has(id)) return;
+        pm = memory;
+      } catch (err) { return toast(err.message, 'error'); }
+    }
+    memoryDrafts.set(id, { workspaceId: id, text: pm.content, baseRevision: pm.revision ?? null });
     renderProjectMemory();
     el.memoryTextarea?.focus();
   });
@@ -1202,13 +1212,13 @@ export function bindInspectorEvents() {
     const id = state.workspaceId;
     const draft = memoryDrafts.get(id);
     if (!draft || draft.saving || el.btnSaveMemory.disabled) return;
-    const { workspaceId, baseContent, baseUpdatedAt, text: content } = draft;
+    const { workspaceId, baseRevision, text: content } = draft;
     draft.saving = true;
     renderProjectMemory();
     try {
       const { memory } = await apiFetch('/api/memory', {
         method: 'PUT',
-        body: JSON.stringify({ workspaceId, baseContent, baseUpdatedAt, content }),
+        body: JSON.stringify({ workspaceId, baseRevision, content }),
       });
       memoryDrafts.delete(id);
       if (state.workspaceId !== id) return;

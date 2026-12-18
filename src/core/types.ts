@@ -1,5 +1,6 @@
 export type AdapterKind =
   | 'claude'
+  | 'dsh'
   | 'codex'
   | 'gemini'
   | 'agy'
@@ -45,7 +46,7 @@ export interface AgentConfig {
   role: string;
   enabled: boolean;
   extraArgs?: string[];
-  /** HTTP API base URL for openai-api / anthropic-api adapters. */
+  /** HTTP endpoint for a direct adapter or a CLI-managed provider. */
   apiBaseUrl?: string;
   /** Raw key or `env:ENV_VAR_NAME` reference. Masked before sending to browser UI. */
   apiKey?: string;
@@ -124,6 +125,12 @@ export interface MessageQuote {
   readonly excerpt: string;
 }
 
+export interface MessageImage {
+  readonly hash: string;
+  readonly mime: 'image/png' | 'image/jpeg' | 'image/webp';
+  readonly size: number;
+}
+
 export interface Message {
   readonly id: string;
   readonly seq: number;
@@ -133,6 +140,7 @@ export interface Message {
   readonly content: string;
   readonly timestamp: number;
   readonly targets?: readonly string[];
+  readonly images?: readonly MessageImage[];
   readonly phase?: string;
   readonly meta?: Record<string, unknown>;
 }
@@ -179,6 +187,7 @@ export interface TurnPromptSummary {
   readonly handoff?: 'manual' | 'automatic';
   readonly autoHandoffEligible?: boolean;
   readonly recalledMessages?: number;
+  readonly memoryHits?: readonly { id: string; revision: number; match: string }[];
   readonly coverageUnknown?: boolean;
   readonly scenario: string;
   readonly promptChars: number;
@@ -338,7 +347,7 @@ export interface InboxItem {
 
 export interface AdapterInboxConfig {
   readonly inboxFile: string;
-  readonly dialect: 'claude' | 'agy' | 'codex';
+  readonly dialect: 'claude' | 'agy' | 'codex' | 'dsh';
   readonly claudeSettingsPath?: string;
   readonly codexBypassHookTrust?: boolean;
   readonly env: Record<string, string>;
@@ -348,6 +357,7 @@ export interface AdapterInvokeRequest {
   readonly onSpawn?: () => void;
   readonly agent: AgentConfig;
   readonly prompt: string;
+  readonly images?: readonly (MessageImage & { path: string; bytes: Buffer })[];
   /** Role-separated prompt for stateless HTTP API adapters (system + alternating user/assistant turns). */
   readonly structuredPrompt?: StructuredPrompt;
   readonly cwd: string;
@@ -383,6 +393,7 @@ export interface AdapterCapabilities {
 
 export const DEFAULT_ADAPTER_CAPABILITIES: Readonly<Record<AdapterKind, AdapterCapabilities>> = {
   claude: { supportsReadOnly: true, supportsMidTurnInbox: true, supportsNativeResume: true },
+  dsh: { supportsReadOnly: true, supportsMidTurnInbox: true, supportsNativeResume: true },
   codex: { supportsReadOnly: true, supportsMidTurnInbox: true, supportsNativeResume: true },
   agy: { supportsReadOnly: true, supportsMidTurnInbox: true, supportsNativeResume: true },
   gemini: { supportsReadOnly: true, supportsMidTurnInbox: false, supportsNativeResume: true },
@@ -634,6 +645,8 @@ export type RoomEvent =
   | { readonly type: 'notice'; readonly level: 'info' | 'warn' | 'error'; readonly text: string };
 
 export interface NativeSessionBinding {
+  readonly memoryDelivery?: readonly { id: string; revision: number }[];
+  readonly memoryUncertain?: boolean;
   readonly compactionGeneration?: string;
   readonly sessionId: string;
   readonly adapter: AdapterKind;
@@ -748,11 +761,13 @@ export interface TurnWorkspaceChangeSummary {
 }
 
 export interface SessionCompaction {
+  readonly memoryGeneration?: string;
   /** Only a verified chain may advance the context boundary. */
   readonly coverage?: {
     readonly version: 2;
     readonly committedSeq: number;
     readonly previousId?: string;
+    readonly restart?: true;
     readonly digest: string;
     readonly layout?: {
       readonly batchChars: number;

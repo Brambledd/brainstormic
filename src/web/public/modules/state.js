@@ -29,17 +29,6 @@ export const EFFORT_LABELS = {
   max: 'MAX · 极限思考',
 };
 
-export const API_QUICK_PRESETS = [
-  { label: 'DeepSeek', adapter: 'openai-api', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-reasoner' },
-  { label: 'OpenAI', adapter: 'openai-api', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o' },
-  { label: '智谱 GLM', adapter: 'openai-api', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-plus' },
-  { label: 'Kimi', adapter: 'openai-api', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-auto' },
-  { label: 'Qwen', adapter: 'openai-api', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-max' },
-  { label: 'OpenRouter', adapter: 'openai-api', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4' },
-  { label: 'Ollama 本地', adapter: 'openai-api', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
-  { label: 'Anthropic', adapter: 'anthropic-api', baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5-20250929' },
-];
-
 export const PERM_META = {
   'read-only': { label: '只读', title: 'READ-ONLY', desc: '读文件 + 只读 Git 查询（安全默认）', cls: '' },
   edit: { label: '改文件', title: 'EDIT FILES', desc: '读写文件 + 只读 Git 查询（拦截任意 Shell）', cls: 'perm-edit' },
@@ -140,7 +129,6 @@ export const state = {
   // Node Studio state
   studioOpen: false,
   studioView: 'gallery', // 'gallery' | 'form'
-  studioTab: 'cli', // 'cli' | 'api'
   studioEditingId: null,
   studioColor: '',
   studioEffort: 'auto',
@@ -317,7 +305,6 @@ export const el = {
   fInstallHooks: document.getElementById('f-install-hooks'),
   fInstallHooksLabel: document.getElementById('f-install-hooks-label'),
   fHookNote: document.getElementById('f-hook-note'),
-  apiPresetsBar: document.getElementById('api-presets-bar'),
   fBaseUrl: document.getElementById('f-base-url'),
   fApiKey: document.getElementById('f-api-key'),
   btnToggleSecret: document.getElementById('btn-toggle-secret'),

@@ -508,13 +508,14 @@ export function ensureAdapterHooks(options: EnsureAdapterHooksOptions): EnsureAd
     };
   }
 
-  if (adapter === 'claude') {
+  if (adapter === 'claude' || adapter === 'dsh') {
     return {
       ok: true,
       adapter,
       mode: 'runtime',
       writtenPaths: [],
-      message: 'Claude Code 会在每次对话时自动动态注入临时 Hook，无需额外配置。',
+      message: adapter === 'dsh' ? 'DSH 在每次对话时通过临时配置加载原生信箱插件。'
+        : 'Claude Code 会在每次对话时自动动态注入临时 Hook，无需额外配置。',
     };
   }
 

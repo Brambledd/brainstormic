@@ -9,6 +9,7 @@ import type {
 import { AgyAdapter } from './agy.js';
 import { AnthropicApiAdapter } from './anthropic-api.js';
 import { ClaudeAdapter } from './claude.js';
+import { DshAdapter } from './dsh.js';
 import { CodexAdapter } from './codex.js';
 import { CustomCliAdapter } from './custom-cli.js';
 import { GeminiAdapter } from './gemini.js';
@@ -47,6 +48,7 @@ export interface ProviderTemplate {
 export const EFFORT_OPTIONS_BY_ADAPTER: Record<AdapterKind, readonly ReasoningEffort[]> = {
   claude: ['auto', 'low', 'medium', 'high', 'max'],
   codex: ['auto', 'low', 'medium', 'high', 'xhigh'],
+  dsh: ['auto'],
   gemini: ['auto'],
   agy: ['auto', 'none', 'low', 'medium', 'high', 'xhigh', 'max'],
   'custom-cli': ['auto'],
@@ -73,6 +75,25 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
     suggestedName: 'Claude',
     suggestedAliases: ['@claude', '@opus'],
     suggestedRole: '系统架构与第一性原理分析，擅长拆解问题本质、识别隐含前提和长期演进成本',
+  },
+  {
+    id: 'tpl-dsh',
+    category: 'cli',
+    adapter: 'dsh',
+    label: 'DeepSeek Harness (DSH)',
+    badge: 'LOCAL CLI',
+    description: '通过本机 dsh 使用 DeepSeek 或 OpenAI 兼容服务，支持工具、步间纸条和续聊',
+    defaultCommand: 'dsh',
+    defaultModel: 'deepseek-flash',
+    modelOptions: ['deepseek-flash', 'deepseek-v4-pro'],
+    effortOptions: EFFORT_OPTIONS_BY_ADAPTER.dsh,
+    apiKeyEnvHint: 'env:DEEPSEEK_API_KEY',
+    defaultAvatar: 'DS',
+    defaultColor: '#597ca5',
+    suggestedId: 'dsh',
+    suggestedName: 'DSH',
+    suggestedAliases: ['@dsh'],
+    suggestedRole: '独立验证方案、复现问题并给出可执行的改进建议',
   },
   {
     id: 'tpl-codex',
@@ -227,6 +248,7 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
 export function createDefaultAdapters(): Map<AdapterKind, AgentAdapter> {
   const map = new Map<AdapterKind, AgentAdapter>();
   map.set('claude', new ClaudeAdapter());
+  map.set('dsh', new DshAdapter());
   map.set('codex', new CodexAdapter());
   map.set('gemini', new GeminiAdapter());
   map.set('agy', new AgyAdapter());
