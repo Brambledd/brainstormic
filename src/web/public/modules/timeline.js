@@ -211,8 +211,20 @@ export function initTimeline(callbacks) {
   scrollController.init({
     container: el.timelineScroll,
     pillEl: el.unreadJumpPill,
+    hasLater: () => windowEnd < state.messages.length,
+    revealMessage,
+    revealLatest: () => {
+      if (windowEnd < state.messages.length) renderWindow(state.messages.length - WINDOW_SIZE);
+    },
     onViewportChange: () => minimap.scheduleViewportUpdate(),
   });
+
+  el.timelineScroll.addEventListener('scroll', () => {
+    const box = el.timelineScroll;
+    if ((scrollController.programmaticLock && scrollController.programmaticTargetTop === null) || state.searchOnlyMatches || box.scrollHeight <= box.clientHeight) return;
+    if (windowStart && box.scrollTop < 48) pageTimeline(-1);
+    else if (windowEnd < state.messages.length && box.scrollHeight - box.scrollTop - box.clientHeight < 48) pageTimeline(1);
+  }, { passive: true });
 
   minimap.init({
     railEl: el.minimapRail,
@@ -660,7 +672,7 @@ function buildVoteCardElement(result, msgSeq = null) {
   return card;
 }
 
-export function appendMessageCard(msg, scroll = true) {
+function appendMessageCard(msg, scroll = true, retained) {
   if (state.renderedMessageIds.has(msg.id)) return;
   state.renderedMessageIds.add(msg.id);
 
@@ -683,6 +695,11 @@ export function appendMessageCard(msg, scroll = true) {
     state.lastRenderedPhase = msg.phase;
   } else if (msg.phase && msg.phase !== 'roundtable:aside') {
     state.lastRenderedPhase = msg.phase;
+  }
+
+  if (retained) {
+    el.timeline.appendChild(retained);
+    return;
   }
 
   // Unified Vote Result rendering (eliminates live double-card & preserves chart after reload)
@@ -1137,23 +1154,123 @@ export function appendVoteCard(result) {
   minimap.scheduleRefresh();
 }
 
+const WINDOW_SIZE = 120;
+const WINDOW_STEP = 60;
+let windowStart = 0;
+let windowEnd = 0;
+
+function pageButton(direction) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'timeline-page';
+  button.textContent = direction < 0 ? '查看更早消息（' + windowStart + '）' : '查看后续消息（' + (state.messages.length - windowEnd) + '）';
+  button.onclick = () => pageTimeline(direction);
+  el.timeline.appendChild(button);
+}
+
+function renderWindow(start, reset = false) {
+  const messages = state.messages;
+  windowStart = Math.max(0, Math.min(start, messages.length - WINDOW_SIZE));
+  windowEnd = Math.min(messages.length, windowStart + WINDOW_SIZE);
+  const retained = new Map();
+  if (!reset) {
+    for (const node of el.timeline.querySelectorAll(':scope > [data-msg-seq]')) {
+      retained.set(Number(node.dataset.msgSeq), node);
+    }
+  }
+  el.timeline.replaceChildren();
+  state.renderedMessageIds.clear();
+  state.lastRenderedPhase = null;
+  if (windowStart) pageButton(-1);
+  for (let i = windowStart; i < windowEnd; i++) {
+    const msg = messages[i];
+    appendMessageCard(msg, false, retained.get(msg.seq));
+  }
+  if (windowEnd < messages.length) pageButton(1);
+  if (!messages.length) renderEmptyState();
+  syncDiscussion();
+  if (state.searchOpen) applyTimelineSearch({ jump: false });
+  minimap.scheduleRefresh();
+}
+
+function pageTimeline(direction) {
+  const anchor = scrollController.findTopVisibleAnchor();
+  scrollController.isFollowing = false;
+  const start = direction < 0 ? windowStart - WINDOW_STEP : windowEnd - WINDOW_STEP;
+  renderWindow(start);
+  const box = el.timelineScroll;
+  if (anchor?.el.isConnected) {
+    const delta = anchor.el.getBoundingClientRect().top - box.getBoundingClientRect().top - anchor.viewportOffset;
+    scrollController.setProgrammaticScrollTop(box.scrollTop + delta);
+  } else {
+    scrollController.setProgrammaticScrollTop(direction < 0 ? box.scrollHeight : 0);
+  }
+}
+
+function revealMessage(seq) {
+  const index = state.messages.findIndex(m => m.seq === seq);
+  if (index >= 0 && (index < windowStart || index >= windowEnd)) renderWindow(index - WINDOW_STEP);
+}
+
+// Index links outside the visible window in short background slices. Keep
+// the file inspector complete without constructing every historical card.
+let fileIndexGeneration = 0;
+function indexHistoryLinks() {
+  const generation = ++fileIndexGeneration;
+  let index = 0;
+  const start = windowStart;
+  const end = windowEnd;
+  const count = state.messages.length;
+  if (!start && end === count) return;
+  const template = document.createElement('template');
+  function slice() {
+    if (generation !== fileIndexGeneration) return;
+    const deadline = performance.now() + 5;
+    while (index < count && performance.now() < deadline) {
+      const i = index++;
+      if (i >= start && i < end) continue;
+      const msg = state.messages[i];
+      if (msg?.role !== 'agent' || !/[.\[\uE200]/.test(msg.content)) continue;
+      template.innerHTML = renderMarkdown(msg.content, { files: true });
+      registerFileReferences(template.content, msg.id);
+    }
+    if (index < count) setTimeout(slice, 16);
+  }
+  setTimeout(slice, 16);
+}
+
 export function renderTimelineFull() {
   resetMessageTools();
   syncDiscussion();
   resetFilePreview();
-  el.timeline.innerHTML = '';
-  state.renderedMessageIds.clear();
-  state.lastRenderedPhase = null;
-  if (!state.messages || state.messages.length === 0) {
-    renderEmptyState();
-    minimap.scheduleRefresh();
+  const saved = scrollController.sessionPositions.get(scopeKey());
+  const index = saved?.seq != null ? state.messages.findIndex(m => m.seq === saved.seq) : -1;
+  renderWindow(index < 0 ? state.messages.length - WINDOW_SIZE : index - WINDOW_STEP, true);
+  indexHistoryLinks();
+}
+
+// During reconnect, append only messages that arrived while disconnected.
+// A reader browsing history keeps the current window until they request newer messages.
+export function syncTimelineTail(previousCount) {
+  const added = state.messages.length - previousCount;
+  if (added <= 0) return;
+  const last = state.messages.at(-1);
+  if (added > WINDOW_SIZE) indexHistoryLinks();
+  const follow = scrollController.isFollowing || last.role === 'user';
+  if (windowEnd < previousCount || windowEnd - windowStart + added > WINDOW_SIZE + WINDOW_STEP) {
+    if (follow) {
+      renderWindow(state.messages.length - WINDOW_SIZE);
+    } else {
+      el.timeline.querySelector(':scope > .timeline-page:last-child')?.remove();
+      pageButton(1);
+    }
+    scrollController.onContentAppended({ senderId: last.senderId, forceFollow: follow });
     return;
   }
-  for (const msg of state.messages) {
-    appendMessageCard(msg, false);
-  }
+  windowEnd = state.messages.length;
+  for (let i = previousCount; i < windowEnd; i++) appendMessageCard(state.messages[i], false);
   syncDiscussion();
-  minimap.scheduleRefresh();
+  scrollController.onContentAppended({ senderId: last.senderId, forceFollow: follow });
 }
 
 const liveCardRegistry = new Map();
@@ -1843,6 +1960,7 @@ export function applyTimelineSearch({ jump = true } = {}) {
   }
 
   const activeSeq = state.searchHitIdx >= 0 ? hits[state.searchHitIdx] : null;
+  if (jump && activeSeq != null) revealMessage(activeSeq);
   if (el.timelineSearchCount) {
     el.timelineSearchCount.textContent = hits.length > 0 ? `${state.searchHitIdx + 1}/${hits.length}` : '0/0';
   }
@@ -1883,6 +2001,7 @@ export function stepTimelineSearch(delta) {
   if (total === 0) return;
   state.searchHitIdx = (state.searchHitIdx + delta + total) % total;
   const activeSeq = state.searchHits[state.searchHitIdx];
+  revealMessage(activeSeq);
   if (el.timelineSearchCount) {
     el.timelineSearchCount.textContent = `${state.searchHitIdx + 1}/${total}`;
   }

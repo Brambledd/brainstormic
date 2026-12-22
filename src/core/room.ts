@@ -2753,7 +2753,7 @@ export class BrainstormRoom {
         effectivePermissionMode !== 'read-only' &&
         !turn.overlapped &&
         turn.attribution === 'exclusive'
-          ? this.checkpoints.capturePreTurn()
+          ? await this.checkpoints.scanWorkspaceAsync({ signal: turnSignal })
           : undefined;
 
       const requestNotes = scenario === 'free-pass' && !!preCheckpoint && !preCheckpoint.skippedReason;
@@ -2915,6 +2915,9 @@ export class BrainstormRoom {
                   ),
                 }
               : structuredPrompt;
+          // Abort may arrive during asynchronous baseline capture, before
+          // an adapter has installed its own cancellation listener.
+          if (turnSignal.aborted) break;
           timing.beginAttempt(Date.now());
           for await (const event of adapter.invoke({
             onSpawn: () => timing.spawned(Date.now()),
@@ -3171,9 +3174,17 @@ export class BrainstormRoom {
       }
 
       const persistedPhase = opts.messagePhase ?? phase;
+      // Recheck attribution after yielding to other writers during the scan.
+      const post = preCheckpoint && !preCheckpoint.skippedReason && isCleanCompletion
+        ? await this.checkpoints.scanWorkspaceAsync({ signal: turnSignal }) : undefined;
+      if (preCheckpoint && turnSignal.aborted && !turn.overlapped) {
+        turn.attribution = 'unknown';
+        turn.attributionReason = '扫描期间回合被中止，文件改动归属无法确认';
+      }
       const wsChangesRaw =
         preCheckpoint && isCleanCompletion && !turn.overlapped && turn.attribution === 'exclusive'
           ? this.checkpoints.capturePostTurn(this.meta.id, turn.id, preCheckpoint, {
+              post,
               onSnapshot: (pre, post) => { if (notes.length) commitNotes = bindNotes(notes, pre, post); },
               executionRootId: this.executionRootId,
             })

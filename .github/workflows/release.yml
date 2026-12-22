@@ -1,0 +1,86 @@
+name: Verify and release
+on:
+  pull_request:
+  push:
+    branches: [master, main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global pnpm@11.24.0
+      - run: pnpm install --frozen-lockfile
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          "RELEASE_DIR=desktop/release/v$version" >> $env:GITHUB_ENV
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and ($version -notmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -cne "v$version")) {
+            throw "Expected tag v$version"
+          }
+      - run: pnpm run build
+      - run: pnpm run verify
+      - run: node scripts/timeline-browser.mjs
+      - run: npm run desktop:setup
+      - run: npm run desktop:dist
+      - name: Verify portable archive and installer
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $dir = "desktop/release/v$version"
+          $zip = "$dir/Brainstormic-$version-win-x64.zip"
+          $setup = "$dir/Brainstormic-Setup-$version-x64.exe"
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/portable"
+          node desktop/smoke.mjs "$env:RUNNER_TEMP/portable/Brainstormic.exe"
+          if ($LASTEXITCODE) { throw 'Portable smoke test failed' }
+          $install = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru -Wait -WindowStyle Hidden
+          if ($install.ExitCode) { throw 'Installation failed' }
+          $app = Join-Path $env:LOCALAPPDATA 'Programs/brainstormic-desktop'
+          if (!(Test-Path "$app/Brainstormic.exe")) {
+            $app = Join-Path $env:LOCALAPPDATA 'Programs/Brainstormic'
+          }
+          node desktop/smoke.mjs "$app/Brainstormic.exe"
+          if ($LASTEXITCODE) { throw 'Installed app smoke test failed' }
+          $remove = Start-Process -FilePath "$app/Uninstall Brainstormic.exe" -ArgumentList '/S' -PassThru -Wait -WindowStyle Hidden
+          if ($remove.ExitCode) { throw 'Uninstallation failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          if-no-files-found: error
+          path: |
+            ${{ env.RELEASE_DIR }}/Brainstormic-Setup-*-x64.exe
+            ${{ env.RELEASE_DIR }}/Brainstormic-*-win-x64.zip
+            ${{ env.RELEASE_DIR }}/SHA256SUMS.txt
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: packages
+      - name: Publish verified version tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd packages
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes --title "Brainstormic $GITHUB_REF_NAME" \
+            Brainstormic-Setup-*-x64.exe Brainstormic-*-win-x64.zip SHA256SUMS.txt

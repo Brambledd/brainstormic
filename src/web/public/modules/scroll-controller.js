@@ -18,7 +18,10 @@ class ScrollController {
     this.lastScrollTop = 0;
   }
 
-  init({ container, pillEl, onViewportChange } = {}) {
+  init({ container, pillEl, onViewportChange, revealLatest, revealMessage, hasLater } = {}) {
+    this.revealLatest = revealLatest;
+    this.revealMessage = revealMessage;
+    this.hasLater = hasLater;
     this.container = container || null;
     this.pillEl = pillEl || null;
     this.onViewportChange = onViewportChange || null;
@@ -36,6 +39,7 @@ class ScrollController {
 
   isAtBottom(threshold = BOTTOM_THRESHOLD_PX) {
     if (!this.container) return true;
+    if (this.hasLater?.()) return false;
     const { scrollHeight, scrollTop, clientHeight } = this.container;
     return scrollHeight - scrollTop - clientHeight <= threshold;
   }
@@ -78,6 +82,7 @@ class ScrollController {
   }
 
   jumpToBottom(smooth = true) {
+    this.revealLatest?.();
     this.scrollToBottom(smooth);
   }
 
@@ -145,7 +150,7 @@ class ScrollController {
   findTopVisibleAnchor() {
     if (!this.container) return null;
     const containerTop = this.container.scrollTop;
-    const cards = this.container.querySelectorAll('.msg-card[data-msg-seq], .phase-banner, .vote-card');
+    const cards = this.container.querySelectorAll('[data-msg-seq]:not(.hidden)');
     for (const card of cards) {
       const top = card.offsetTop;
       const height = Math.max(1, card.offsetHeight);
@@ -196,7 +201,7 @@ class ScrollController {
 
     let targetTop = saved.scrollTop;
     if (saved.seq != null) {
-      const card = this.container.querySelector(`article[data-msg-seq="${saved.seq}"]`);
+      const card = this.container.querySelector(`[data-msg-seq="${saved.seq}"]`);
       if (card) {
         targetTop = card.offsetTop + saved.offsetRatio * Math.max(1, card.offsetHeight);
       }

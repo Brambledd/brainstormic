@@ -25,7 +25,7 @@ brainstormic.config.*.json
 /task.md
 /walkthrough.md
 
-# Only unit tests belong in Git. Keep existing unit filenames compatible.
+# Keep local experiments private. Include the automated release suites below.
 /e2e/
 /integration/
 /benchmarks/
@@ -44,7 +44,19 @@ brainstormic.config.*.json
 /scripts/integration*.mjs
 /scripts/*-browser.mjs
 /scripts/bench*.mjs
-/desktop/smoke.mjs
+!/tests/room-execution.test.ts
+!/tests/web-hardening.test.ts
+!/scripts/e2e.mjs
+!/scripts/e2e-fixture.mjs
+!/scripts/e2e-server.mjs
+!/scripts/e2e-git.mjs
+!/scripts/e2e-workspaces.mjs
+!/scripts/e2e-worktrees.mjs
+!/scripts/workflow-browser.mjs
+!/scripts/discussion-browser.mjs
+!/scripts/goal-browser.mjs
+!/scripts/timeline-browser.mjs
+.brainstormic-*.tmp
 /coverage/
 /playwright-report/
 /test-results/

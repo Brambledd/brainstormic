@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { lstatSync, renameSync, unlinkSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { AgentConfig, BrainstormConfig, WorkspaceConcurrencyMode } from './types.js';
 
 export const DEFAULT_CONTEXT_POLICY = Object.freeze({
@@ -67,6 +68,31 @@ export const DEFAULT_CONFIG: BrainstormConfig = {
   ],
 };
 
+function backupPath(path: string): string {
+  return join(dirname(path), '.brainstormic', 'runtime', basename(path) + '.bak');
+}
+
+function parseConfig(text: string): Partial<BrainstormConfig> {
+  const raw = JSON.parse(text);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+      (raw.agents !== undefined && !Array.isArray(raw.agents))) throw new SyntaxError('配置文件格式无效');
+  return raw;
+}
+
+function atomicWrite(path: string, text: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const temp = join(dirname(path), '.brainstormic-' + randomUUID() + '.tmp');
+  try {
+    writeFileSync(temp, text, { flag: 'wx', mode: 0o600, flush: true });
+    renameSync(temp, path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+      try { unlinkSync(temp); } catch { /* write may not have created the file */ }
+    }
+    throw error;
+  }
+}
+
 export function loadConfig(cwd: string, explicitConfigPath?: string): {
   readonly config: BrainstormConfig;
   readonly sourcePath?: string;
@@ -78,7 +104,16 @@ export function loadConfig(cwd: string, explicitConfigPath?: string): {
 
   for (const path of candidates) {
     if (!existsSync(path)) continue;
-    const raw = JSON.parse(readFileSync(path, 'utf-8')) as Partial<BrainstormConfig>;
+    const text = readFileSync(path, 'utf8');
+    let raw: Partial<BrainstormConfig>;
+    try {
+      raw = parseConfig(text);
+    } catch (error) {
+      if (!existsSync(backupPath(path))) throw error;
+      const backup = parseConfig(readFileSync(backupPath(path), 'utf8'));
+      raw = { ...backup, permissionMode: 'read-only', autoStartGoals: false };
+      console.warn('配置文件损坏，已从上次备份以只读模式加载。请核对配置后重新保存。');
+    }
     const permissionMode =
       raw.permissionMode === 'read-only' || raw.permissionMode === 'edit' || raw.permissionMode === 'full'
         ? raw.permissionMode
@@ -118,11 +153,17 @@ export function loadConfig(cwd: string, explicitConfigPath?: string): {
 
 export function saveConfig(cwd: string, config: BrainstormConfig, explicitConfigPath?: string): string {
   const targetPath = explicitConfigPath ? resolve(cwd, explicitConfigPath) : join(cwd, 'brainstormic.config.json');
-  const dir = dirname(targetPath);
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
+  const text = JSON.stringify(config, null, 2) + '\n';
+  const stat = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (stat) {
+    if (!stat.isFile() || !(stat.mode & 0o222)) throw new Error('配置路径不可写');
+    const previous = readFileSync(targetPath, 'utf8');
+    // Never replace the recovery copy with a corrupt primary.
+    let valid = true;
+    try { parseConfig(previous); } catch { valid = false; }
+    if (valid && text !== previous) atomicWrite(backupPath(targetPath), previous);
   }
-  writeFileSync(targetPath, `${JSON.stringify(config, null, 2)}\n`, 'utf-8');
+  atomicWrite(targetPath, text);
   return targetPath;
 }
 

@@ -11,14 +11,14 @@ import {
 } from './inspector.js';
 import { minimap } from './minimap.js';
 import { resetFilePreview } from './file-preview.js';
-import { fetchGitStatus, onSessionChangedForGit, renderGitPanel, renderGitTopbarButton } from './git-panel.js';
+import { fetchGitStatus, reportGitPresence, onSessionChangedForGit, renderGitPanel, renderGitTopbarButton } from './git-panel.js';
 import { scrollController } from './scroll-controller.js';
 import { refreshMemories } from './memory.js';
 import { el, pushTelemetry, scopeKey, state, storagePrefix, toast, viewParams, wslId } from './state.js';
 import { renderStudioNodeList } from './studio.js';
 import { renderWorkspaceRecoveryBanner } from './workspaces.js';
 import {
-  appendMessageCard,
+  syncTimelineTail,
   appendPhaseBanner,
   appendRelayDivider,
   appendVoteCard,
@@ -112,9 +112,11 @@ export function applyStateSync(snapshot, patch = false) {
   state.codexModels = snapshot.codexModels || {};
   const permissionChanged = state.config?.permissionMode !== snapshot.config?.permissionMode;
   state.config = snapshot.config;
+  state.permissionSavePending = Boolean(snapshot.permissionSavePending);
   state.roomMemberIds = Array.isArray(snapshot.roomMemberIds) ? [...snapshot.roomMemberIds] : null;
   state.hasExplicitMembers = Boolean(snapshot.hasExplicitMembers);
   state.nativeSessions = snapshot.nativeSessions || {};
+  const previous = state.messages;
   state.messages = snapshot.messages || [];
   state.sessions = snapshot.sessions || [];
   syncMail();
@@ -153,8 +155,11 @@ export function applyStateSync(snapshot, patch = false) {
     onSessionChangedForGit(workspaceChanged);
     if (state.git.supported && state.executionAvailable !== false) void fetchGitStatus(false);
   } else if (!patch) {
-    for (const m of state.messages) {
-      appendMessageCard(m, true);
+    if (previous.length && previous.at(-1).id !== state.messages[previous.length - 1]?.id) {
+      renderTimelineFull();
+      scrollController.jumpToBottom(false);
+    } else {
+      syncTimelineTail(previous.length);
     }
     refreshRenderedCardVisuals();
   } else if (visualsChanged) {
@@ -321,6 +326,7 @@ export function handleWireEvent(ev) {
 
     case 'state_sync':
       applyStateSync(ev.state);
+      if (state.rightPanelMode === 'git') void reportGitPresence(true);
       break;
 
     case 'message':
@@ -335,7 +341,7 @@ export function handleWireEvent(ev) {
         }
         renderHeaderAndConsole();
       }
-      appendMessageCard(ev.message, true);
+      syncTimelineTail(state.messages.length - 1);
       refreshMemories();
       if (ev.message.meta?.runId) syncWorkflowMonitor();
       renderContextRibbon();

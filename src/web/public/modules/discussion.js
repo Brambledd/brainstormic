@@ -21,12 +21,19 @@ function applyTrack() {
   minimap.scheduleRefresh();
 }
 function step(direction) {
-  const cards = [...el.timeline.querySelectorAll('.role-agent.tracked:not(.hidden)')];
-  if (!cards.length) return toast('没有可见发言，请检查搜索过滤条件');
-  const index = cards.indexOf(cursor);
-  cursor = cards[(index < 0 ? direction > 0 ? 0 : cards.length - 1 : (index + direction + cards.length) % cards.length)];
-  cursor.classList.add('density-open');
-  scrollController.scrollToElement(cursor);
+  const filter = state.searchOpen && state.searchOnlyMatches && (state.searchQuery.trim() ||
+    state.searchAgentId || state.searchType !== 'all');
+  const hits = filter ? new Set(state.searchHits) : null;
+  const messages = state.messages.filter(m => m.role === 'agent' && m.senderId === view.agent && (!hits || hits.has(m.seq)));
+  if (!messages.length) return toast('没有可见发言，请检查搜索过滤条件');
+  const index = messages.findIndex(m => m.seq === cursor);
+  const next = messages[index < 0 ? direction > 0 ? 0 : messages.length - 1 : (index + direction + messages.length) % messages.length];
+  cursor = next.seq;
+  scrollController.revealMessage?.(cursor);
+  const card = el.timeline.querySelector('[data-msg-seq="' + cursor + '"]');
+  if (!card) return;
+  card.classList.add('density-open');
+  scrollController.scrollToElement(card);
 }
 byId('track-prev').onclick = () => step(-1);
 byId('track-next').onclick = () => step(1);

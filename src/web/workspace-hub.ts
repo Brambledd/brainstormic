@@ -118,6 +118,7 @@ export class WorkspaceHub {
   private readonly roomCloseTimeoutMs: number;
   private readonly runtimes = new Map<string, WorkspaceRuntime>();
   private readonly viewBindings = new Map<string, ViewBinding>();
+  private readonly disconnectedAt = new Map<string, number>();
   private readonly navQueues = new Map<string, Promise<unknown>>();
   private readonly subscriptions = new Map<
     ServerResponse,
@@ -285,13 +286,15 @@ export class WorkspaceHub {
       () => fn(),
       () => fn(),
     );
-    this.navQueues.set(
-      key,
-      run.then(
-        () => undefined,
-        () => undefined,
-      ),
-    );
+    const settled = run.then(() => undefined, () => undefined);
+    this.navQueues.set(key, settled);
+    void settled.then(() => {
+      if (this.navQueues.get(key) !== settled) return;
+      this.navQueues.delete(key);
+      if (view && !this.viewBindings.get(view)?.connectionId && !this.disposed) {
+        this.disconnectedAt.set(view, Date.now());
+      }
+    });
     return run;
   }
 
@@ -554,7 +557,8 @@ export class WorkspaceHub {
       Connection: 'keep-alive',
     });
     this.subscriptions.set(res, { view, connectionId, compact });
-    this.writeEvent(res, initialPayload, true);
+    this.disconnectedAt.delete(view);
+    if (view && this.gitVisibleViews.has(view)) this.setGitPanelVisible(view, !this.viewBindings.get(view)?.removedWorkspace);
 
     res.on('close', () => {
       const sub = this.subscriptions.get(res);
@@ -563,11 +567,14 @@ export class WorkspaceHub {
       if (view) {
         const activeBinding = this.viewBindings.get(view);
         if (activeBinding?.connectionId === connectionId) {
+          activeBinding.connectionId = '';
+          this.disconnectedAt.set(view, Date.now());
           this.setGitPanelVisible(view, false);
         }
       }
       for (const rt of this.runtimes.values()) rt.releaseIdle();
     });
+    this.writeEvent(res, initialPayload, true);
   }
 
   setGitPanelVisible(
@@ -588,6 +595,7 @@ export class WorkspaceHub {
     const targetWsId = expectedWorkspaceId ?? this.viewBindings.get(view)?.workspaceId ?? STARTUP_WORKSPACE_ID;
     const targetRt = this.runtimes.get(targetWsId);
     const activeBinding = this.viewBindings.get(view);
+    if (this.disconnectedAt.has(view)) return;
     const boundRoom =
       activeBinding && activeBinding.workspaceId === targetWsId
         ? targetRt?.rooms.get(activeBinding.sessionId)
@@ -604,22 +612,11 @@ export class WorkspaceHub {
   private syncGitPolling(workspaceId: string): void {
     const rt = this.runtimes.get(workspaceId);
     if (!rt) return;
-    const activeRootIds = new Set<string>();
-    for (const entry of this.gitVisibleViews.values()) {
-      if (entry.workspaceId === workspaceId) {
-        activeRootIds.add(entry.executionRootId);
-      }
-    }
+    const visible = new Map<string, string>();
     for (const [view, entry] of this.gitVisibleViews) {
-      if (entry.workspaceId === workspaceId) {
-        rt.setGitPanelVisible(view, true, entry.executionRootId);
-      }
+      if (entry.workspaceId === workspaceId) visible.set(view, entry.executionRootId);
     }
-    if (activeRootIds.size === 0) {
-      for (const view of this.viewBindings.keys()) {
-        rt.setGitPanelVisible(view, false);
-      }
-    }
+    rt.syncGitPresence(visible);
   }
 
   private writeEvent(client: ServerResponse, payload: string, snapshot = false): void {
@@ -631,7 +628,6 @@ export class WorkspaceHub {
       (large && this.pendingSnapshot.has(client)) ||
       client.writableLength > limit + (this.pendingSnapshot.get(client) ?? 0)
     ) {
-      this.subscriptions.delete(client);
       client.destroy();
       return;
     }
@@ -643,12 +639,19 @@ export class WorkspaceHub {
         client.write(payload);
       }
     } catch {
-      this.subscriptions.delete(client);
       client.destroy();
     }
   }
 
   heartbeat(): void {
+    const cutoff = Date.now() - 60_000;
+    for (const [view, since] of this.disconnectedAt) {
+      if (since > cutoff || this.navQueues.has(view)) continue;
+      this.disconnectedAt.delete(view);
+      if (this.viewBindings.get(view)?.connectionId) continue;
+      this.setGitPanelVisible(view, false);
+      this.viewBindings.delete(view);
+    }
     for (const client of this.subscriptions.keys()) {
       this.writeEvent(client, ': ping\n\n');
     }
@@ -801,7 +804,8 @@ export class WorkspaceHub {
     }
   }
 
-  private pushStateToView(view: string, runtime: WorkspaceRuntime, room: BrainstormRoom, epoch: number): void {
+  private pushStateToView(view: string, runtime: WorkspaceRuntime, room: BrainstormRoom, epoch: number,
+    snapshot?: ReturnType<WorkspaceHub['getSnapshotFor']>): void {
     if (!view) {
       this.broadcastStateSync(runtime, true, room);
       return;
@@ -810,10 +814,15 @@ export class WorkspaceHub {
       if (sub.view !== view) continue;
       const payload =
         'data: ' +
-        JSON.stringify({ type: 'state_sync', state: this.getSnapshotFor(runtime, room, epoch) }) +
+        JSON.stringify({ type: 'state_sync', state: snapshot ?? this.getSnapshotFor(runtime, room, epoch) }) +
         '\n\n';
       this.writeEvent(client, payload, true);
     }
+  }
+
+  hasViewStream(view: string, epoch: number): boolean {
+    const binding = this.viewBindings.get(view);
+    return !!binding?.connectionId && binding.epoch === epoch;
   }
 
   private switchGitPresenceOnNavigate(
@@ -994,7 +1003,7 @@ export class WorkspaceHub {
           lastSessionByWorkspace: lastMap,
         });
         this.switchGitPresenceOnNavigate(view, oldWsId, workspaceId, room.getExecutionRootId());
-        this.pushStateToView(view, runtime, room, nextEpoch);
+        this.pushStateToView(view, runtime, room, nextEpoch, snapshot);
       }
 
       const oldRuntime = this.runtimes.get(oldWsId);
@@ -1101,7 +1110,7 @@ export class WorkspaceHub {
           lastSessionByWorkspace: lastMap,
         });
         this.switchGitPresenceOnNavigate(view, oldWsId, wsId, room.getExecutionRootId());
-        this.pushStateToView(view, runtime, room, nextEpoch);
+        this.pushStateToView(view, runtime, room, nextEpoch, snapshot);
       }
 
       if (receiptKey) {
@@ -1434,6 +1443,7 @@ export class WorkspaceHub {
           binding.sessionId = fallbackRoom.sessionId;
           binding.epoch += 1;
           binding.lastSessionByWorkspace.set(runtime.id, fallbackRoom.sessionId);
+          this.switchGitPresenceOnNavigate(binding.view, runtime.id, runtime.id, fallbackRoom.getExecutionRootId());
           this.pushStateToView(binding.view, runtime, fallbackRoom, binding.epoch);
         }
       }
@@ -1661,11 +1671,11 @@ export class WorkspaceHub {
     };
 
     validateCliProvider(agent);
+    this.startupRuntime.persistStartupConfig([], { agents: [...this.sharedAgents, agent] });
     this.sharedAgents.push(agent);
     if (raw.addToCurrentRoom === true && agent.enabled !== false && targetRoom) {
       targetRoom.addRoomMember(agent.id);
     }
-    this.startupRuntime.persistStartupConfig();
     this.broadcastStateSync();
     return agent;
   }
@@ -1678,8 +1688,9 @@ export class WorkspaceHub {
       readonly normalizeExtraArgs: (raw: unknown) => string[] | undefined;
     },
   ): AgentConfig | null {
-    const agent = this.sharedAgents.find((a) => a.id === id);
-    if (!agent) return null;
+    const current = this.sharedAgents.find((a) => a.id === id);
+    if (!current) return null;
+    const agent = { ...current };
 
     // Validate the whole connection before mutating the shared member. Never forward an
     // existing member's secret to a different endpoint without explicit re-entry.
@@ -1720,6 +1731,7 @@ export class WorkspaceHub {
       agent.color = /^#[0-9a-f]{3,8}$/i.test(raw.color.trim()) ? raw.color.trim() : undefined;
     }
 
+    this.saveAgentUpdate(current, agent);
     const structuralChanged =
       raw.command !== undefined ||
       raw.apiBaseUrl !== undefined ||
@@ -1728,7 +1740,6 @@ export class WorkspaceHub {
     if (structuralChanged) {
       for (const rt of this.runtimes.values()) rt.resetAgentSessionEverywhere(agent.id);
     }
-    this.startupRuntime.persistStartupConfig();
     this.broadcastStateSync();
     return agent;
   }
@@ -1762,9 +1773,9 @@ export class WorkspaceHub {
     if (this.isAgentRunning(id)) {
       throw new RequestError(409, `智能体「${this.sharedAgents[idx]!.name}」正在执行任务，请等它完成或中止该任务后再删除。`);
     }
+    this.startupRuntime.persistStartupConfig([], { agents: this.sharedAgents.filter(a => a.id !== id) });
     this.sharedAgents.splice(idx, 1);
     for (const rt of this.runtimes.values()) rt.removeDeletedAgentEverywhere(id);
-    this.startupRuntime.persistStartupConfig();
     this.broadcastStateSync();
     return true;
   }
@@ -1772,17 +1783,24 @@ export class WorkspaceHub {
   toggleSharedAgent(id: string): AgentConfig | null {
     const agent = this.sharedAgents.find((a) => a.id === id);
     if (!agent) return null;
-    agent.enabled = !agent.enabled;
-    this.startupRuntime.persistStartupConfig();
+    this.saveAgentUpdate(agent, { ...agent, enabled: !agent.enabled });
     this.broadcastStateSync();
     return agent;
+  }
+
+  private saveAgentUpdate(current: AgentConfig, updated: AgentConfig): void {
+    const agents = this.sharedAgents.map(a => a === current ? updated : a);
+    this.startupRuntime.persistStartupConfig([], { agents });
+    Object.assign(current, updated);
   }
 
   applySharedPreset(presetId: string): boolean {
     const preset = TEAM_PRESETS.find((p) => p.id === presetId);
     if (!preset) return false;
-    assignPresetRoles(preset, this.sharedAgents);
-    this.startupRuntime.persistStartupConfig();
+    const agents = this.sharedAgents.map(a => ({ ...a }));
+    assignPresetRoles(preset, agents);
+    this.startupRuntime.persistStartupConfig([], { agents });
+    agents.forEach((a, i) => { this.sharedAgents[i]!.role = a.role; });
     return true;
   }
 
@@ -1848,29 +1866,33 @@ export class WorkspaceHub {
     return adapter.checkAvailable(draft.command ?? adapterKind, draft, cwdOverride ?? runtime.cwd);
   }
 
-  persistWorkspacePreferences(runtime: WorkspaceRuntime, edited: readonly (keyof BrainstormConfig)[]): void {
+  persistWorkspacePreferences(runtime: WorkspaceRuntime, patch: Partial<BrainstormConfig>): void {
     if (runtime.isStartup) {
-      runtime.persistStartupConfig(edited);
+      runtime.persistStartupConfig(Object.keys(patch) as (keyof BrainstormConfig)[], patch);
       return;
     }
-    this.registry.updatePreferences(runtime.id, {
-      permissionMode: runtime.config.permissionMode,
-      workspaceConcurrency: runtime.config.workspaceConcurrency ?? 'serial',
-      workspaceConcurrencyExplicit: runtime.workspaceConcurrencyExplicit,
-      fallbackTarget: runtime.config.fallbackTarget,
-      maxAutoHops: runtime.config.maxAutoHops,
-      autoStartGoals: runtime.config.autoStartGoals === true,
-      ...(runtime.config.maxTurnsPerWave !== undefined ? { maxTurnsPerWave: runtime.config.maxTurnsPerWave } : {}),
-      ...(runtime.config.maxWaveTokens !== undefined ? { maxWaveTokens: runtime.config.maxWaveTokens } : {}),
-      ...(runtime.config.maxWaveDurationMs !== undefined ? { maxWaveDurationMs: runtime.config.maxWaveDurationMs } : {}),
-      ...(runtime.config.turnTimeoutMs !== undefined ? { turnTimeoutMs: runtime.config.turnTimeoutMs } : {}),
+    const next = { ...runtime.config, ...patch };
+    const saved = this.registry.updatePreferences(runtime.id, {
+      permissionMode: next.permissionMode,
+      workspaceConcurrency: next.workspaceConcurrency ?? 'serial',
+      workspaceConcurrencyExplicit: patch.workspaceConcurrency !== undefined || runtime.workspaceConcurrencyExplicit,
+      fallbackTarget: next.fallbackTarget,
+      maxAutoHops: next.maxAutoHops,
+      autoStartGoals: next.autoStartGoals === true,
+      ...(next.maxTurnsPerWave !== undefined ? { maxTurnsPerWave: next.maxTurnsPerWave } : {}),
+      ...(next.maxWaveTokens !== undefined ? { maxWaveTokens: next.maxWaveTokens } : {}),
+      ...(next.maxWaveDurationMs !== undefined ? { maxWaveDurationMs: next.maxWaveDurationMs } : {}),
+      ...(next.turnTimeoutMs !== undefined ? { turnTimeoutMs: next.turnTimeoutMs } : {}),
     });
+    if (!saved) throw new RequestError(404, '工作区已移除。');
     this.scheduleWorkspaceListBroadcast();
   }
 
   async dispose(): Promise<void> {
     this.disposed = true;
     this.gitVisibleViews.clear();
+    this.disconnectedAt.clear();
+    this.viewBindings.clear();
     for (const client of this.subscriptions.keys()) {
       try {
         client.end();

@@ -531,6 +531,8 @@ export async function apiFetch(url, options = {}) {
   const headers = {
     'Content-Type': 'application/json',
     'X-Brainstorm-View': viewId,
+    ...(/^\/api\/(?:sessions\/(?:new|[^/]+\/load)|workspaces\/[^/]+\/select)$/.test(url)
+      ? { 'X-Brainstorm-Navigation': 'sse' } : {}),
     ...(wslId !== null ? { 'X-Brainstorm-Wsl': wslId } : {}),
     ...(state.workspaceId ? { 'X-Brainstorm-Workspace': state.workspaceId } : {}),
     'X-Brainstorm-Session': state.sessionId,

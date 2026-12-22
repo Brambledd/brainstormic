@@ -1,3 +1,4 @@
+import { scrollController } from './scroll-controller.js';
 import { matchMentionTrigger } from '../mention-trigger.js';
 import { crossRoomQuote, openMail, mailTargets } from './room-mail.js';
 import {
@@ -130,6 +131,8 @@ export function saveSessionDraft(key) {
 }
 
 function locateMessage(id) {
+  const message = state.messages.find(m => m.id === id);
+  if (message) scrollController.revealMessage?.(message.seq);
   const card = el.timeline.querySelector('[data-msg-id="' + CSS.escape(id) + '"]');
   if (!card) return toast('原消息已失效，请重新选择');
   card.classList.add('density-open');
@@ -675,11 +678,11 @@ function openPermPopover() {
         <div class="pop-item-title">${meta.label} <span style="color:var(--text-muted);font-weight:400">${meta.title}</span></div>
         <div class="pop-item-sub">${meta.desc}</div>
       </div>
-      <span class="pop-item-tag">${mode === cur ? '当前' : ''}</span>
+      <span class="pop-item-tag">${mode === cur ? (state.permissionSavePending ? '临时 · 重试保存' : '当前') : ''}</span>
     `;
     btn.addEventListener('click', async () => {
       closeAllPopovers();
-      if (mode === cur) return;
+      if (mode === cur && !state.permissionSavePending) return;
       try {
         await apiFetch('/api/config', {
           method: 'PATCH',

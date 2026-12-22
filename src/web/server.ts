@@ -525,6 +525,13 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         return;
       }
 
+      const sendNavigation = (snapshot: ReturnType<typeof hub.getSnapshotFor>) => {
+        if (req.headers['x-brainstorm-navigation'] === 'sse' && hub.hasViewStream(view, snapshot.epoch)) {
+          sendJson(res, 200, { workspaceId: snapshot.workspaceId, sessionId: snapshot.sessionId, epoch: snapshot.epoch });
+        } else {
+          sendJson(res, 200, { state: snapshot });
+        }
+      };
       const wsSelectMatch = method === 'POST' ? /^\/api\/workspaces\/([^/]+)\/select$/.exec(pathname) : null;
       if (wsSelectMatch?.[1]) {
         const body = await readJsonBody(req);
@@ -535,7 +542,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sessionId,
           expectedEpoch: headerEpoch,
         });
-        sendJson(res, 200, { state: snapshot });
+        sendNavigation(snapshot);
         return;
       }
 
@@ -599,7 +606,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           requestId,
           expectedEpoch: headerEpoch,
         });
-        sendJson(res, 200, { state: snapshot });
+        sendNavigation(snapshot);
         return;
       }
 
@@ -614,7 +621,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           workspaceId: targetWorkspaceId,
           expectedEpoch: headerEpoch,
         });
-        sendJson(res, 200, { state: snapshot });
+        sendNavigation(snapshot);
         return;
       }
 
@@ -1514,6 +1521,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
             ...(hookInstall ? { hookInstall } : {}),
           });
         } catch (err) {
+          if (err instanceof RequestError) throw err;
           sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
         }
         return;
@@ -1641,7 +1649,6 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       if (method === 'PATCH' && pathname === '/api/config') {
         const body = await readBody(true);
         const cfg = room.getConfig();
-        const priorAutoStart = cfg.autoStartGoals;
         if (body.autoStartGoals !== undefined && typeof body.autoStartGoals !== 'boolean') {
           throw new RequestError(400, '免确认启动设置必须是布尔值。');
         }
@@ -1715,65 +1722,48 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           }
         }
 
-        const edited: (keyof BrainstormConfig)[] = [];
-        if (workspaceConcurrency !== undefined) {
-          const setRes = runtime.setConcurrencyMode(workspaceConcurrency);
-          if (!setRes.ok) {
-            sendJson(res, 409, { error: setRes.reason });
-            return;
+        const patch: Partial<BrainstormConfig> = {};
+        if (workspaceConcurrency !== undefined) patch.workspaceConcurrency = workspaceConcurrency;
+        if (fallbackTarget) patch.fallbackTarget = fallbackTarget;
+        if (maxAutoHops !== undefined) patch.maxAutoHops = maxAutoHops;
+        if (maxTurnsPerWave !== undefined) patch.maxTurnsPerWave = maxTurnsPerWave;
+        if (maxWaveTokens !== undefined) patch.maxWaveTokens = maxWaveTokens;
+        if (maxWaveDurationMs !== undefined) patch.maxWaveDurationMs = maxWaveDurationMs;
+        if (turnTimeoutMs !== undefined) patch.turnTimeoutMs = turnTimeoutMs;
+        if (typeof body.autoStartGoals === 'boolean') patch.autoStartGoals = body.autoStartGoals;
+        const applyPermission = () => {
+          if (permissionMode && room.setPermissionMode(permissionMode)) {
+            runtime.resetBindings(room);
+            runtime.invalidateAllGit('permission_change');
           }
-          cfg.workspaceConcurrency = workspaceConcurrency;
+        };
+        if (permissionMode !== undefined) {
+          patch.permissionMode = permissionMode;
+          patch.allowEdit = permissionMode !== 'read-only';
+        }
+        try {
+          if (Object.keys(patch).length) hub.persistWorkspacePreferences(runtime, patch);
+        } catch (error) {
+          const rank = { 'read-only': 0, edit: 1, full: 2 };
+          if (permissionMode && rank[permissionMode] < rank[cfg.permissionMode]) {
+            runtime.permissionSavePending = true;
+            applyPermission();
+            hub.broadcastStateSync(runtime);
+            throw new RequestError(500, '配置保存失败。已临时降低权限，重启后可能恢复原权限，请修复写入权限并重新保存。', 'CONFIG_SAVE_FAILED');
+          }
+          if (error instanceof RequestError) throw error;
+          throw new RequestError(500, '工作区配置保存失败，请检查写入权限和磁盘空间。', 'CONFIG_SAVE_FAILED');
+        }
+        if (permissionMode) runtime.permissionSavePending = false;
+        applyPermission();
+        if (workspaceConcurrency !== undefined) {
+          runtime.setConcurrencyMode(workspaceConcurrency);
           runtime.workspaceConcurrencyExplicit = true;
           runtime.scheduleConcurrency(room.getExecutionRootId());
-          edited.push('workspaceConcurrency');
         }
-        if (fallbackTarget) {
-          cfg.fallbackTarget = fallbackTarget;
-          edited.push('fallbackTarget');
-        }
-        if (maxAutoHops !== undefined) {
-          cfg.maxAutoHops = maxAutoHops;
-          edited.push('maxAutoHops');
-        }
-        if (maxTurnsPerWave !== undefined) {
-          cfg.maxTurnsPerWave = maxTurnsPerWave;
-          edited.push('maxTurnsPerWave');
-        }
-        if (maxWaveTokens !== undefined) {
-          cfg.maxWaveTokens = maxWaveTokens;
-          edited.push('maxWaveTokens');
-        }
-        if (maxWaveDurationMs !== undefined) {
-          cfg.maxWaveDurationMs = maxWaveDurationMs;
-          edited.push('maxWaveDurationMs');
-        }
-        if (turnTimeoutMs !== undefined) {
-          cfg.turnTimeoutMs = turnTimeoutMs;
-          edited.push('turnTimeoutMs');
-        }
-        if (typeof body.autoStartGoals === 'boolean') {
-          cfg.autoStartGoals = body.autoStartGoals;
-          edited.push('autoStartGoals');
-        }
-        if (permissionMode !== undefined) {
-          if (room.setPermissionMode(permissionMode)) runtime.resetBindings(room);
-          runtime.invalidateAllGit('permission_change');
-          edited.push('permissionMode', 'allowEdit');
-        }
-        if (typeof body.pinnedBrief === 'string') {
-          room.setPinnedBrief(body.pinnedBrief);
-        }
-        let presetApplied = false;
-        if (typeof body.presetId === 'string') {
-          presetApplied = hub.applySharedPreset(body.presetId);
-        }
-
-        try {
-          if (edited.length > 0) hub.persistWorkspacePreferences(runtime, edited);
-        } catch (error) {
-          if (edited.includes('autoStartGoals')) cfg.autoStartGoals = priorAutoStart;
-          throw error;
-        }
+        Object.assign(cfg, patch);
+        if (typeof body.pinnedBrief === 'string') room.setPinnedBrief(body.pinnedBrief);
+        const presetApplied = typeof body.presetId === 'string' && hub.applySharedPreset(body.presetId);
         if (presetApplied) {
           hub.broadcastStateSync();
         } else {

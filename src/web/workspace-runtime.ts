@@ -133,6 +133,7 @@ export class WorkspaceRuntime {
   sessionListRevision = 1;
   concurrencyRevision = 1;
   workspaceConcurrencyExplicit: boolean;
+  permissionSavePending = false;
   lastOutcome: string | undefined;
 
   private readonly configPath?: string;
@@ -926,23 +927,10 @@ export class WorkspaceRuntime {
     });
   }
 
-  setGitPanelVisible(view: string, visible: boolean, executionRootId = 'primary'): void {
-    if (!view) return;
-    for (const root of this.executionRoots.values()) {
-      if (visible && root.id === executionRootId) {
-        root.gitVisibleViews.add(view);
-      } else {
-        root.gitVisibleViews.delete(view);
-      }
-      root.git.setPollingActive(root.gitVisibleViews.size > 0);
-    }
-  }
-
-  clearAllGitPresence(): void {
-    for (const root of this.executionRoots.values()) {
-      root.gitVisibleViews.clear();
-      root.git.setPollingActive(false);
-    }
+  syncGitPresence(visible: ReadonlyMap<string, string>): void {
+    for (const root of this.executionRoots.values()) root.gitVisibleViews.clear();
+    for (const [view, rootId] of visible) this.executionRoots.get(rootId)?.gitVisibleViews.add(view);
+    for (const root of this.executionRoots.values()) root.git.setPollingActive(root.gitVisibleViews.size > 0);
   }
 
   resetBindings(except?: BrainstormRoom): void {
@@ -965,21 +953,19 @@ export class WorkspaceRuntime {
     }
   }
 
-  persistStartupConfig(userEdited: readonly (keyof BrainstormConfig)[] = []): void {
+  persistStartupConfig(userEdited: readonly (keyof BrainstormConfig)[] = [], patch: Partial<BrainstormConfig> = {}): void {
     if (!this.isStartup) return;
-    for (const key of userEdited) this.cliOverrides.delete(key);
     try {
-      const toSave = { ...this.config } as BrainstormConfig;
-      if (this.cliOverrides.size > 0) {
+      const toSave = { ...this.config, ...patch };
+      const overrides = [...this.cliOverrides].filter(key => !userEdited.includes(key));
+      if (overrides.length) {
         const onDisk = loadConfig(this.cwd, this.configPath).config;
-        for (const key of this.cliOverrides) {
-          (toSave as unknown as Record<string, unknown>)[key] = onDisk[key];
-        }
+        for (const key of overrides) Object.assign(toSave, { [key]: onDisk[key] });
       }
       saveConfig(this.cwd, toSave, this.configPath);
+      for (const key of userEdited) this.cliOverrides.delete(key);
     } catch {
-      if (userEdited.includes('autoStartGoals')) throw new RequestError(500, '无法保存免确认启动设置。');
-      // Non-fatal in read-only workspaces
+      throw new RequestError(500, '配置保存失败，请检查文件写入权限和磁盘空间。', 'CONFIG_SAVE_FAILED');
     }
   }
 
@@ -1080,6 +1066,7 @@ export class WorkspaceRuntime {
       ...(extra.workspaceAvailabilityReason ? { workspaceAvailabilityReason: extra.workspaceAvailabilityReason } : {}),
       workspaceConcurrency: this.config.workspaceConcurrency ?? 'serial',
       workspaceConcurrencyExplicit: this.workspaceConcurrencyExplicit,
+      permissionSavePending: this.permissionSavePending,
       concurrency: this.getConcurrencySummary(rootId),
       executionRootId: rootId,
       executionAvailable: room.isExecutionAvailable(),

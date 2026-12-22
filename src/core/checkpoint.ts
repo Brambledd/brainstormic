@@ -8,6 +8,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { lstat, readFile, readdir } from 'node:fs/promises';
+import type { Dirent, Stats } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { computeLineDiff, countLineChanges } from './checkpoint-diff.js';
 import type { TurnAttribution, TurnWorkspaceChangeSummary } from './types.js';
@@ -33,6 +35,7 @@ export interface ScanWorkspaceOptions {
   readonly maxFiles?: number;
   readonly maxBytes?: number;
   readonly maxDurationMs?: number;
+  readonly signal?: AbortSignal;
 }
 
 interface CachedFileBlob {
@@ -145,11 +148,22 @@ function sha1Hex(buf: Buffer): string {
   return createHash('sha1').update(buf).digest('hex');
 }
 
+type FileRead = { stat: Stats; content?: Buffer };
+type ScanRequest = { dir: string } | { files: string[] };
+
+function shouldRead(stat: Stats): boolean {
+  return stat.isFile() && stat.size <= MAX_FILE_BYTES;
+}
+
+async function readSnapshotFile(path: string): Promise<FileRead> {
+  const stat = await lstat(path);
+  return { stat, content: shouldRead(stat) ? await readFile(path) : undefined };
+}
+
 export class CheckpointManager {
   private readonly rootDir: string;
   private readonly objectsDir: string;
   private readonly sessionsDir: string;
-  private readonly fileCache = new Map<string, CachedFileBlob>();
 
   private readonly cwd: string;
 
@@ -191,107 +205,92 @@ export class CheckpointManager {
     return join(this.sessionsDir, sessionId, `${turnId}.json`);
   }
 
-  scanWorkspace(options?: ScanWorkspaceOptions): WorkspaceSnapshot {
-    const maxFiles = options?.maxFiles ?? MAX_SCAN_FILES;
-    const maxBytes = options?.maxBytes ?? MAX_SNAPSHOT_CACHE_BYTES;
-    const maxDurationMs = options?.maxDurationMs ?? MAX_SCAN_DURATION_MS;
-    const startedAt = performance.now();
+  // Both drivers share budgets and traversal. Never retain file contents
+  // between turns or trust size + mtime as evidence that bytes are unchanged.
+  private *scan(options: ScanWorkspaceOptions = {}): Generator<ScanRequest, WorkspaceSnapshot, Dirent[] | FileRead[]> {
+    const { maxFiles = MAX_SCAN_FILES, maxBytes = MAX_SNAPSHOT_CACHE_BYTES,
+      maxDurationMs = MAX_SCAN_DURATION_MS } = options;
+    const deadline = performance.now() + maxDurationMs;
     const entries = new Map<string, CachedFileBlob>();
     const skipped: string[] = [];
-    let fileCount = 0;
-    let totalCachedBytes = 0;
-
-    const walk = (dir: string): string | undefined => {
-      if (performance.now() - startedAt > maxDurationMs) {
-        return `工作区扫描超过 ${maxDurationMs}ms，已自动跳过本轮文件快照以防阻塞服务`;
+    const abort = (skippedReason: string) => ({ entries: new Map<string, CachedFileBlob>(), skipped, skippedReason });
+    const timeout = '工作区扫描超过 ' + maxDurationMs + 'ms，已自动跳过本轮文件快照以防阻塞服务';
+    const dirs = [this.cwd];
+    let count = 0;
+    let bytes = 0;
+    try {
+      while (dirs.length) {
+        if (performance.now() > deadline) return abort(timeout);
+        const dir = dirs.pop()!;
+        const children = (yield { dir }) as Dirent[];
+        const files: string[] = [];
+        for (const child of children) {
+          if (child.isSymbolicLink()) continue;
+          if (child.isDirectory() && !IGNORED_DIRS.has(child.name)) dirs.push(join(dir, child.name));
+          if (!child.isFile() || child.name === 'brainstormic.config.json' ||
+              /^\.brainstormic-.*\.tmp$/.test(child.name)) continue;
+          if (++count > maxFiles) return abort('工作区文件数超过 ' + maxFiles + '，已自动跳过本轮文件快照以防阻塞服务');
+          files.push(join(dir, child.name));
+        }
+        for (let i = 0; i < files.length; i += 8) {
+          if (performance.now() > deadline) return abort(timeout);
+          const batch = files.slice(i, i + 8);
+          const results = (yield { files: batch }) as FileRead[];
+          for (const [index, { stat, content }] of results.entries()) {
+            const rel = normalizeRelPath(this.cwd, batch[index]!);
+            if (!content || content.length > MAX_FILE_BYTES || isBinaryBuffer(content)) {
+              skipped.push(rel + (content && content.length <= MAX_FILE_BYTES ? ' (binary)' : ' (>2MB)'));
+              continue;
+            }
+            bytes += content.length;
+            if (bytes > maxBytes) {
+              const mb = Math.round(maxBytes / (1024 * 1024) * 10) / 10;
+              return abort('工作区待快照体积超过 ' + mb + ' MiB，已自动跳过本轮文件快照以防阻塞服务');
+            }
+            entries.set(rel, { size: content.length, mtimeMs: stat.mtimeMs,
+              sha1: sha1Hex(content), content, lineCount: countLines(content.toString('utf8')) });
+          }
+        }
       }
-      let dirents;
-      try {
-        dirents = readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return undefined;
-      }
-
-      for (const d of dirents) {
-        if (performance.now() - startedAt > maxDurationMs) {
-          return `工作区扫描超过 ${maxDurationMs}ms，已自动跳过本轮文件快照以防阻塞服务`;
-        }
-        if (d.isSymbolicLink()) continue;
-        const abs = join(dir, d.name);
-        if (d.isDirectory()) {
-          if (IGNORED_DIRS.has(d.name)) continue;
-          const abortReason = walk(abs);
-          if (abortReason) return abortReason;
-          continue;
-        }
-        if (!d.isFile()) continue;
-
-        fileCount += 1;
-        if (fileCount > maxFiles) {
-          return `工作区文件数超过 ${maxFiles}，已自动跳过本轮文件快照以防阻塞服务`;
-        }
-
-        const rel = normalizeRelPath(this.cwd, abs);
-        let st;
-        try {
-          st = lstatSync(abs);
-        } catch {
-          continue;
-        }
-        if (!st.isFile()) continue;
-        if (st.size > MAX_FILE_BYTES) {
-          skipped.push(`${rel} (>2MB)`);
-          continue;
-        }
-
-        if (totalCachedBytes + st.size > maxBytes) {
-          const mb = Math.round((maxBytes / (1024 * 1024)) * 10) / 10;
-          return `工作区待快照体积超过 ${mb} MiB，已自动跳过本轮文件快照以防阻塞服务`;
-        }
-
-        const cached = this.fileCache.get(rel);
-        if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
-          entries.set(rel, cached);
-          totalCachedBytes += cached.content.length;
-          continue;
-        }
-
-        let content: Buffer;
-        try {
-          content = readFileSync(abs);
-        } catch {
-          continue;
-        }
-        if (isBinaryBuffer(content)) {
-          skipped.push(`${rel} (binary)`);
-          continue;
-        }
-
-        if (totalCachedBytes + content.length > maxBytes) {
-          const mb = Math.round((maxBytes / (1024 * 1024)) * 10) / 10;
-          return `工作区待快照体积超过 ${mb} MiB，已自动跳过本轮文件快照以防阻塞服务`;
-        }
-
-        const blob: CachedFileBlob = {
-          size: st.size,
-          mtimeMs: st.mtimeMs,
-          sha1: sha1Hex(content),
-          content,
-          lineCount: countLines(content.toString('utf-8')),
-        };
-        this.fileCache.set(rel, blob);
-        entries.set(rel, blob);
-        totalCachedBytes += content.length;
-      }
-      return undefined;
-    };
-
-    const skippedReason = walk(this.cwd);
-    if (skippedReason) {
-      this.fileCache.clear();
-      return { entries: new Map(), skipped, skippedReason };
+    } catch {
+      // A partial scan could turn a transient read failure into a false deletion.
+      return abort('工作区文件读取失败，已跳过本轮文件快照');
     }
-    return { entries, skipped };
+    return performance.now() > deadline ? abort(timeout) : { entries, skipped };
+  }
+
+  scanWorkspace(options?: ScanWorkspaceOptions): WorkspaceSnapshot {
+    const scan = this.scan(options);
+    let step = scan.next();
+    while (!step.done) {
+      const request = step.value;
+      try {
+        step = scan.next('dir' in request ? readdirSync(request.dir, { withFileTypes: true })
+          : request.files.map(path => {
+            const stat = lstatSync(path);
+            return { stat, content: shouldRead(stat) ? readFileSync(path) : undefined };
+          }));
+      } catch (error) {
+        step = scan.throw(error);
+      }
+    }
+    return step.value;
+  }
+
+  async scanWorkspaceAsync(options?: ScanWorkspaceOptions): Promise<WorkspaceSnapshot> {
+    const scan = this.scan(options);
+    let step = scan.next();
+    while (!step.done) {
+      if (options?.signal?.aborted) return { entries: new Map(), skipped: [], skippedReason: '扫描已中止' };
+      const request = step.value;
+      try {
+        step = scan.next('dir' in request ? await readdir(request.dir, { withFileTypes: true })
+          : await Promise.all(request.files.map(readSnapshotFile)));
+      } catch (error) {
+        step = scan.throw(error);
+      }
+    }
+    return step.value;
   }
 
   capturePreTurn(options?: ScanWorkspaceOptions): WorkspaceSnapshot {
@@ -302,7 +301,7 @@ export class CheckpointManager {
     sessionId: string,
     turnId: string,
     pre: WorkspaceSnapshot,
-    options?: { readonly executionRootId?: string; onSnapshot?: (pre: WorkspaceSnapshot, post: WorkspaceSnapshot) => void },
+    options?: { readonly post?: WorkspaceSnapshot; readonly executionRootId?: string; onSnapshot?: (pre: WorkspaceSnapshot, post: WorkspaceSnapshot) => void },
   ): TurnWorkspaceChangeSummary | undefined {
     if (!isSafeSegment(sessionId) || !isSafeSegment(turnId)) return undefined;
     if (pre.skippedReason) {
@@ -318,7 +317,7 @@ export class CheckpointManager {
       };
     }
 
-    const post = this.scanWorkspace();
+    const post = options?.post ?? this.scanWorkspace();
     if (post.skippedReason) {
       return {
         checkpointId: turnId,
@@ -339,7 +338,10 @@ export class CheckpointManager {
     let insertions = 0;
     let deletions = 0;
 
+    // A file that crossed the binary/size threshold is neither new nor deleted.
+    const omitted = new Set([...pre.skipped, ...post.skipped].map(item => item.replace(/ \((?:binary|>2MB)\)$/, '')));
     for (const [rel, afterBlob] of post.entries) {
+      if (omitted.has(rel)) continue;
       const beforeBlob = pre.entries.get(rel);
       if (!beforeBlob) {
         this.storeObject(afterBlob.sha1, afterBlob.content);
@@ -374,7 +376,7 @@ export class CheckpointManager {
     }
 
     for (const [rel, beforeBlob] of pre.entries) {
-      if (post.entries.has(rel)) continue;
+      if (post.entries.has(rel) || omitted.has(rel)) continue;
       this.storeObject(beforeBlob.sha1, beforeBlob.content);
       const del = beforeBlob.lineCount;
       deletions += del;
@@ -703,7 +705,6 @@ export class CheckpointManager {
           entry.kind === 'deleted' ? `- [恢复删除] ${entry.path}` : `- [回滚修改] ${entry.path}`,
         );
       }
-      this.fileCache.delete(entry.path);
     }
 
     return {

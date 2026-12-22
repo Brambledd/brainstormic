@@ -794,6 +794,18 @@ button:disabled { cursor: default; }
   flex: 1;
 }
 
+.timeline-page {
+  align-self: center;
+  padding: 6px 14px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid var(--border-mid);
+  border-radius: 16px;
+  cursor: pointer;
+}
+.timeline-page:hover { text-decoration: underline; }
+
 /* Empty discussion */
 .empty-brief {
   width: min(100%, 760px);
