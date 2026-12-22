@@ -820,7 +820,9 @@ export class WorkspaceRuntime {
 
   stop(room: BrainstormRoom, target?: { agentId?: string; turnId?: string }): boolean {
     const waiting = room.waitingForWorkspace;
-    const aborted = room.abortCurrentWave(target);
+    const aborted = !target && room.getActiveProtocol() === 'goal'
+      ? room.stopGoal()
+      : room.abortCurrentWave(target);
     if (aborted && waiting) this.recordOutcome(room, 'canceled');
     return aborted;
   }
@@ -975,11 +977,13 @@ export class WorkspaceRuntime {
       }
       saveConfig(this.cwd, toSave, this.configPath);
     } catch {
+      if (userEdited.includes('autoStartGoals')) throw new RequestError(500, '无法保存免确认启动设置。');
       // Non-fatal in read-only workspaces
     }
   }
 
   applyPreferencesPatch(patch: Partial<WorkspacePreferences>): void {
+    if (patch.autoStartGoals !== undefined) this.config.autoStartGoals = patch.autoStartGoals;
     if (patch.fallbackTarget !== undefined) this.config.fallbackTarget = patch.fallbackTarget;
     if (patch.maxAutoHops !== undefined) this.config.maxAutoHops = patch.maxAutoHops;
     if (patch.maxTurnsPerWave !== undefined) this.config.maxTurnsPerWave = patch.maxTurnsPerWave;
@@ -1095,6 +1099,7 @@ export class WorkspaceRuntime {
       waitingForWorkspace: room.waitingForWorkspace,
       activeProtocol: room.getActiveProtocol(),
       workflowProgress: room.getWorkflowProgress(),
+      goal: room.getGoalSnapshot(),
       strictBlind: room.strictBlind,
       pinnedBrief: room.getPinnedBrief(),
       verifiers: room.getAvailableVerifiers(),

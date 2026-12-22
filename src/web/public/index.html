@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/workflow.css" />
+    <link rel="stylesheet" href="/goal.css" />
     <link rel="stylesheet" href="/room-mail.css" />
     <link rel="stylesheet" href="/pass.css" />
     <link rel="stylesheet" href="/discussion.css" />
@@ -172,6 +173,7 @@
 
           <div class="ws-recovery-banner hidden" id="ws-recovery-banner" role="alert"></div>
           <div class="concurrency-strip hidden" id="concurrency-strip" aria-live="polite"></div>
+          <div class="goal-supervisor-bar hidden" id="goal-supervisor-bar" aria-live="polite"></div>
 
           <div class="stage-body" id="stage-body">
             <div class="timeline-scroll" id="timeline-scroll">
@@ -378,6 +380,10 @@
                 </div>
               </div>
               <p class="insp-help" id="hops-help">设为 0 可关闭自动接力。</p>
+              <label class="panel-row">高置信写入目标免确认启动
+                <input id="cfg-auto-start-goals" type="checkbox" role="switch" aria-describedby="auto-start-goals-help" />
+              </label>
+              <p class="insp-help" id="auto-start-goals-help">默认关闭。开启后，可写房间可能自动改文件。只读提案仍可直启，不提升房间权限。</p>
             </section>
             <section class="panel-group">
               <h3>当前工作区</h3>

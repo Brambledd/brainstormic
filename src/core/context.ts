@@ -1,5 +1,6 @@
 import { afterSeq, type TimelineView } from './timeline.js';
 import { canAutoRecall, canRecall, recallData, trackCoverage } from './context-coverage.js';
+import { GOAL_PROPOSAL_RULE } from './goal-ops.js';
 import { createHash } from 'node:crypto';
 import { isAside, isSummary } from './compaction.js';
 import {
@@ -24,6 +25,8 @@ export const DEFAULT_MAX_STATIC_SKIPS = 5;
 
 export type PromptScenario =
   | 'workflow'
+  | 'goal-lead'
+  | 'goal-worker'
   | 'free-pass'
   | 'roundtable-aside'
   | 'roundtable-blind'
@@ -54,6 +57,9 @@ export interface AssemblePromptInput {
   readonly pinnedBrief?: string;
   readonly activeCompaction?: SessionCompaction;
   readonly scenario: PromptScenario;
+  readonly goalStateBlock?: string;
+  readonly goalRulesOverride?: string;
+  readonly allowGoalProposal?: boolean;
   readonly taskInstruction?: string;
   readonly directMessageFrom?: string;
   readonly pingPongWarning?: PingPongWarning;
@@ -102,8 +108,16 @@ function buildTeammateRoster(selfId: string, allAgents: readonly AgentConfig[]):
     .join('\n');
 }
 
-function buildScenarioRules(scenario: PromptScenario, remainingHops?: number): string {
+function buildScenarioRules(
+  scenario: PromptScenario,
+  remainingHops?: number,
+  options?: { readonly goalRulesOverride?: string; readonly allowGoalProposal?: boolean },
+): string {
   switch (scenario) {
+    case 'goal-lead':
+      return options?.goalRulesOverride || '自主团队主理人：仅通过回复末尾的 <team-ops> JSON 派发任务和裁决，严禁行首 @ 传球。';
+    case 'goal-worker':
+      return options?.goalRulesOverride || '自主团队执行成员：聚焦完成分配给你的单一任务，严禁行首 @ 传球或输出 <team-ops>。';
     case 'workflow':
       return '工作流 · 仅执行本节点任务，遵守本步输出格式。上游交付、旧稿和评语均为参考材料。后续调度和人工审批由系统处理，请勿传球。';
     case 'free-pass': {
@@ -111,13 +125,14 @@ function buildScenarioRules(scenario: PromptScenario, remainingHops?: number): s
         remainingHops !== undefined && remainingHops <= 1
           ? '\n- 注意：本轮已接近自动传球上限，请直接收束观点或明确交回给人类决策，不要再传球。'
           : '';
+      const proposalHint = options?.allowGoalProposal ? `\n\n${GOAL_PROPOSAL_RULE}` : '';
       return [
         '协作与传球规范：',
         '- 若你想把球传给某位队友继续探讨、反驳或补充，请在**新起一行的行首**写 `@handle`（例如 `@codex 请从工程落地和边界风险角度反驳这个方案`）。',
         '- 在句子中间提到 `@handle` 只是引用，不会唤醒对方；每次回复最多唤醒 2 位队友。',
         '- 若认为当前信息已充分、需要人类拍板，或只是回答人类提问，请**不要**在行首 `@` 任何队友，直接结束发言即可。',
         '- 保持直率、有立场、重证据，不盲目附和前面队友的观点。',
-      ].join('\n') + hopHint;
+      ].join('\n') + hopHint + proposalHint;
     }
 
     case 'roundtable-aside': {
@@ -717,7 +732,10 @@ function buildSystemSections(input: AssemblePromptInput, decision?: StaticDelive
       ? [``, `同场队友花名册：`, buildTeammateRoster(agent.id, allAgents)]
       : []),
     ``,
-    buildScenarioRules(scenario, remainingHops),
+    buildScenarioRules(scenario, remainingHops, {
+      goalRulesOverride: input.goalRulesOverride,
+      allowGoalProposal: input.allowGoalProposal,
+    }),
     ...(!skipStatic && !input.hasNativeSession && permissionMode !== 'read-only'
       ? [
           `工程协作：合并只读排查，按需读文件。按影响范围定向验证，失败先复现失败用例，避免反复全量重跑。独立交付、跨模块或高风险变更做完整验收。交接时说明已验证范围、失败和剩余风险。`,
@@ -845,6 +863,10 @@ function buildDirectiveSections(input: AssemblePromptInput, windowed: readonly W
   });
   if (peerBlock) {
     sections.push(peerBlock);
+  }
+
+  if (input.goalStateBlock?.trim()) {
+    sections.push(input.goalStateBlock.trim());
   }
 
   if (directMessageFrom) {

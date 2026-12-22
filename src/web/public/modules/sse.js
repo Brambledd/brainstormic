@@ -38,6 +38,7 @@ import {
 } from './timeline.js';
 import { invalidateVisualCache } from './visuals.js';
 import { scheduleWorkflowPreview, syncWorkflowMonitor } from './workflow.js';
+import { renderGoalSupervisorBar, syncGoalProposalCards } from './goal.js';
 
 export function applyStateSync(snapshot, patch = false) {
   const prevWorkspaceId = state.workspaceId;
@@ -96,6 +97,7 @@ export function applyStateSync(snapshot, patch = false) {
   state.strictBlind = Boolean(snapshot.strictBlind);
   state.activeProtocol = snapshot.activeProtocol || null;
   state.workflowProgress = snapshot.workflowProgress || null;
+  state.goal = snapshot.goal || {};
   state.pinnedBrief = snapshot.pinnedBrief || '';
   state.verifiers = snapshot.verifiers || [];
   state.compaction = snapshot.compaction || null;
@@ -135,6 +137,11 @@ export function applyStateSync(snapshot, patch = false) {
   if (scopeChanged) {
     clearTelemetry();
     state.pingPongHit = false;
+    state.goalExpanded = false;
+    state.goalTab = 'board';
+    state.goalOpenDiffExpId = null;
+    state.goalDiffText = '';
+    state.dismissedGoalBarId = null;
     closeAllPopovers();
     el.rtSynth.selectedIndex = el.rtVerifier.selectedIndex = -1;
     renderTimelineFull();
@@ -157,6 +164,8 @@ export function applyStateSync(snapshot, patch = false) {
   }
   renderWorkspaceRecoveryBanner();
   renderConcurrencyStrip();
+  renderGoalSupervisorBar();
+  syncGoalProposalCards();
   renderHeaderAndConsole();
   if (!state.renamingSessionId) renderSessionList();
   renderNodesAndInspector();
@@ -436,8 +445,20 @@ export function handleWireEvent(ev) {
       syncWorkflowMonitor();
       break;
 
+    case 'goal_update':
+      state.goal = ev.goal || {};
+      if (state.goal?.activeGoal?.status === 'running') {
+        state.dismissedGoalBarId = null;
+      }
+      renderGoalSupervisorBar();
+      syncGoalProposalCards();
+      renderHeaderAndConsole();
+      break;
+
     case 'protocol_state':
-      if (!ev.protocol && state.activeProtocol === 'workflow') state.isBusy = state.activeTurns.size > 0;
+      if (!ev.protocol && (state.activeProtocol === 'workflow' || state.activeProtocol === 'goal')) {
+        state.isBusy = state.activeTurns.size > 0;
+      }
       if (!ev.protocol) state.workflowProgress = null;
       if (!ev.protocol) state.strictBlind = false;
       state.activeProtocol = ev.protocol || null;

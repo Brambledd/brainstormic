@@ -709,7 +709,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
               sessionId: expected || capturedScope.sessionId,
               epoch: capturedScope.epoch,
               reviewer: reviewer && { id: reviewer.id, name: reviewer.name },
-              refine: (id, patch) => room.refineCommit(id, patch),
+              refine: (id, patch) => hub.refineCommit(room, id, patch),
               readBody: () => readBody(!gitRead),
               checkRoom: () => checkRoom(!gitRead),
               setPanelVisible: (v, visible) => hub.setGitPanelVisible(v, visible, runtime.id, targetRoot.id),
@@ -1040,6 +1040,159 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/goal/accept') {
+        const body = await readBody(true);
+        const proposalId = typeof body.proposalId === 'string' ? body.proposalId.trim() : '';
+        if (!proposalId) {
+          sendJson(res, 400, { error: '缺少 proposalId' });
+          return;
+        }
+        requireIdleRoom();
+        const overrides = {
+          ...(typeof body.title === 'string' && body.title.trim() ? { title: body.title.trim() } : {}),
+          ...(typeof body.goal === 'string' && body.goal.trim() ? { goal: body.goal.trim() } : {}),
+          ...(typeof body.leadId === 'string' && body.leadId.trim() ? { leadId: body.leadId.trim() } : {}),
+          ...(Array.isArray(body.memberIds) ? { memberIds: body.memberIds.map(String) } : {}),
+          ...(typeof body.allowWrite === 'boolean' ? { allowWrite: body.allowWrite } : {}),
+          ...(typeof body.verifierId === 'string' ? { verifierId: body.verifierId.trim() || undefined } : {}),
+          ...(typeof body.maxTurns === 'number' ? { maxTurns: body.maxTurns } : {}),
+          ...(typeof body.maxDurationMinutes === 'number' ? { maxDurationMinutes: body.maxDurationMinutes } : {}),
+          ...(typeof body.initialNote === 'string' && body.initialNote.trim() ? { initialNote: body.initialNote.trim() } : {}),
+        };
+        startProtocol(res, () => room.acceptGoalProposal(proposalId, overrides));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/goal/dismiss') {
+        const body = await readBody(false);
+        const proposalId = typeof body.proposalId === 'string' ? body.proposalId.trim() : undefined;
+        room.dismissGoalProposal(proposalId);
+        sendJson(res, 200, { ok: true, goal: room.getGoalSnapshot() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/goal/start') {
+        const body = await readBody(true);
+        const goalText = typeof body.goal === 'string' ? body.goal.trim() : '';
+        if (!goalText) {
+          sendJson(res, 400, { error: '请填写自主推进目标' });
+          return;
+        }
+        requireIdleRoom();
+        startProtocol(res, () =>
+          room.startGoal({
+            title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : goalText.slice(0, 40),
+            goal: goalText,
+            leadId: typeof body.leadId === 'string' ? body.leadId.trim() : '',
+            memberIds: Array.isArray(body.memberIds) ? body.memberIds.map(String) : undefined,
+            allowWrite: body.allowWrite === true,
+            verifierId: typeof body.verifierId === 'string' && body.verifierId.trim() ? body.verifierId.trim() : undefined,
+            maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
+            maxDurationMinutes: typeof body.maxDurationMinutes === 'number' ? body.maxDurationMinutes : undefined,
+            metricName: typeof body.metricName === 'string' && body.metricName.trim() ? body.metricName.trim() : undefined,
+            metricDirection: body.metricDirection === 'min' ? 'min' : body.metricDirection === 'max' ? 'max' : undefined,
+            targetScore: typeof body.targetScore === 'number' ? body.targetScore : undefined,
+            baselineLocalScore: typeof body.baselineLocalScore === 'number' ? body.baselineLocalScore : undefined,
+            baselineExternalScore: typeof body.baselineExternalScore === 'number' ? body.baselineExternalScore : undefined,
+            initialNote: typeof body.initialNote === 'string' ? body.initialNote : undefined,
+          }),
+        );
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/goal/receipt') {
+        const body = await readBody(false);
+        const expId = typeof body.expId === 'string' ? body.expId.trim() : '';
+        const score = typeof body.score === 'number' ? body.score : Number(body.score);
+        if (!expId || !Number.isFinite(score)) {
+          sendJson(res, 400, { error: '请指定有效的实验 ID 与数值分数' });
+          return;
+        }
+        const outcome = room.recordGoalExternalReceipt({
+          expId,
+          score,
+          label: typeof body.label === 'string' ? body.label : undefined,
+          note: typeof body.note === 'string' ? body.note : undefined,
+          receiptId: typeof body.receiptId === 'string' ? body.receiptId : undefined,
+        });
+        if (body.resume === true && room.getGoalSnapshot().activeGoal?.status === 'paused') {
+          requireIdleRoom();
+          const addTurns = typeof body.addTurns === 'number' ? body.addTurns : undefined;
+          const addMinutes = typeof body.addMinutes === 'number' ? body.addMinutes : undefined;
+          startProtocol(res, () => room.resumeGoal({ addTurns, addMinutes }));
+          return;
+        }
+        sendJson(res, 200, { ok: true, outcome, goal: room.getGoalSnapshot() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/goal/experiment/promote') {
+        const body = await readBody(true);
+        const expId = typeof body.expId === 'string' ? body.expId.trim() : '';
+        if (!expId) {
+          sendJson(res, 400, { error: '缺少 expId' });
+          return;
+        }
+        const result = await room.promoteGoalExperiment(expId);
+        if (!result.ok) {
+          sendJson(res, 409, { error: result.reason || '合并实验到主线失败', goal: room.getGoalSnapshot() });
+          return;
+        }
+        runtime.invalidateAllGit('experiment_promoted');
+        sendJson(res, 200, { ok: true, result, goal: room.getGoalSnapshot() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/goal/experiment/reject') {
+        const body = await readBody(false);
+        const expId = typeof body.expId === 'string' ? body.expId.trim() : '';
+        if (!expId) {
+          sendJson(res, 400, { error: '缺少 expId' });
+          return;
+        }
+        await room.rejectGoalExperiment(expId, typeof body.reason === 'string' ? body.reason : undefined);
+        sendJson(res, 200, { ok: true, goal: room.getGoalSnapshot() });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/goal/experiment/diff') {
+        const expId = parsedUrl.searchParams.get('expId')?.trim() || '';
+        if (!expId) {
+          sendJson(res, 400, { error: '缺少 expId' });
+          return;
+        }
+        const diffRes = await room.getGoalExperimentDiff(expId);
+        if (!diffRes.ok) {
+          sendJson(res, 404, { error: diffRes.error || '无法读取实验差异' });
+          return;
+        }
+        sendJson(res, 200, diffRes);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/goal/pause') {
+        const body = await readBody(false);
+        const paused = room.pauseGoal(body.immediate === true);
+        sendJson(res, 200, { ok: paused, goal: room.getGoalSnapshot() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/goal/resume') {
+        const body = await readBody(false);
+        requireIdleRoom();
+        const note = typeof body.note === 'string' ? body.note : undefined;
+        const addTurns = typeof body.addTurns === 'number' ? body.addTurns : undefined;
+        const addMinutes = typeof body.addMinutes === 'number' ? body.addMinutes : undefined;
+        startProtocol(res, () => room.resumeGoal({ note, addTurns, addMinutes }));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/goal/stop') {
+        const stopped = room.stopGoal();
+        sendJson(res, 200, { ok: stopped, goal: room.getGoalSnapshot() });
+        return;
+      }
+
       if (method === 'POST' && pathname === '/api/roundtable') {
         const body = await readBody(true);
         const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
@@ -1340,10 +1493,6 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
 
       if (method === 'DELETE' && agentItemMatch?.[1]) {
-        if (hub.anyRuntimeBusy) {
-          sendJson(res, 409, { error: '当前有模型正在运行，请先等待完成或中止后再删除节点。' });
-          return;
-        }
         const ok = hub.deleteAgent(decodeURIComponent(agentItemMatch[1]));
         if (!ok) {
           sendJson(res, 404, { error: '未找到指定 Agent' });
@@ -1356,6 +1505,10 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       if (method === 'PATCH' && pathname === '/api/config') {
         const body = await readBody(true);
         const cfg = room.getConfig();
+        const priorAutoStart = cfg.autoStartGoals;
+        if (body.autoStartGoals !== undefined && typeof body.autoStartGoals !== 'boolean') {
+          throw new RequestError(400, '免确认启动设置必须是布尔值。');
+        }
 
         const fallbackTarget = isFallbackTarget(body.fallbackTarget) ? body.fallbackTarget : undefined;
         const maxAutoHops =
@@ -1462,6 +1615,10 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           cfg.turnTimeoutMs = turnTimeoutMs;
           edited.push('turnTimeoutMs');
         }
+        if (typeof body.autoStartGoals === 'boolean') {
+          cfg.autoStartGoals = body.autoStartGoals;
+          edited.push('autoStartGoals');
+        }
         if (permissionMode !== undefined) {
           if (room.setPermissionMode(permissionMode)) runtime.resetBindings(room);
           runtime.invalidateAllGit('permission_change');
@@ -1475,7 +1632,12 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           presetApplied = hub.applySharedPreset(body.presetId);
         }
 
-        if (edited.length > 0) hub.persistWorkspacePreferences(runtime, edited);
+        try {
+          if (edited.length > 0) hub.persistWorkspacePreferences(runtime, edited);
+        } catch (error) {
+          if (edited.includes('autoStartGoals')) cfg.autoStartGoals = priorAutoStart;
+          throw error;
+        }
         if (presetApplied) {
           hub.broadcastStateSync();
         } else {

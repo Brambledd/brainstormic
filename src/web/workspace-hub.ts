@@ -110,6 +110,7 @@ export class WorkspaceHub {
   readonly isRemote: boolean;
   private readonly adapters: ReadonlyMap<AdapterKind, AgentAdapter>;
   private readonly sharedAgents: AgentConfig[];
+  private readonly commitReviews = new Set<{ agentId: string }>();
   private readonly startupConfigPath?: string;
   private readonly roomCloseTimeoutMs: number;
   private readonly runtimes = new Map<string, WorkspaceRuntime>();
@@ -249,6 +250,7 @@ export class WorkspaceHub {
       allowEdit: rec.preferences.permissionMode !== 'read-only',
       fallbackTarget: rec.preferences.fallbackTarget,
       maxAutoHops: rec.preferences.maxAutoHops,
+      autoStartGoals: rec.preferences.autoStartGoals === true,
       maxTurnsPerWave: rec.preferences.maxTurnsPerWave ?? DEFAULT_CONFIG.maxTurnsPerWave,
       maxWaveTokens: rec.preferences.maxWaveTokens ?? DEFAULT_CONFIG.maxWaveTokens,
       maxWaveDurationMs: rec.preferences.maxWaveDurationMs ?? DEFAULT_CONFIG.maxWaveDurationMs,
@@ -1658,9 +1660,35 @@ export class WorkspaceHub {
     return agent;
   }
 
+  // Commit reviews run outside the turn scheduler and can outlive a room switch.
+  async refineCommit(room: BrainstormRoom, agentId: string, patch: string): Promise<string> {
+    const review = { agentId };
+    this.commitReviews.add(review);
+    try {
+      return await room.refineCommit(agentId, patch);
+    } finally {
+      this.commitReviews.delete(review);
+    }
+  }
+
+  private isAgentRunning(id: string): boolean {
+    for (const review of this.commitReviews) {
+      if (review.agentId === id) return true;
+    }
+    for (const runtime of this.runtimes.values()) {
+      for (const room of runtime.rooms.values()) {
+        if (room.getBusyAgentIds().includes(id)) return true;
+      }
+    }
+    return false;
+  }
+
   deleteAgent(id: string): boolean {
     const idx = this.sharedAgents.findIndex((a) => a.id === id);
     if (idx === -1) return false;
+    if (this.isAgentRunning(id)) {
+      throw new RequestError(409, `智能体「${this.sharedAgents[idx]!.name}」正在执行任务，请等它完成或中止该任务后再删除。`);
+    }
     this.sharedAgents.splice(idx, 1);
     for (const rt of this.runtimes.values()) rt.removeDeletedAgentEverywhere(id);
     this.startupRuntime.persistStartupConfig();
@@ -1731,6 +1759,7 @@ export class WorkspaceHub {
       workspaceConcurrencyExplicit: runtime.workspaceConcurrencyExplicit,
       fallbackTarget: runtime.config.fallbackTarget,
       maxAutoHops: runtime.config.maxAutoHops,
+      autoStartGoals: runtime.config.autoStartGoals === true,
       ...(runtime.config.maxTurnsPerWave !== undefined ? { maxTurnsPerWave: runtime.config.maxTurnsPerWave } : {}),
       ...(runtime.config.maxWaveTokens !== undefined ? { maxWaveTokens: runtime.config.maxWaveTokens } : {}),
       ...(runtime.config.maxWaveDurationMs !== undefined ? { maxWaveDurationMs: runtime.config.maxWaveDurationMs } : {}),

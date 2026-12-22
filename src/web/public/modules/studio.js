@@ -609,7 +609,7 @@ export function bindStudioEvents() {
   el.btnDeleteNode?.addEventListener('click', async () => {
     if (!state.studioEditingId) return;
     const targetId = state.studioEditingId;
-    if (!window.confirm(`从全局配置中永久删除智能体「${el.fName.value}」？所有讨论室的历史消息会保留，但该智能体将不能再参与讨论。`)) return;
+    if (!window.confirm(`从全局配置中永久删除智能体「${el.fName.value}」？所有讨论室会保留历史消息，并取消该智能体尚未开始的任务。`)) return;
     try {
       await apiFetch(`/api/agents/${encodeURIComponent(targetId)}`, { method: 'DELETE' });
       toast(`已移除智能体 ${targetId}`);

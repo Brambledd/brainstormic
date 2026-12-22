@@ -972,14 +972,15 @@ export function updatePrimaryButton() {
   routePreview = { text, routing, session: curScope };
   const blockedByWorkspace = Boolean(state.removedWorkspace || (state.workspaceAvailability && state.workspaceAvailability !== 'ready'));
   const workflow = state.activeProtocol === 'workflow';
-  document.getElementById('stop-all').classList.toggle('hidden', !busy || (hasText && !workflow));
+  const isGoal = state.activeProtocol === 'goal';
+  document.getElementById('stop-all').classList.toggle('hidden', !busy || (hasText && !workflow && !isGoal));
   el.btnPrimaryAction.disabled = !hasText || blockedByWorkspace;
   el.btnPrimaryAction.classList.remove('mode-abort', 'mode-steer', 'mode-concurrent', 'mode-inbox');
   const isRoundtable = state.activeProtocol === 'roundtable';
   const isVote = state.activeProtocol === 'vote';
   const allTargetsRunningAside =
     targets.length > 0 && targets.every((a) => state.activeTurns.get(a.id)?.isAside);
-  const canForceSteer = !state.activeQuote?.expectedAgentId && busy && hasText && !isVote && !workflow && (!isRoundtable || allTargetsRunningAside);
+  const canForceSteer = !state.activeQuote?.expectedAgentId && busy && hasText && !isVote && !workflow && !isGoal && (!isRoundtable || allTargetsRunningAside);
   if (el.btnForceSteer) {
     el.btnForceSteer.classList.toggle('hidden', !canForceSteer);
   }
@@ -1000,6 +1001,13 @@ export function updatePrimaryButton() {
         el.btnPrimaryAction.disabled = true;
         el.btnPrimaryAction.textContent = '工作流运行中';
         el.btnPrimaryAction.title = '请等待当前工作流完成或停止本会话';
+        return;
+      }
+      if (isGoal) {
+        el.btnPrimaryAction.disabled = blockedByWorkspace;
+        el.btnPrimaryAction.classList.add('mode-inbox');
+        el.btnPrimaryAction.textContent = '发送插话';
+        el.btnPrimaryAction.title = '向自主团队注入监督者补充指令（实时递纸条 + 下轮必读）';
         return;
       }
       if (isVote) {

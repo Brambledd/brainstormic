@@ -28,6 +28,7 @@ import {
 } from './state.js';
 import { resolveAgentDisplayName, resolveAgentHandle, resolveAgentVisual } from './visuals.js';
 import { openForkFromWorktreeDialog } from './worktrees.js';
+import { renderGoalProposalCard } from './goal.js';
 
 let hooks = {
   setComposerMode: () => {},
@@ -254,6 +255,9 @@ export function renderHeaderAndConsole() {
   const busy = state.isBusy || state.activeTurns.size > 0;
   if (state.executionRootId !== 'primary' && state.executionAvailable === false) {
     el.stateLabel.textContent = '工作树不可用 · 只读历史';
+  } else if (state.activeProtocol === 'goal') {
+    const r = state.goal?.activeGoal?.round || 1;
+    el.stateLabel.textContent = `自主推进 · 第 ${r} 轮`;
   } else if (state.workflowProgress?.steps.some(s => s.status === 'approval')) {
     el.stateLabel.textContent = state.activeTurns.size ? '运行中 · 待审批' : '等待人工审批';
   } else if (state.waitingForWorkspace) {
@@ -733,7 +737,17 @@ export function appendMessageCard(msg, scroll = true) {
     : msg.phase === 'workflow:approval' ? '人工审批'
     : msg.phase === 'workflow:decision' ? '审批结果'
     : msg.phase === 'workflow:round' ? '轮次评价'
-    : msg.phase === 'workflow:end' ? '结束 · ' + msg.meta?.workflowName : '';
+    : msg.phase === 'workflow:end' ? '结束 · ' + msg.meta?.workflowName
+    : msg.phase === 'goal:start' ? '自主推进 · 启动'
+    : msg.phase === 'goal:resume' ? '自主推进 · 续跑'
+    : msg.phase === 'goal:paused' ? '自主推进 · 暂停'
+    : msg.phase === 'goal:end' ? '自主推进 · 结束'
+    : msg.phase === 'goal:supervisor' ? '监督者插话'
+    : msg.phase === 'goal:receipt' ? '外部回执'
+    : msg.phase === 'goal:experiment' ? '实验晋级'
+    : msg.phase?.startsWith('goal:round-') ? `自主推进 · 第 ${msg.meta?.goalRound || ''} 轮规划`
+    : msg.phase === 'goal:lead-repair' ? '自主推进 · 补正指令'
+    : msg.phase?.startsWith('goal:task-') ? `自主任务 · ${msg.meta?.goalTaskId || ''}` : '';
   const phaseBadge = isAsideMsg
     ? '<span class="msg-badge badge-aside">旁路协作</span>'
     : msg.phase
@@ -922,6 +936,17 @@ export function appendMessageCard(msg, scroll = true) {
     button.textContent = msg.phase === 'workflow:approval' ? '查看审批' : '查看运行图';
     button.addEventListener('click', () => hooks.openWorkflowRun(msg.meta.runId, msg.meta.approvalNode));
     card.append(button);
+  }
+  if (Array.isArray(msg.meta?.goalOpsSummary) && msg.meta.goalOpsSummary.length > 0) {
+    const chips = document.createElement('div');
+    chips.className = 'goal-ops-chips';
+    chips.innerHTML = msg.meta.goalOpsSummary
+      .map((line) => `<span class="goal-ops-chip">${escapeAttr(line)}</span>`)
+      .join('');
+    card.append(chips);
+  }
+  if (msg.meta?.goalProposal) {
+    renderGoalProposalCard(card, msg);
   }
   renderMessageImages(card, msg);
   if (msg.role !== 'system') renderReceipts(card);

@@ -17,6 +17,26 @@ import { callLimit, compileWorkflow, WorkflowError, type SavedWorkflow } from '.
 import type { WorkflowProgress } from './workflow-runner.js';
 import { executeWorkflowRound } from './workflow-executor.js';
 import { WorkflowIteration } from './workflow-iteration.js';
+import { GoalController, createInitialGoalState } from './goal-controller.js';
+import {
+  buildGoalLeadRules,
+  buildGoalWorkerRules,
+  parseGoalProposal,
+  parseTeamOps,
+  visibleGoalReply,
+} from './goal-ops.js';
+import { ensureExperimentLedger, recordExternalReceipt } from './goal-experiments.js';
+import {
+  checkExperimentWorktreeEligibility,
+  cleanupExperimentWorktree,
+  createExperimentWorktree,
+  finalizeExperimentWorktree,
+  getExperimentDiff,
+  promoteExperimentToMainline,
+} from './goal-worktree.js';
+import { GitDriver } from './git/driver.js';
+import { cloneGoalSnapshot, isGoalActive } from './goal-store.js';
+import type { ExternalReceiptInput, GoalState, ResumeGoalOptions, SessionGoalSnapshot, StartGoalInput } from './goal-types.js';
 import { DEFAULT_CONTEXT_POLICY, resolveSecretValue } from './config.js';
 import { PassLoopTracker } from './guards.js';
 import { TurnInboxManager } from './inbox.js';
@@ -122,6 +142,7 @@ interface WaveBudget {
 
 interface WaveContext {
   roundtableSessions?: Map<string, AgentSessionSlot>;
+  readonly deletedAgentIds: Set<string>;
   readonly waveId: string;
   readonly signal: AbortSignal;
   readonly controller: AbortController;
@@ -140,6 +161,9 @@ interface TurnExecutionOptions {
   readonly scenario: PromptScenario;
   readonly hop: number;
   readonly phase?: string;
+  readonly goalStateBlock?: string;
+  readonly goalRulesOverride?: string;
+  readonly allowGoalProposal?: boolean;
   readonly taskInstruction?: string;
   readonly directMessageFrom?: string;
   readonly pingPongWarning?: PingPongWarning;
@@ -147,6 +171,8 @@ interface TurnExecutionOptions {
   readonly visibleMessagesSnapshot?: RoomSnapshot;
   /** Force this turn into read-only observer mode when supported by the adapter. */
   readonly forceReadOnly?: boolean;
+  /** Dedicated working directory for an isolated Git worktree experiment turn. */
+  readonly cwdOverride?: string;
   /** Marks a concurrent roundtable-aside turn so targeted steer & live UI distinguish it. */
   readonly isAside?: boolean;
   /** Override persisted Message.phase independently of TurnRecord/LiveCard phase label. */
@@ -425,6 +451,10 @@ export class BrainstormRoom {
   private blindPhase: 'strict' | 'collaborative' | null = null;
   private activeProtocol: ActiveProtocol | null = null;
   private workflowProgress?: WorkflowProgress;
+  private goalSnapshot: SessionGoalSnapshot = {};
+  private activeGoalController: GoalController | null = null;
+  private readonly proposalCapturedWaves = new Set<string>();
+  private pendingAutoStartProposalId: string | null = null;
   private readonly approvals = new Map<string, { round?: number; attempt: number; decide: (approved: boolean) => void }>();
   /** Every agent turn started in this room, in start order — the room's execution history. */
   private readonly turns: TurnRecord[] = [];
@@ -561,6 +591,9 @@ export class BrainstormRoom {
       // state after a reload follow exactly the rules a live room does.
       this.turns.push(...rebuildTurns(options.existingSession.messages, options.existingSession.turns));
       this.decisionLedger = options.existingSession.decisionLedger;
+      if (options.existingSession.goal) {
+        this.goalSnapshot = cloneGoalSnapshot(options.existingSession.goal);
+      }
     } else {
       const now = Date.now();
       const id = options.sessionId ?? `bs-${new Date(now).toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
@@ -888,6 +921,9 @@ export class BrainstormRoom {
 
   /** Clean up references in memory when an agent is permanently deleted from global config. */
   removeDeletedAgentId(agentId: string): void {
+    // Serial batches and workflows retain snapshots, even if the id is later reused.
+    for (const wave of this.activeWaves.values()) wave.waveContext.deletedAgentIds.add(agentId);
+    for (const waiter of this.pendingAgentWaiters.get(agentId) ?? []) waiter.controller.abort();
     if (this.meta.memberIds !== undefined && this.meta.memberIds.includes(agentId)) {
       this.meta.memberIds = this.meta.memberIds.filter((id) => id !== agentId);
       if (this.persisted) {
@@ -1003,6 +1039,12 @@ export class BrainstormRoom {
       this.store?.appendVerifyStale(this.meta.id, staleIds, reason);
       this.emit({ type: 'verify_stale', messageIds: staleIds, ...(reason ? { reason } : {}) });
     }
+    const lastV = this.goalSnapshot.activeGoal?.lastVerification;
+    if (lastV && !lastV.stale) {
+      lastV.stale = true;
+      lastV.staleReason = reason;
+      this.persistAndEmitGoal();
+    }
     return staleIds.length;
   }
 
@@ -1018,6 +1060,12 @@ export class BrainstormRoom {
       this.ensurePersisted();
       this.store?.appendVerifyStale(this.meta.id, staleIds, reason);
       this.emit({ type: 'verify_stale', messageIds: staleIds, reason });
+    }
+    const lastV = this.goalSnapshot.activeGoal?.lastVerification;
+    if (lastV && !lastV.stale && staleIds.length > 0) {
+      lastV.stale = true;
+      lastV.staleReason = reason;
+      this.persistAndEmitGoal();
     }
     return staleIds.length;
   }
@@ -1736,7 +1784,7 @@ export class BrainstormRoom {
 
     // One id per wave: every turn it starts carries it (see `TurnRecord`).
     const waveId = randomUUID();
-    const waveContext: WaveContext = { waveId, signal: controller.signal, controller, budget };
+    const waveContext: WaveContext = { waveId, signal: controller.signal, controller, budget, deletedAgentIds: new Set() };
     const wavePromise = fn(waveContext);
     const record: ActiveWaveRecord = { waveId, kind, controller, promise: wavePromise, waveContext };
     this.activeWaves.set(waveId, record);
@@ -1745,6 +1793,18 @@ export class BrainstormRoom {
     } finally {
       if (durationTimer) clearTimeout(durationTimer);
       this.activeWaves.delete(waveId);
+      this.proposalCapturedWaves.delete(waveId);
+      if (
+        this.pendingAutoStartProposalId &&
+        this.activeWaves.size === 0 &&
+        this.lifecycle === 'active'
+      ) {
+        const autoProposalId = this.pendingAutoStartProposalId;
+        this.pendingAutoStartProposalId = null;
+        queueMicrotask(() => {
+          void this.acceptGoalProposal(autoProposalId).catch(() => undefined);
+        });
+      }
     }
   }
 
@@ -2169,6 +2229,9 @@ export class BrainstormRoom {
 
   private async executeAgentTurn(opts: TurnExecutionOptions): Promise<TurnOutcome> {
     const { scenario, hop, phase, taskInstruction, directMessageFrom, pingPongWarning, signal, waveContext } = opts;
+    if (waveContext?.deletedAgentIds.has(opts.agent.id) || !this.config.agents.some(a => a.id === opts.agent.id)) {
+      return { agent: opts.agent, status: 'canceled', error: `智能体「${opts.agent.name}」已删除。` };
+    }
     // Keep the persisted binding in sync with the actual request if speed changes mid-turn.
     const agent = opts.agent.adapter === 'codex' ? { ...opts.agent } : opts.agent;
     const adapter = this.adapters.get(agent.adapter);
@@ -2277,6 +2340,14 @@ export class BrainstormRoom {
             return { agent, status: 'failed', error };
           }
           effectivePermissionMode = 'read-only';
+          writeScope = 'none';
+          hasWriteLease = false;
+          break;
+        }
+
+        if (opts.cwdOverride) {
+          // Isolated worktree experiment executes strictly inside its own Git worktree directory.
+          effectivePermissionMode = currentConfiguredPerm;
           writeScope = 'none';
           hasWriteLease = false;
           break;
@@ -2486,7 +2557,7 @@ export class BrainstormRoom {
           text: `🔒 ${writeLeaseHolderName} 正在持有工作区写锁，${agent.name} 本轮自动以只读参谋视角并发参与。`,
         });
       }
-      const isolated = scenario === 'workflow' || !!opts.compacting;
+      const isolated = scenario === 'workflow' || !!opts.compacting || Boolean(opts.cwdOverride);
       const roundtable = waveContext?.roundtableSessions;
       const slotKind = roundtable ? 'roundtable' : opts.compacting ? 'compaction' : isolated ? 'workflow' :
         scenario === 'roundtable-aside' ? 'aside' : downgradedToReadOnly ? 'observer' : 'primary';
@@ -2761,6 +2832,9 @@ export class BrainstormRoom {
             memoryChanged: !isolated && (revoked || (!!this.activeCompaction && !activeCompaction)),
             ...((!isolated || opts.compacting === 'final') && activeCompaction ? { activeCompaction } : {}),
             scenario,
+            ...(opts.goalStateBlock ? { goalStateBlock: opts.goalStateBlock } : {}),
+            ...(opts.goalRulesOverride ? { goalRulesOverride: opts.goalRulesOverride } : {}),
+            ...(opts.allowGoalProposal ? { allowGoalProposal: true } : {}),
             taskInstruction: reviewSeqs.length
               ? [taskInstruction, '以下历史纸条投递结果不明，请先核对当前状态，避免重复执行已有副作用的操作：' +
                   reviewSeqs.map(seq => '#' + seq).join('、')].filter(Boolean).join('\n')
@@ -2824,7 +2898,7 @@ export class BrainstormRoom {
             prompt: usePaths ? prompt + imageInstructions(images.map(image => image.path)) : prompt,
             ...(images.length ? { images } : {}),
             ...(structuredPrompt ? { structuredPrompt } : {}),
-            cwd: this.cwd,
+            cwd: opts.cwdOverride ?? this.cwd,
             sessionId: runtimeState.sessionId,
             permissionMode: effectivePermissionMode,
             allowEdit: effectivePermissionMode !== 'read-only',
@@ -2883,7 +2957,11 @@ export class BrainstormRoom {
               if (ttftMs === undefined) ttftMs = Math.max(0, Date.now() - attemptStartedAt);
               accumulated += event.text;
               const body = requestNotes ? visibleReply(accumulated, activeEntry.text.length) : accumulated;
-              const visible = acceptRecallRequest ? visibleRecallReply(body) : body;
+              const withoutRecall = acceptRecallRequest ? visibleRecallReply(body) : body;
+              const visible =
+                scenario === 'goal-lead' || scenario === 'goal-worker' || opts.allowGoalProposal
+                  ? visibleGoalReply(withoutRecall, activeEntry.text.length)
+                  : withoutRecall;
               const delta = visible.slice(activeEntry.text.length);
               activeEntry.text = visible;
               activeEntry.tool = undefined;
@@ -2994,9 +3072,46 @@ export class BrainstormRoom {
       const durationMs = Date.now() - startedAt;
       const rawReply = (accumulated || finalOverride || '').trim();
       const { content: body, notes } = requestNotes ? parseNotes(rawReply) : { content: rawReply, notes: [] };
-      const { content: partialContent, requested } = acceptRecallRequest && nextCoverage
+      const { content: recalledContent, requested } = acceptRecallRequest && nextCoverage
         ? parseRecallReply(body, nextCoverage)
         : { content: body, requested: autoRecall && !ordinary ? runtimeState.coverage?.requested ?? [] : [] };
+      let partialContent = recalledContent;
+      let goalExtraMeta: Record<string, unknown> | undefined;
+      let capturedProposal: import('./goal-types.js').GoalProposal | undefined;
+
+      if (!turnSignal.aborted && !errorMessage && partialContent) {
+        if (scenario === 'goal-lead' && this.goalSnapshot.activeGoal) {
+          const parsedOps = parseTeamOps(partialContent, {
+            goal: this.goalSnapshot.activeGoal,
+            agents: this.getEnabledAgents(),
+            verifiers: this.getAvailableVerifiers(),
+          });
+          goalExtraMeta = {
+            rawGoalContent: partialContent,
+            ...(parsedOps.summaryLines.length ? { goalOpsSummary: parsedOps.summaryLines } : {}),
+            ...(parsedOps.error ? { goalOpsError: parsedOps.error } : {}),
+          };
+          partialContent = parsedOps.content || parsedOps.summaryLines.join('；') || '（已提交本轮调度指令）';
+        } else if (scenario === 'goal-worker') {
+          partialContent = visibleGoalReply(partialContent) || partialContent;
+        } else if (scenario === 'free-pass' && opts.allowGoalProposal && !this.proposalCapturedWaves.has(opts.waveId)) {
+          const parsedProposal = parseGoalProposal(partialContent, {
+            sourceAgentId: agent.id,
+            sourceMessageSeq: this.nextSeq,
+            agents: this.getEnabledAgents(),
+            verifiers: this.getAvailableVerifiers(),
+            allowRoomWrite: this.config.permissionMode !== 'read-only',
+          });
+          if (parsedProposal.proposal) {
+            this.proposalCapturedWaves.add(opts.waveId);
+            capturedProposal = parsedProposal.proposal;
+            goalExtraMeta = { goalProposal: parsedProposal.proposal };
+            partialContent = parsedProposal.content || `建议开启自主推进：${parsedProposal.proposal.title}`;
+          } else if (parsedProposal.error) {
+            partialContent = parsedProposal.content || partialContent;
+          }
+        }
+      }
       let commitNotes: ReturnType<typeof bindNotes> = [];
 
       const canCommitHandoff = () => {
@@ -3065,6 +3180,7 @@ export class BrainstormRoom {
       }
       const extraMeta = {
         ...(opts.messageMeta ?? {}),
+        ...(goalExtraMeta ?? {}),
         sessionSlot: slotKind,
         turnId: turn.id,
         ...(wsChanges ? { workspaceChanges: wsChanges } : {}),
@@ -3186,6 +3302,21 @@ export class BrainstormRoom {
       }
 
       const saved = saveReply(partialContent);
+      if (capturedProposal) {
+        const finalizedProposal =
+          capturedProposal.sourceMessageSeq === saved.seq
+            ? capturedProposal
+            : { ...capturedProposal, sourceMessageSeq: saved.seq };
+        this.goalSnapshot.pendingProposal = finalizedProposal;
+        this.persistAndEmitGoal();
+        if (
+          finalizedProposal.autoStartHint &&
+          (!finalizedProposal.allowWrite || this.config.autoStartGoals === true) &&
+          !isGoalActive(this.goalSnapshot.activeGoal)
+        ) {
+          this.pendingAutoStartProposalId = finalizedProposal.id;
+        }
+      }
       // Message listeners can change membership or permission synchronously.
       if (!canCommitHandoff() || (handoff && turnSignal.aborted)) {
         const error = '交接提交前绑定发生变化，已停止切换，请核对本轮操作。';
@@ -3350,6 +3481,9 @@ export class BrainstormRoom {
     let hop = 0;
     const maxHops = asideOptions ? Math.min(this.config.maxAutoHops, asideOptions.maxHops) : this.config.maxAutoHops;
 
+    const allowGoalProposal =
+      !asideOptions && this.canProposeGoalInFreePass(this.getLastUserMessageText());
+
     while (currentBatch.length > 0 && !wave.signal.aborted && !wave.budget.trippedReason) {
       // Writable free-pass siblings cooperate in sequence. Parallel peers (read-only or aside) share a snapshot.
       const stepSnapshot =
@@ -3377,6 +3511,7 @@ export class BrainstormRoom {
                 directMessageFrom: item.fromName,
                 pingPongWarning: item.warning,
                 taskInstruction: item.taskInstruction,
+                allowGoalProposal: allowGoalProposal && hop === 0 && !this.proposalCapturedWaves.has(wave.waveId),
                 visibleMessagesSnapshot: stepSnapshot,
                 ...(asideOptions
                   ? {
@@ -3733,8 +3868,62 @@ export class BrainstormRoom {
     quote?: MessageQuote;
   } = {}) {
     const mode = options.mode ?? 'auto';
-    this.assertFreePassAllowed('auto');
     const trimmed = text.trim();
+
+    // During an active autonomous goal, user messages act as supervisor guidance:
+    // appended to the goal's supervisorNotes AND delivered via mid-turn inbox to running agents.
+    if (this.activeProtocol === 'goal' && this.goalSnapshot.activeGoal?.status === 'running') {
+      this.assertAcceptsWork();
+      if (!trimmed) throw new TaskNotAcceptedError('消息不能为空。');
+      const images = options.images && saveImages(this.memoryCwd, options.images);
+      const userMsg = this.addMessage({
+        role: 'user',
+        senderId: 'user',
+        senderName: 'You',
+        content: trimmed,
+        ...(images && { images }),
+        phase: 'goal:supervisor',
+        meta: {
+          goalId: this.goalSnapshot.activeGoal.id,
+          supervisorNote: true,
+          ...(options.quote ? { quote: options.quote } : {}),
+        },
+      });
+      this.goalSnapshot.activeGoal.supervisorNotes.push({
+        seq: userMsg.seq,
+        content: trimmed,
+        createdAt: Date.now(),
+      });
+      this.persistAndEmitGoal();
+
+      const inboxTargets: string[] = [];
+      for (const agentId of this.busyTurnByAgent.keys()) {
+        const agent = this.getEnabledAgents().find((a) => a.id === agentId);
+        if (!agent) continue;
+        const ok = this.enqueueToRunningAgent(agent, {
+          seq: userMsg.seq,
+          fromId: 'user',
+          fromName: 'You（监督者）',
+          content: trimmed,
+          priority: options.priority ?? 'urgent',
+        });
+        if (ok) inboxTargets.push(agent.id);
+      }
+      this.emit({
+        type: 'notice',
+        level: 'info',
+        text: inboxTargets.length
+          ? '已向运行中的自主团队注入监督者补充指令（实时递纸条 + 下一轮必读）。'
+          : '已记录监督者补充指令，主理人将在下一轮规划中立即响应。',
+      });
+      return {
+        inboxTargets,
+        startedTargets: [] as string[],
+        completion: Promise.resolve({ mode: 'inbox' as const, inboxTargets, startedTargets: [] as string[] }),
+      };
+    }
+
+    this.assertFreePassAllowed('auto');
     const enabled = this.getEnabledAgents();
     const resolved = this.resolveUserTargets(trimmed, enabled);
     if (resolved.missingNames.length > 0) {
@@ -4219,6 +4408,464 @@ export class BrainstormRoom {
           }) } });
       }
     });
+  }
+
+  getGoalSnapshot(): SessionGoalSnapshot {
+    return cloneGoalSnapshot(this.goalSnapshot);
+  }
+
+  private persistAndEmitGoal(): void {
+    this.ensurePersisted();
+    const copy = cloneGoalSnapshot(this.goalSnapshot);
+    this.store?.appendGoalState(this.meta.id, copy);
+    this.emit({ type: 'goal_update', goal: copy });
+  }
+
+  private getUserMessageCount(): number {
+    let count = 0;
+    for (const m of this.messages) {
+      if (m.role === 'user') count += 1;
+    }
+    return count;
+  }
+
+  private getLastUserMessageText(): string {
+    for (let i = this.messages.length - 1; i >= 0; i -= 1) {
+      if (this.messages[i]?.role === 'user') return this.messages[i]!.content;
+    }
+    return '';
+  }
+
+  private canProposeGoalInFreePass(userText?: string): boolean {
+    if (this.activeProtocol !== null) return false;
+    if (isGoalActive(this.goalSnapshot.activeGoal)) return false;
+    const cooldownUntil = this.goalSnapshot.proposalCooldownUntilUserCount;
+    if (typeof cooldownUntil === 'number' && this.getUserMessageCount() < cooldownUntil) {
+      return Boolean(userText && /自主推进|自主执行|开启\s*rsi|自动迭代|自己跑|自主研究/i.test(userText));
+    }
+    return true;
+  }
+
+  dismissGoalProposal(proposalId?: string): void {
+    const pending = this.goalSnapshot.pendingProposal;
+    if (!pending || pending.status !== 'pending') return;
+    if (proposalId && pending.id !== proposalId) return;
+    pending.status = 'dismissed';
+    this.goalSnapshot.proposalCooldownUntilUserCount = this.getUserMessageCount() + 3;
+    this.persistAndEmitGoal();
+  }
+
+  async acceptGoalProposal(proposalId: string, overrides?: Partial<StartGoalInput>): Promise<GoalState> {
+    const pending = this.goalSnapshot.pendingProposal;
+    if (!pending || pending.id !== proposalId || pending.status !== 'pending') {
+      throw new TaskNotAcceptedError('该自主推进提案已处理或已过期。');
+    }
+    const leadId = overrides?.leadId ?? pending.leadId;
+    const defaultMembers = [pending.leadId, ...pending.memberIds].filter(
+      (id, idx, arr) => id !== leadId && arr.indexOf(id) === idx,
+    );
+    const input: StartGoalInput = {
+      title: overrides?.title ?? pending.title,
+      goal: overrides?.goal ?? pending.goal,
+      leadId,
+      memberIds: overrides?.memberIds ?? defaultMembers,
+      allowWrite: overrides?.allowWrite ?? pending.allowWrite,
+      verifierId: overrides?.verifierId ?? pending.verifierId,
+      maxTurns: overrides?.maxTurns ?? pending.maxTurns,
+      maxDurationMinutes: overrides?.maxDurationMinutes ?? pending.maxDurationMinutes,
+      initialNote: overrides?.initialNote,
+    };
+    pending.status = 'accepted';
+    this.goalSnapshot.proposalCooldownUntilUserCount = undefined;
+    this.persistAndEmitGoal();
+    return this.startGoal(input);
+  }
+
+  async startGoal(input: StartGoalInput): Promise<GoalState> {
+    this.assertAcceptsWork();
+    if (this.activeWaves.size > 0) {
+      throw new TaskNotAcceptedError('当前讨论室正在执行任务，请等待完成或中止后再开启自主目标。');
+    }
+    if (!input.goal?.trim()) {
+      throw new TaskNotAcceptedError('请填写清晰的自主推进目标。');
+    }
+    const enabled = this.getEnabledAgents();
+    const verifiers = this.getAvailableVerifiers();
+    const lead = enabled.find((a) => a.id === input.leadId) ?? enabled[0];
+    if (!lead) {
+      throw new TaskNotAcceptedError('当前讨论室没有可用成员，无法开启自主目标。');
+    }
+    if (!this.supportsReadOnly(lead)) {
+      throw new TaskNotAcceptedError(`${lead.name} 不支持只读隔离，暂不能担任自主目标主理人。`);
+    }
+
+    const goal = createInitialGoalState(input, enabled, this.config.permissionMode, verifiers);
+    this.goalSnapshot.activeGoal = goal;
+    if (this.goalSnapshot.pendingProposal?.status === 'pending') {
+      this.goalSnapshot.pendingProposal.status = 'accepted';
+    }
+    this.persistAndEmitGoal();
+
+    const memberNames = [lead.id, ...goal.memberIds]
+      .map((id) => enabled.find((a) => a.id === id)?.name ?? id)
+      .join('、');
+    this.addMessage({
+      role: 'system',
+      senderId: 'system',
+      senderName: 'System',
+      phase: 'goal:start',
+      content: `启动自主推进「${goal.title}」· 主理人：${lead.name} · 成员：${memberNames} · 权限：${goal.allowWrite ? '串行写入+验证' : '仅只读/验证'} · 预算：${goal.budget.maxTurns} 回合 / ${Math.round(goal.budget.maxDurationMs / 60_000)} 分钟`,
+      meta: { goalId: goal.id },
+    });
+
+    return this.runGoalExecution(goal);
+  }
+
+  pauseGoal(immediate = false): boolean {
+    const active = this.goalSnapshot.activeGoal;
+    if (!active || active.status !== 'running' || !this.activeGoalController) return false;
+    if (!immediate) {
+      this.activeGoalController.requestPauseAfterBatch();
+      this.emit({
+        type: 'notice',
+        level: 'info',
+        text: '已登记「本批后暂停」，当前派发任务结算后将自动暂停。',
+      });
+      return true;
+    }
+    this.activeGoalController.markStopping('pause');
+    this.abortCurrentWave({ reason: '已由用户手动暂停自主目标' });
+    return true;
+  }
+
+  stopGoal(): boolean {
+    const active = this.goalSnapshot.activeGoal;
+    if (!active) return false;
+    if (active.status === 'running') {
+      this.activeGoalController?.markStopping('abort');
+      this.abortCurrentWave({ reason: '已由用户停止自主目标' });
+      return true;
+    }
+    if (active.status === 'paused') {
+      active.status = 'aborted';
+      active.stopReason = '已由用户结束暂停中的自主目标。';
+      active.completedAt = Date.now();
+      active.updatedAt = active.completedAt;
+      this.persistAndEmitGoal();
+      this.addMessage({
+        role: 'system',
+        senderId: 'system',
+        senderName: 'System',
+        phase: 'goal:end',
+        content: `自主目标「${active.title}」已停止。`,
+        meta: { goalId: active.id, status: active.status, reason: active.stopReason },
+      });
+      return true;
+    }
+    return false;
+  }
+
+  async resumeGoal(input?: string | ResumeGoalOptions): Promise<GoalState> {
+    this.assertAcceptsWork();
+    const active = this.goalSnapshot.activeGoal;
+    if (!active || active.status !== 'paused') {
+      throw new TaskNotAcceptedError('当前没有处于暂停状态的自主目标可继续。');
+    }
+    if (this.activeWaves.size > 0) {
+      throw new TaskNotAcceptedError('当前讨论室有进行中的回合，请稍后再继续自主目标。');
+    }
+    const opts: ResumeGoalOptions = typeof input === 'string' ? { note: input } : (input ?? {});
+    const addTurns =
+      typeof opts.addTurns === 'number' && Number.isFinite(opts.addTurns) && opts.addTurns > 0
+        ? Math.min(64, Math.round(opts.addTurns))
+        : 0;
+    const addMinutes =
+      typeof opts.addMinutes === 'number' && Number.isFinite(opts.addMinutes) && opts.addMinutes > 0
+        ? Math.min(480, Math.round(opts.addMinutes))
+        : 0;
+
+    const nextMaxTurns = Math.min(128, active.budget.maxTurns + addTurns);
+    const nextMaxDurationMs = Math.min(720 * 60_000, active.budget.maxDurationMs + addMinutes * 60_000);
+    if (active.budget.turnsUsed >= nextMaxTurns) {
+      throw new TaskNotAcceptedError('回合预算已耗尽，请追加回合数后再继续推进。');
+    }
+    if (active.budget.elapsedMs >= nextMaxDurationMs) {
+      throw new TaskNotAcceptedError('时间预算已耗尽，请追加时长后再继续推进。');
+    }
+    active.budget.maxTurns = nextMaxTurns;
+    active.budget.maxDurationMs = nextMaxDurationMs;
+
+    const trimmed = opts.note?.trim();
+    if (trimmed) {
+      const userMsg = this.addMessage({
+        role: 'user',
+        senderId: 'user',
+        senderName: 'You',
+        content: trimmed,
+        phase: 'goal:supervisor',
+        meta: { goalId: active.id, supervisorNote: true },
+      });
+      active.supervisorNotes.push({ seq: userMsg.seq, content: trimmed, createdAt: Date.now() });
+    }
+    active.stagnantRounds = 0;
+    this.persistAndEmitGoal();
+    const budgetExtra = [
+      addTurns > 0 ? `+${addTurns} 回合` : '',
+      addMinutes > 0 ? `+${addMinutes} 分钟` : '',
+    ].filter(Boolean).join('、');
+    const remTurns = Math.max(0, active.budget.maxTurns - active.budget.turnsUsed);
+    const remMins = Math.max(1, Math.round((active.budget.maxDurationMs - active.budget.elapsedMs) / 60_000));
+    this.addMessage({
+      role: 'system',
+      senderId: 'system',
+      senderName: 'System',
+      phase: 'goal:resume',
+      content: `继续自主推进「${active.title}」${budgetExtra ? `（已追加 ${budgetExtra}）` : ''}（剩余 ${remTurns}/${active.budget.maxTurns} 回合 · 约 ${remMins} 分钟）。`,
+      meta: { goalId: active.id },
+    });
+    return this.runGoalExecution(active);
+  }
+
+  recordGoalExternalReceipt(input: ExternalReceiptInput): {
+    readonly ok: boolean;
+    readonly duplicate?: boolean;
+    readonly improvedExternal?: boolean;
+    readonly divergenceDetected?: boolean;
+    readonly message: string;
+    readonly error?: string;
+  } {
+    const active = this.goalSnapshot.activeGoal;
+    if (!active) {
+      throw new TaskNotAcceptedError('当前讨论室没有关联的自主目标。');
+    }
+    const ledger = ensureExperimentLedger(active);
+    const outcome = recordExternalReceipt(ledger, input);
+    if (!outcome.ok) {
+      throw new TaskNotAcceptedError(outcome.error || '外部回执录入失败。');
+    }
+    if (!outcome.duplicate) {
+      const prefix = outcome.divergenceDetected ? '[外部回执 · 方向背离预警]' : '[外部回执已录入]';
+      active.supervisorNotes.push({
+        content: `${prefix} ${outcome.message}${input.note ? `（备注：${input.note}）` : ''}`,
+        createdAt: Date.now(),
+      });
+      this.addMessage({
+        role: 'system',
+        senderId: 'system',
+        senderName: 'System',
+        phase: 'goal:receipt',
+        content: `${outcome.message}${input.note ? `\n备注：${input.note}` : ''}`,
+        meta: {
+          goalId: active.id,
+          expId: input.expId,
+          score: input.score,
+          divergenceDetected: Boolean(outcome.divergenceDetected),
+          improvedExternal: Boolean(outcome.improvedExternal),
+        },
+      });
+      if (outcome.divergenceDetected) {
+        this.emit({ type: 'notice', level: 'warn', text: outcome.message });
+      }
+      this.persistAndEmitGoal();
+    }
+    return outcome;
+  }
+
+  async promoteGoalExperiment(expId: string): Promise<{ readonly ok: boolean; readonly mergedOid?: string; readonly reason?: string }> {
+    this.assertAcceptsWork();
+    const active = this.goalSnapshot.activeGoal;
+    const exp = active?.experiments?.records.find((r) => r.id === expId);
+    if (!active || !exp) {
+      throw new TaskNotAcceptedError(`未找到实验记录 ${expId}。`);
+    }
+    if (exp.divergenceDetected) {
+      throw new TaskNotAcceptedError(`实验 ${expId} 存在本地与官方方向背离，禁止合并到主线。`);
+    }
+    if (!exp.candidateOid) {
+      throw new TaskNotAcceptedError(`实验 ${expId} 没有可合并的隔离候选提交。`);
+    }
+    if (this.activeWaves.size > 0 || this.coordinator.hasActiveWork()) {
+      throw new TaskNotAcceptedError('当前工作区有运行中的任务，请等待暂停或完成后再合并候选实验。');
+    }
+    const driver = new GitDriver();
+    const result = await promoteExperimentToMainline({
+      cwd: this.cwd,
+      candidateOid: exp.candidateOid,
+      baseOid: exp.baseOid,
+      driver,
+    });
+    if (!result.ok) {
+      return result;
+    }
+    const now = Date.now();
+    exp.status = 'promoted';
+    exp.promotedAt = now;
+    exp.updatedAt = now;
+    if (result.mergedOid && active.experiments) {
+      active.experiments.baselineOid = result.mergedOid;
+    }
+    if (exp.worktreePath) {
+      const wtPath = exp.worktreePath;
+      exp.worktreePath = undefined;
+      await cleanupExperimentWorktree({ cwd: this.cwd, worktreePath: wtPath, branch: exp.branch, deleteBranch: false, driver }).catch(() => undefined);
+    }
+    this.coordinator.bumpDirectoryChangeGen();
+    this.persistAndEmitGoal();
+    this.addMessage({
+      role: 'system',
+      senderId: 'system',
+      senderName: 'System',
+      phase: 'goal:experiment',
+      content: `已手动将实验 ${exp.id}（${exp.title}）晋级并合并到主线${result.strategy ? `（${result.strategy}）` : ''}。`,
+      meta: { goalId: active.id, expId: exp.id, mergedOid: result.mergedOid },
+    });
+    return result;
+  }
+
+  async rejectGoalExperiment(expId: string, reason = '人工淘汰候选实验'): Promise<void> {
+    const active = this.goalSnapshot.activeGoal;
+    const exp = active?.experiments?.records.find((r) => r.id === expId);
+    if (!active || !exp) {
+      throw new TaskNotAcceptedError(`未找到实验记录 ${expId}。`);
+    }
+    exp.status = 'rejected';
+    exp.rejectedReason = reason;
+    exp.updatedAt = Date.now();
+    if (exp.worktreePath) {
+      const wtPath = exp.worktreePath;
+      exp.worktreePath = undefined;
+      await cleanupExperimentWorktree({ cwd: this.cwd, worktreePath: wtPath, branch: exp.branch, deleteBranch: false }).catch(() => undefined);
+    }
+    this.persistAndEmitGoal();
+  }
+
+  async getGoalExperimentDiff(expId: string): Promise<{ readonly ok: boolean; readonly diff?: string; readonly error?: string }> {
+    const active = this.goalSnapshot.activeGoal;
+    const exp = active?.experiments?.records.find((r) => r.id === expId);
+    if (!active || !exp || !exp.baseOid || !exp.candidateOid) {
+      return { ok: false, error: `实验 ${expId} 暂无可对比的隔离提交。` };
+    }
+    return getExperimentDiff({ cwd: this.cwd, baseOid: exp.baseOid, candidateOid: exp.candidateOid });
+  }
+
+  private async runGoalExecution(goal: GoalState): Promise<GoalState> {
+    const gitDriver = new GitDriver();
+    return this.runWithWaveController(
+      async (wave) => {
+        this.activeProtocol = 'goal';
+        this.emit({ type: 'protocol_state', protocol: 'goal' });
+        const controller = new GoalController(goal, {
+          getEnabledAgents: () => this.getEnabledAgents(),
+          getPermissionMode: () => this.config.permissionMode,
+          getVerifiers: () => this.getAvailableVerifiers(),
+          supportsReadOnly: (agent) => this.supportsReadOnly(agent),
+          checkWorktreeEligibility: () => checkExperimentWorktreeEligibility(this.cwd, gitDriver),
+          createWorktree: (params) => createExperimentWorktree({ ...params, driver: gitDriver }),
+          finalizeWorktree: (params) => finalizeExperimentWorktree({ ...params, driver: gitDriver }),
+          promoteExperiment: async (params) => {
+            const promoted = await promoteExperimentToMainline({
+              cwd: this.cwd,
+              candidateOid: params.candidateOid,
+              baseOid: params.baseOid,
+              driver: gitDriver,
+            });
+            if (promoted.ok && promoted.strategy !== 'noop') {
+              this.coordinator.bumpDirectoryChangeGen();
+            }
+            return promoted;
+          },
+          cleanupWorktree: (params) => cleanupExperimentWorktree({ cwd: this.cwd, ...params, driver: gitDriver }),
+          runTurn: async (inv) => {
+            const verifiers = this.getAvailableVerifiers();
+            const enabled = this.getEnabledAgents();
+            const taskForWorker =
+              inv.scenario === 'goal-worker' && typeof inv.messageMeta.goalTaskId === 'string'
+                ? goal.tasks.find((t) => t.id === inv.messageMeta.goalTaskId)
+                : undefined;
+            const goalRulesOverride =
+              inv.scenario === 'goal-lead'
+                ? buildGoalLeadRules(goal, enabled, verifiers)
+                : taskForWorker
+                  ? buildGoalWorkerRules(taskForWorker, goal)
+                  : undefined;
+            const outcome = await this.executeAgentTurn({
+              agent: inv.agent,
+              scenario: inv.scenario,
+              phase: inv.phase,
+              hop: 0,
+              waveId: wave.waveId,
+              waveContext: wave,
+              signal: inv.signal,
+              forceReadOnly: inv.forceReadOnly,
+              ...(inv.cwdOverride ? { cwdOverride: inv.cwdOverride } : {}),
+              taskInstruction: inv.taskInstruction,
+              goalStateBlock: inv.goalStateBlock,
+              goalRulesOverride,
+              visibleMessagesSnapshot: inv.snapshotTimeline ? this.timeline.snapshot() : undefined,
+              messagePhase: inv.phase,
+              messageMeta: inv.messageMeta,
+            });
+            const wsChanges = outcome.message?.meta?.workspaceChanges as { changedFiles?: number } | undefined;
+            return {
+              agent: outcome.agent,
+              status: outcome.status,
+              message: outcome.message,
+              error: outcome.error,
+              changedFiles: wsChanges?.changedFiles,
+            };
+          },
+          runVerifier: async (verifierId, signal, cwdOverride) => {
+            const resolved = this.getAvailableVerifiers().find((v) => v.id === verifierId);
+            if (!resolved) {
+              throw new Error(`找不到白名单验证器：${verifierId}`);
+            }
+            const report = cwdOverride
+              ? await runVerifierCommand(cwdOverride, resolved, signal)
+              : await this.executeVerifierInternal(resolved, signal);
+            this.addMessage({
+              role: 'system',
+              senderId: 'system',
+              senderName: 'System',
+              phase: 'verify:report',
+              content: formatVerificationMessageMarkdown(report),
+              meta: {
+                verification: report,
+                goalId: goal.id,
+                goalRound: goal.round,
+                ...(cwdOverride ? { isolatedWorktree: true } : {}),
+              },
+            });
+            return report;
+          },
+          addSystemMessage: (content, phase, meta) =>
+            this.addMessage({
+              role: 'system',
+              senderId: 'system',
+              senderName: 'System',
+              phase,
+              content,
+              meta,
+            }),
+          onGoalChange: (updated) => {
+            this.goalSnapshot.activeGoal = updated;
+            this.persistAndEmitGoal();
+          },
+          onNotice: (level, text) => {
+            this.emit({ type: 'notice', level, text });
+          },
+        });
+        this.activeGoalController = controller;
+        try {
+          return await controller.run(wave.signal);
+        } finally {
+          this.activeGoalController = null;
+          this.activeProtocol = null;
+          this.emit({ type: 'protocol_state', protocol: null });
+        }
+      },
+      undefined,
+      { kind: 'exclusive', requireIdleRoom: true },
+    );
   }
 
   protocolRoster(kind: 'roundtable' | 'vote') {

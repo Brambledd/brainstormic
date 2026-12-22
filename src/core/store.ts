@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { verifiedHistory } from './compaction.js';
+import { normalizeLoadedGoalSnapshot } from './goal-store.js';
+import type { SessionGoalSnapshot } from './goal-types.js';
 import {
   appendFileSync,
   closeSync,
@@ -106,7 +108,8 @@ type JournalEntry =
   | { readonly type: 'ledger'; readonly ledger: DecisionLedger | null }
   | { readonly type: 'compaction'; readonly compaction: SessionCompaction }
   | { readonly type: 'compaction_v2'; readonly compaction: SessionCompaction }
-  | { readonly type: 'verify_stale'; readonly messageIds: readonly string[]; readonly reason?: string };
+  | { readonly type: 'verify_stale'; readonly messageIds: readonly string[]; readonly reason?: string }
+  | { readonly type: 'goal_state'; readonly goal: SessionGoalSnapshot };
 
 /**
  * Session ids double as file names, so only plain identifiers are accepted: anything
@@ -432,6 +435,10 @@ export class SessionStore {
     this.append(id, { type: 'verify_stale', messageIds, ...(reason ? { reason } : {}) });
   }
 
+  appendGoalState(id: string, goal: SessionGoalSnapshot): void {
+    this.append(id, { type: 'goal_state', goal });
+  }
+
   appendCompaction(id: string, compaction: SessionCompaction, output?: Message, resetIds?: Iterable<string>): void {
     if (output) {
       // Older readers honor the tombstones. Current readers apply the reset only on the commit line.
@@ -463,6 +470,7 @@ export class SessionStore {
     const turns: TurnRecord[] = [];
     const turnIndex = new Map<string, number>();
     let decisionLedger: DecisionLedger | undefined;
+    let goalSnapshot: SessionGoalSnapshot | undefined;
     const entries: SessionCompaction[] = [];
 
     for (const line of lines) {
@@ -490,6 +498,8 @@ export class SessionStore {
           }
         } else if (entry.type === 'ledger') {
           decisionLedger = entry.ledger ?? undefined;
+        } else if (entry.type === 'goal_state') {
+          goalSnapshot = entry.goal;
         } else if (entry.type === 'compaction' || entry.type === 'compaction_v2') {
           entries.push(entry.compaction);
         } else if (entry.type === 'verify_stale') {
@@ -521,6 +531,7 @@ export class SessionStore {
     const compactionHistory = verifiedHistory(messages, entries);
     const compaction = compactionHistory.at(-1);
     const updatedAt = Math.max(messages.at(-1)?.timestamp ?? 0, meta.updatedAt);
+    const normalizedGoal = goalSnapshot ? normalizeLoadedGoalSnapshot(goalSnapshot) : undefined;
     return {
       meta: { ...meta, updatedAt },
       messages,
@@ -529,6 +540,7 @@ export class SessionStore {
       ...(decisionLedger ? { decisionLedger } : {}),
       ...(entries.length ? { latestDisplayedCompaction: entries.at(-1), compactionHistory } : {}),
       ...(compaction ? { compaction } : {}),
+      ...(normalizedGoal ? { goal: normalizedGoal } : {}),
     };
   }
 

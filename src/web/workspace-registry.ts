@@ -28,6 +28,7 @@ export interface WorkspacePreferences {
   workspaceConcurrencyExplicit?: boolean;
   fallbackTarget: FallbackTargetPolicy;
   maxAutoHops: number;
+  autoStartGoals?: boolean;
   maxTurnsPerWave?: number;
   maxWaveTokens?: number;
   maxWaveDurationMs?: number;
@@ -388,6 +389,7 @@ export class WorkspaceRegistry {
           fallbackTarget:
             prefs.fallbackTarget === 'all' || prefs.fallbackTarget === 'first' ? prefs.fallbackTarget : 'last-responder',
           maxAutoHops: typeof prefs.maxAutoHops === 'number' && Number.isInteger(prefs.maxAutoHops) ? prefs.maxAutoHops : 6,
+          autoStartGoals: prefs.autoStartGoals === true,
           ...(typeof prefs.maxTurnsPerWave === 'number' ? { maxTurnsPerWave: prefs.maxTurnsPerWave } : {}),
           ...(typeof prefs.maxWaveTokens === 'number' ? { maxWaveTokens: prefs.maxWaveTokens } : {}),
           ...(typeof prefs.maxWaveDurationMs === 'number' ? { maxWaveDurationMs: prefs.maxWaveDurationMs } : {}),

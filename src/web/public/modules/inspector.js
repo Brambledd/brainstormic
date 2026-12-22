@@ -345,6 +345,7 @@ export function renderNodesAndInspector() {
   document.getElementById('concurrency-summary').textContent = shared ? '共享并行' : '串行保护';
   document.getElementById('concurrency-risk').hidden = !shared;
   renderHops();
+  renderGoalSetting();
   const checks = document.getElementById('checks-summary');
   const reports = agents.map(agent => state.doctorById.get(agent.id)).filter(Boolean);
   const failed = reports.filter(report => !report.ok).length;
@@ -675,6 +676,13 @@ function bindInspectorNavigation() {
 
 // Keep rapid clicks responsive while sending at most one update at a time per workspace.
 const pendingHops = new Map();
+const pendingGoalSettings = new Map();
+
+function renderGoalSetting() {
+  const input = document.getElementById('cfg-auto-start-goals');
+  input.checked = pendingGoalSettings.get(state.workspaceId) ?? (state.config.autoStartGoals === true);
+  input.disabled = pendingGoalSettings.has(state.workspaceId);
+}
 
 function renderHops() {
   const count = pendingHops.get(state.workspaceId)?.target ?? state.config.maxAutoHops;
@@ -713,6 +721,22 @@ export function clearTelemetry() {
 
 export function bindInspectorEvents() {
   bindInspectorNavigation();
+  document.getElementById('cfg-auto-start-goals').addEventListener('change', async event => {
+    const workspace = state.workspaceId;
+    const autoStartGoals = event.currentTarget.checked;
+    pendingGoalSettings.set(workspace, autoStartGoals);
+    renderGoalSetting();
+    try {
+      const { config } = await apiFetch('/api/config', { method: 'PATCH', body: JSON.stringify({ autoStartGoals }) });
+      if (config?.autoStartGoals !== autoStartGoals) throw new Error('未能保存免确认启动设置');
+      if (workspace === state.workspaceId) state.config.autoStartGoals = autoStartGoals;
+    } catch (err) {
+      if (workspace === state.workspaceId) toast(err.message, 'error');
+    } finally {
+      pendingGoalSettings.delete(workspace);
+      if (workspace === state.workspaceId) renderGoalSetting();
+    }
+  });
   bindFilePreview(() => {
     setInspectorOpen(true);
     showInspectorPage('panel-files', false);
