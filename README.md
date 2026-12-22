@@ -248,6 +248,8 @@ pnpm dev --allow-edit
 
 ## 开发与独立 E2E 验证
 
+开发计划、阶段评审、性能记录和自动生成的报告统一放在本机的 `.dev-notes/` 目录。需要长期维护的使用说明和设计规范随代码一起更新。
+
 仓库只收录单元测试。新增单测请命名为 `tests/<名称>.unit.test.ts`。集成测试、浏览器测试、冒烟测试和性能基准脚本仅在本地保留。新克隆的仓库运行 `pnpm verify` 会执行静态检查和单测。有本地测试时会额外运行 Vitest 发现的集成测试及可用的浏览器场景。下方 E2E 和基准命令需要相应的本地脚本。
 
 ### 构建 Windows 桌面版
@@ -289,7 +291,7 @@ L1 和 L2 省略路径时，检查相对 HEAD 的已暂存、未暂存及 Git �
 
 自动验收在 Windows 默认使用已安装的 Edge。其他系统可先执行 `pnpm exec playwright-core install chromium`。也可用环境变量 `E2E_BROWSER_PATH` 指定 Chromium 系浏览器可执行文件。正式讨论室要加载新版后端时再安排重启。
 
-在项目目录运行 `node scripts/size.mjs` 统计源码，运行 `node --import tsx scripts/bench.mjs` 测量 100 个会话、2,000 条模拟消息下的读写、探测与状态同步。运行 `node --import tsx scripts/bench-inbox.mjs` 检查 250 个 Hook 进程竞争领取 1,000 条纸条的结果。基准只使用临时工作目录。详见[同负载对照和适用边界](BENCHMARKS.md)。
+在项目目录运行 `node scripts/size.mjs` 统计源码。若本地保留了基准脚本，可运行 `node --import tsx scripts/bench.mjs` 测量会话读写、探测与状态同步，或运行 `node --import tsx scripts/bench-inbox.mjs` 检查多个 Hook 进程竞争领取纸条的结果。
 
 ## 讨论面板与角色预设
 

@@ -7,10 +7,23 @@ desktop/release/
 .codex/
 brainstormic.config.json
 brainstormic.config.*.json
+!/brainstormic.config.example.json
 .env
 .env.*
 !.env.example
 *.log
+
+# Keep planning drafts and generated reports local. Leave shared docs visible.
+/.dev-notes/
+/PLAN.md
+/*_PLAN.md
+/*_P[0-9]*.md
+/CONTEXT_V[0-9]*.md
+/BENCHMARKS.md
+/*_REPORT.md
+/implementation_plan.md
+/task.md
+/walkthrough.md
 
 # Only unit tests belong in Git. Keep existing unit filenames compatible.
 /e2e/
