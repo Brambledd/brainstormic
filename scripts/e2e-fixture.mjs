@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,7 +38,7 @@ export async function withFixture(suite, setup) {
   const shotsDir = join(process.cwd(), '.brainstormic', 'verification', id, suite);
   mkdirSync(shotsDir, { recursive: true });
   console.log('Screenshots:', shotsDir);
-  const root = await mkdtemp(join(tmpdir(), 'brainstormic-e2e-' + suite + '-'));
+  const root = await mkdtemp(join(realpathSync.native(tmpdir()), 'brainstormic-e2e-' + suite + '-'));
   const dir = name => {
     const path = join(root, name);
     mkdirSync(path, { recursive: true });

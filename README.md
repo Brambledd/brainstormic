@@ -6,20 +6,22 @@
 
 ### 方式一 · 桌面版（Windows x64）
 
-前往 [Releases](https://github.com/Brambledd/brainstormic/releases) 下载桌面版，已内置 Node.js。
+打开 [最新版本](https://github.com/Brambledd/brainstormic/releases/latest)，在 **Assets** 中任选一种下载。桌面版已内置 Node.js。
 
 - **安装版** 下载并运行 `Brainstormic-Setup-<版本>-x64.exe`，从开始菜单打开。
 - **免安装版** 下载 `Brainstormic-<版本>-win-x64.zip`，完整解压后双击 `Brainstormic.exe`。
 
 ### 方式二 · Web 版（Windows、macOS、Linux）
 
-安装 [Node.js 24 或更高版本](https://nodejs.org/)，在仓库页面点击 **Code → Download ZIP** 并解压。在项目根目录运行以下命令，Windows 也可直接双击 `start.cmd`。
+安装 [Git](https://git-scm.com/downloads) 和 [Node.js 24 或更高版本](https://nodejs.org/)，在终端运行以下命令。无需安装项目依赖。
 
 ```bash
+git clone https://github.com/Brambledd/brainstormic.git
+cd brainstormic
 node start.mjs
 ```
 
-浏览器会自动打开 [本地讨论室](http://127.0.0.1:3737)。使用期间保持终端开启，按 `Ctrl+C` 停止服务。
+浏览器会自动打开 [本地讨论室](http://127.0.0.1:3737)。使用期间保持终端开启，按 `Ctrl+C` 停止服务。下次启动时，在项目目录运行 `node start.mjs` 即可，Windows 也可以双击 `start.cmd`。
 
 ## 基础用法
 

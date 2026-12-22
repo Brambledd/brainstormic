@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -16,7 +16,7 @@ afterEach(async () => {
 });
 
 async function start(options: Partial<WebServerOptions>) {
-  const cwd = mkdtempSync(join(tmpdir(), 'bs-web-wsl-'));
+  const cwd = mkdtempSync(join(realpathSync.native(tmpdir()), 'bs-web-wsl-'));
   directories.push(cwd);
   const server = await startWebServer({
     cwd, port: 0, workspaceRegistryDir: join(cwd, 'registry'), configPath: join(cwd, 'config.json'),

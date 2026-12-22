@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ import { _electron } from 'playwright-core';
 const desktop = dirname(fileURLToPath(import.meta.url));
 const { version } = JSON.parse(readFileSync(join(desktop, 'package.json'), 'utf8'));
 const executablePath = resolve(process.argv[2] || join(desktop, 'release', 'v' + version, 'win-unpacked/Brainstormic.exe'));
-const root = mkdtempSync(join(tmpdir(), 'Brainstormic Desktop '));
+const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'Brainstormic Desktop '));
 const profile = join(root, '用户数据');
 const project = join(root, '项目 A');
 const args = ['--user-data-dir=' + profile];
