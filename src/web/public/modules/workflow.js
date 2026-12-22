@@ -1,6 +1,7 @@
 import { apiFetch, el, escapeAttr, getNodeColor, scopeKey, state, toast } from './state.js';
 import { extractDiscussion } from './workflow-outline.js';
 import { openRules, ruleLabel } from './workflow-rules.js';
+import { confirmIteration, loadIteration, readIteration, refreshIteration, selectRound } from './workflow-iteration.js';
 
 const dialog = document.getElementById('workflow-dialog');
 const field = key => document.getElementById('wf-' + key);
@@ -10,6 +11,7 @@ const width = 232, height = 96;
 const drafts = new Map();
 let scope, items, members, presets, flow, selected, dirty, pending, source, drag;
 let monitorId = null;
+let resources, savedIteration;
 let edgeRules = false;
 let scaleX = 1;
 let originX = 0;
@@ -68,7 +70,7 @@ function arrange() {
 
 // A local draft can be incomplete. Only a runnable workflow belongs in the shared library.
 let stored, editingDraft, draftKey;
-const currentDraft = () => ({ flow, topic: field('topic').value });
+const currentDraft = () => ({ flow: { ...flow, iteration: readIteration() }, topic: field('topic').value });
 const matchesDraft = () => editingDraft && JSON.stringify(currentDraft()) === JSON.stringify(stored);
 
 function readDraft() {
@@ -170,14 +172,17 @@ function findIssue() {
 }
 
 function refreshStatus() {
+  const { error, budgetError } = refreshIteration(order(), leaves()[0], stepName, dispatchModes, flow.edges, members);
+  const temporary = !dirty && flow.id && savedIteration !== JSON.stringify(readIteration());
+  field('temporary').hidden = !temporary;
   const savedHere = matchesDraft();
   field('version').textContent = (flow.id ? '版本 ' + flow.revision : '新工作流') +
     (savedHere ? ' · 本页已暂存' : dirty ? ' · 未保存' : '');
   field('run').textContent = dirty || !flow.id ? '保存并运行' : '运行工作流';
   const issue = findIssue();
-  const blocked = !flow.nodes.length || !members.length || !!issue;
+  const blocked = !flow.nodes.length || !members.length || !!issue || !!error;
   field('save').disabled = blocked;
-  field('run').disabled = blocked || !field('topic').value.trim() || state.isBusy || !!state.activeProtocol;
+  field('run').disabled = blocked || !!budgetError || !field('topic').value.trim() || state.isBusy || !!state.activeProtocol;
   field('copy').disabled = blocked || !flow.id;
   field('draft').disabled = savedHere || !(flow.nodes.length || flow.name || field('topic').value);
   const locate = field('locate');
@@ -221,6 +226,7 @@ function refreshStatus() {
   if (source) return status('点击高亮节点完成连线。点击空白处或按 Esc 取消。');
   if (!flow.nodes.length) return status('工作流保存在当前工作区，可在不同讨论室复用。');
   if (issue) return status(issue[1]);
+  if (error || budgetError) return status(error || budgetError, true);
   if (state.isBusy || state.activeProtocol) return status('当前讨论室正在运行，可先编辑和保存。');
   if (!field('topic').value.trim()) return status('画布已就绪。填写本次任务后可以运行。');
   const busyMember = layers().some(row => new Set(row.map(n => n.agentId)).size < row.length);
@@ -230,6 +236,7 @@ function refreshStatus() {
     const exclusive = limit ? children(n.id).filter(e => parents(e.to).length === 1 && findNode(e.to).kind !== 'collect').length : 0;
     return sum + 1 + 2 * (n.revisions || 0) - Math.max(0, exclusive - (limit || 0));
   }, 0);
+  if (readIteration()) return status('循环改进 · ' + field('estimate').textContent);
   status('共 ' + flow.nodes.length + ' 步 · 最多调用 ' + count + ' 次　' +
     (busyMember ? '同一成员的并行节点会排队。' : flow.edges.length ? '点击连线设置传递条件。' : '拖动卡片调整布局，点击上下圆点连线。'));
 }
@@ -406,6 +413,8 @@ function load(item, modified = false, fromPreset = false, local = false) {
   editingDraft = local;
   source = drag = null;
   flow = structuredClone(item || blank());
+  loadIteration(flow, members, resources);
+  savedIteration = JSON.stringify(readIteration());
   if (fromPreset) {
     // Older running servers may still return presets with roster-based bindings.
     for (const node of flow.nodes) node.agentId = '';
@@ -420,6 +429,9 @@ function load(item, modified = false, fromPreset = false, local = false) {
   render();
   if (selected) reveal(selected);
 }
+
+field('loop-settings').oninput = () => refreshStatus();
+field('round').onchange = () => syncWorkflowMonitor();
 
 function reveal(node) {
   const viewport = field('viewport');
@@ -753,7 +765,7 @@ dialog.addEventListener('cancel', e => {
   }
 });
 dialog.addEventListener('close', () => {
-  if (!monitorId && flow) drafts.set(scope, { flow, dirty, editingDraft, topic: field('topic').value });
+  if (!monitorId && flow) drafts.set(scope, { ...currentDraft(), dirty, editingDraft });
   monitorId = null;
   field('run-name').hidden = true;
   field('monitor').hidden = true;
@@ -765,7 +777,7 @@ function assertScope() {
 }
 async function post(body) {
   assertScope();
-  const response = await apiFetch('/api/workflows', { method: 'POST', body: JSON.stringify(body) });
+  const response = await apiFetch('/api/workflows', { method: 'POST', body: JSON.stringify({ ...body, workflowVersion: 3 }) });
   assertScope();
   return response;
 }
@@ -794,7 +806,7 @@ async function save(copy = false) {
     reveal(missing);
     throw new Error('请为选中节点指定可用成员并填写任务。');
   }
-  const data = { ...flow, action: 'save' };
+  const data = { ...flow, iteration: readIteration(), action: 'save' };
   if (copy) {
     delete data.id;
     delete data.revision;
@@ -826,8 +838,11 @@ field('run').onclick = () => perform(async () => {
   const topic = field('topic').value.trim();
   if (!topic) throw new Error('请输入本次任务。');
   if (state.isBusy || state.activeProtocol) throw new Error('当前讨论室正在运行，请等待结束后再试。');
+  const iteration = readIteration();
+  if (!confirmIteration(iteration)) return;
   if (dirty || !flow.id) await save();
-  await post({ action: 'run', id: flow.id, revision: flow.revision, topic });
+  await post({ action: 'run', id: flow.id, revision: flow.revision, topic, iteration: iteration ?? null,
+    confirmVerifier: iteration?.verifierId });
   field('topic').value = '';
   dialog.close();
 });
@@ -843,7 +858,8 @@ export function openWorkflow() {
     });
     assertScope();
     if (!result?.items) throw new Error('当前服务尚未加载工作流，请重启 Web 服务。');
-    if (result.workflowVersion !== 2) throw new Error('当前服务不支持条件分流和人工审批，请重启 Web 服务并刷新页面。');
+    if (result.workflowVersion !== 3) throw new Error('当前服务不支持循环设置，请重启 Web 服务并刷新页面。');
+    resources = { callBudget: result.callBudget, verifiers: result.verifiers };
     // A run can be acknowledged before the browser receives its first event.
     const active = state.workflowProgress || result.progress;
     if (active && !runMessage('workflow:end', active.runId)) {
@@ -891,6 +907,7 @@ function showWorkflowRun(runId, call, preferred) {
   });
   flow = snapshot;
   monitorId = runId;
+  field('round').replaceChildren();
   drag = source = null;
   const current = state.workflowProgress?.runId === runId ? state.workflowProgress.steps : [];
   selected = findNode(preferred) || findNode(current.find(s => s.status === 'approval')?.id) ||
@@ -914,9 +931,11 @@ export function syncWorkflowMonitor() {
   }
   if (scopeKey() !== scope) return dialog.close();
   const end = runMessage('workflow:end', monitorId);
-  const active = state.workflowProgress?.runId === monitorId && !end;
-  const progress = active ? state.workflowProgress : end?.meta?.progress;
-  const replies = state.messages.filter(m => m.meta?.runId === monitorId && m.meta?.nodeId);
+  const running = state.workflowProgress?.runId === monitorId && !end;
+  const latest = running ? state.workflowProgress : end?.meta?.progress;
+  const progress = selectRound(monitorId, state.messages, latest, end);
+  const active = running && progress === latest;
+  const replies = state.messages.filter(m => m.meta?.runId === monitorId && m.meta?.nodeId && m.meta.round === progress?.round);
   const details = flow.nodes.map(n => {
     const step = progress?.steps.find(s => s.id === n.id);
     const msg = replies.findLast(m => m.meta.nodeId === n.id && (!step?.attempt || (m.meta.attempt || 1) === step.attempt));
@@ -929,7 +948,8 @@ export function syncWorkflowMonitor() {
   });
   const count = code => details.filter(d => d.code === code).length;
   const waiting = active && details.find(d => d.code === 'approval');
-  field('summary').textContent = '已完成 ' + count('completed') + ' / ' + flow.nodes.length +
+  field('summary').textContent = (progress?.round ? '第 ' + progress.round + ' / ' + flow.iteration.maxRounds + ' 轮 · ' : '') +
+    '已完成 ' + count('completed') + ' / ' + flow.nodes.length +
     (active ? '　执行中 ' + count('running') : '') + (count('failed') ? '　失败 ' + count('failed') : '') +
     (waiting ? '　待审批 ' + count('approval') : '') + (count('skipped') ? '　跳过 ' + count('skipped') : '');
   const { n, msg, step, code } = details.find(d => d.n === selected);
@@ -949,7 +969,7 @@ export function syncWorkflowMonitor() {
   const draft = n.revisions && msg && replies.find(r => r.seq === msg.meta.parentSeqs?.[0]);
   const routes = inputs.filter(e => e.when).map(e => stepName(findNode(e.from)) + ' · ' + ruleLabel(e.when));
   const parts = [
-    stepName(n) + ' · ' + statuses[code] + (step?.attempt > 1 ? ' · 第 ' + step.attempt + ' 轮' : ''),
+    stepName(n) + ' · ' + statuses[code] + (step?.attempt > 1 ? ' · 第 ' + step.attempt + (progress?.round ? ' 次交付' : ' 轮') : ''),
     n.task,
     routes.length && '接收条件 · ' + routes.join('、'),
     step?.decision && '评审决策 · ' + decisions[step.decision],
@@ -971,16 +991,16 @@ export function syncWorkflowMonitor() {
   if (panel.textContent !== text) panel.textContent = text;
   field('gate').hidden = !active || code !== 'approval' || !msg;
   if (!field('gate').hidden) {
-    const target = { action: 'decide', runId: monitorId, nodeId: n.id, attempt: step.attempt };
+    const target = { action: 'decide', runId: monitorId, round: progress.round, nodeId: n.id, attempt: step.attempt };
     field('gate-name').textContent = '审批节点 ' + (flow.nodes.indexOf(n) + 1) + ' · 第 ' + step.attempt + ' 次交付 #' + msg.seq;
     field('approve').onclick = () => perform(() => post({ ...target, approved: true }));
     field('reject').onclick = () => {
       if (window.confirm('拒绝交付 #' + msg.seq + ' 并中止整个工作流？')) perform(() => post({ ...target, approved: false }));
     };
   }
-  field('stop').hidden = !active;
+  field('stop').hidden = !running;
   status(end?.content || (waiting ? '等待人工审批。请查看待审批节点的交付，拒绝将中止整个工作流。'
-    : active ? '运行中 · 点击节点查看输入来源和交付。关闭运行图后任务会继续。' : '未找到完整的运行记录。'));
+    : running ? '运行中 · 点击节点查看输入来源和交付。关闭运行图后任务会继续。' : '未找到完整的运行记录。'));
 }
 
 let previewTimer;

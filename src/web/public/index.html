@@ -688,6 +688,35 @@
         <aside class="wf-panel" id="wf-editor">
           <label>工作流名称<input id="wf-name" maxlength="64" placeholder="例如，需求分析与评审" /></label>
           <div class="wf-row wf-info"><span id="wf-version"></span><button id="wf-forget" hidden>清除暂存</button><button id="wf-remove">删除工作流</button></div>
+          <section id="wf-loop-settings">
+            <label>运行方式<select id="wf-mode"><option value="once">单次运行</option><option value="iterate">循环改进（RSI）</option></select></label>
+            <div id="wf-loop" hidden>
+              <label>改进目标<textarea id="wf-criteria" rows="2" maxlength="2000" placeholder="默认沿用本次任务，可补充验收标准"></textarea></label>
+              <label>轮末评价<select id="wf-evaluation">
+                <option value="review">AI 对比评审</option><option value="metric">末步 JSON 数值</option>
+                <option value="decision">末步评审通过</option><option value="verifier">工作区验证器</option>
+              </select></label>
+              <label id="wf-reviewer-label">评审成员<select id="wf-reviewer"></select></label>
+              <div id="wf-metric" hidden>
+                <label>数值字段<input id="wf-score" maxlength="100" placeholder="例如 score" /></label>
+                <div class="wf-row">
+                  <label>优化方向<select id="wf-direction"><option value="max">越大越好</option><option value="min">越小越好</option></select></label>
+                  <label>目标值<input type="number" step="any" id="wf-target" placeholder="可选" /></label>
+                </div>
+              </div>
+              <label id="wf-verifier-label" hidden>每轮运行的工作区检查<select id="wf-verifier"></select><span class="wf-info">只检查当前工作区，无法验证回答正文。</span></label>
+              <div class="wf-row">
+                <label>最多轮数<input id="wf-rounds" type="number" min="1" max="100" value="3" /></label>
+                <label>限时（分钟）<input id="wf-minutes" type="number" min="1" max="1440" placeholder="沿用房间" /></label>
+              </div>
+              <details id="wf-advanced"><summary>反馈与提前停止</summary>
+                <label>连续几轮无改善时停止<input id="wf-plateau" type="number" min="1" max="100" placeholder="可选" /></label>
+                <div>反馈接收节点</div><div class="wf-info">不勾选时反馈给所有起点。</div><div id="wf-recipients"></div>
+              </details>
+              <div id="wf-estimate" class="wf-info" aria-live="polite"></div>
+            </div>
+            <div id="wf-temporary" class="wf-info" hidden>仅本次运行生效。点击「保存」可设为默认。</div>
+          </section>
           <section id="wf-properties" hidden>
             <div class="wf-row"><strong id="wf-step">节点设置</strong><button id="wf-delete">移除节点</button></div>
             <button id="wf-branches" hidden></button>
@@ -731,6 +760,10 @@
         </aside>
         <aside class="wf-panel" id="wf-monitor" hidden>
           <div id="wf-summary" role="status"></div>
+          <div id="wf-history" hidden>
+            <label>查看轮次<select id="wf-round"></select></label>
+            <div id="wf-assessment" class="wf-info"></div>
+          </div>
           <button id="wf-next-approval" hidden></button>
           <div id="wf-detail"></div>
           <section id="wf-gate" hidden>

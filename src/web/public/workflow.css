@@ -104,6 +104,13 @@
 .wf-panel { padding: 16px 18px; overflow: auto; border-left: 1px solid var(--border-dim); }
 .wf-panel label { display: grid; gap: 5px; color: var(--text-secondary); margin-bottom: 10px; }
 .wf-panel .wf-row { justify-content: space-between; }
+#wf-loop-settings, #wf-history { margin: 12px 0; padding: 12px 0; border-block: 1px solid var(--border-dim); }
+#wf-loop-settings .wf-row label { flex: 1; min-width: 0; }
+#wf-loop-settings label, #wf-history label { grid-template-columns: minmax(0,1fr); }
+#wf-advanced summary { cursor: pointer; margin-bottom: 10px; }
+#wf-recipients label { display: flex; align-items: center; margin: 6px 0; overflow-wrap: anywhere; }
+#wf-assessment, #wf-estimate, #wf-temporary { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+#wf-estimate[data-error=true] { color: var(--danger, #b34236); }
 .wf-info, #wf-input-note { color: var(--text-muted); font-size: 12px; }
 #workflow-dialog .wf-info:has(#wf-version) { flex-wrap: wrap; }
 #workflow-dialog #wf-forget { font-size: 12px; padding: 4px; border-color: transparent; }

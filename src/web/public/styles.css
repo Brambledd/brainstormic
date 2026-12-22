@@ -2903,6 +2903,16 @@ button.panel-row:hover, .panel-row select:hover, .hop-stepper button:enabled:hov
   padding: 1px 6px;
   cursor: pointer;
 }
+.md-body [data-mermaid] .code-head {
+  align-items: center;
+  gap: 8px;
+}
+.md-body [data-mermaid] .code-head span { margin-right: auto; }
+.md-body [data-mermaid] > img:not([hidden]) {
+  display: block;
+  max-width: calc(100% - 24px);
+  margin: 12px auto;
+}
 .md-body pre {
   padding: 10px 12px;
   overflow-x: auto;

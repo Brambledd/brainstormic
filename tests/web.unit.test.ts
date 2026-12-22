@@ -2,6 +2,23 @@ import { expect, it } from 'vitest';
 import { deriveSessionTitle, deriveTitleFromMessages, summarizeTokenBreakdown } from '../src/core/store.js';
 import { renderLiveText, renderMarkdown } from '../src/web/public/markdown.js';
 
+it('marks complete Mermaid fences in messages and keeps the source literal for copying', () => {
+  const source = [
+    '``` Mermaid  ', 'graph LR', 'A["<b>$x$</b>"] --> B[README.md]', '```',
+    '```js', 'graph LR', '```',
+    '```mermai', 'sequenceDiagram', 'A->>B: Hi', '```',
+  ].join('\r\n');
+  const html = renderMarkdown(source, { files: true });
+  expect(html.match(/data-mermaid/g)).toHaveLength(2);
+  expect(html).toContain('A[&quot;&lt;b&gt;$x$&lt;/b&gt;&quot;] --&gt; B[README.md]');
+  expect(html).not.toMatch(/katex|data-file-ref|<b>/);
+  expect(html.match(/data-copy-code=/g)).toHaveLength(3);
+  expect(renderMarkdown(source, { filePreview: true })).not.toContain('data-mermaid');
+  const partial = '```mermaid\ngraph TD\nA-->B';
+  expect(renderMarkdown(partial)).not.toContain('data-mermaid');
+  expect(renderLiveText(partial)).toContain('A--&gt;B');
+});
+
 it('typesets inline dependencies and multiline bounds in agent messages', () => {
   const html = renderMarkdown(String.raw`对于依赖 \(u\to v\)：
 

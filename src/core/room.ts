@@ -13,8 +13,10 @@ import { imageInstructions, imagePath, saveImages, turnImages, type UploadedImag
 import { assembleWithinWindow, currentWindow } from './context-capacity.js';
 import { canAutoRecall, canRecall, parseRecallReply, recallableMessage, recallVersion, userRecall, visibleRecallReply } from './context-coverage.js';
 import { batchLayout, exclusionReason, isSummary, planBatches, planCompaction, verifiedHistory } from './compaction.js';
-import { callLimit, checkOutput, compileWorkflow, downstream, outputInstruction, WorkflowError, type Dispatch, type SavedWorkflow } from './workflow.js';
-import { scheduleWorkflow, type WorkflowProgress } from './workflow-runner.js';
+import { callLimit, compileWorkflow, WorkflowError, type SavedWorkflow } from './workflow.js';
+import type { WorkflowProgress } from './workflow-runner.js';
+import { executeWorkflowRound } from './workflow-executor.js';
+import { WorkflowIteration } from './workflow-iteration.js';
 import { DEFAULT_CONTEXT_POLICY, resolveSecretValue } from './config.js';
 import { PassLoopTracker } from './guards.js';
 import { TurnInboxManager } from './inbox.js';
@@ -423,7 +425,7 @@ export class BrainstormRoom {
   private blindPhase: 'strict' | 'collaborative' | null = null;
   private activeProtocol: ActiveProtocol | null = null;
   private workflowProgress?: WorkflowProgress;
-  private readonly approvals = new Map<string, { attempt: number; decide: (approved: boolean) => void }>();
+  private readonly approvals = new Map<string, { round?: number; attempt: number; decide: (approved: boolean) => void }>();
   /** Every agent turn started in this room, in start order — the room's execution history. */
   private readonly turns: TurnRecord[] = [];
   /** Live state of the turns that are running, keyed by turn id (one slot per turn, never per member). */
@@ -4059,7 +4061,7 @@ export class BrainstormRoom {
     if (typeof body.approved !== 'boolean' || typeof body.nodeId !== 'string' ||
         typeof body.runId !== 'string' || !Number.isSafeInteger(body.attempt)) throw new WorkflowError('审批参数无效。');
     const gate = this.approvals.get(body.nodeId);
-    if (this.workflowProgress?.runId !== body.runId || !gate || gate.attempt !== body.attempt) {
+    if (this.workflowProgress?.runId !== body.runId || !gate || gate.round !== body.round || gate.attempt !== body.attempt) {
       throw new WorkflowError('审批已处理或运行已变化，请查看最新进度。', 409);
     }
     gate.decide(body.approved);
@@ -4078,131 +4080,143 @@ export class BrainstormRoom {
       if (!agent) throw new WorkflowError('第 ' + (i + 1) + ' 步的成员不在当前讨论室或不支持只读执行，请重新选择。');
       agents.set(node.id, { ...agent });
     });
+    const policy = flow.iteration;
+    const iteration = policy && new WorkflowIteration(policy);
+    const reviewer = policy?.evaluation === 'review'
+      ? roster.find(a => a.id === (policy.reviewerId ?? (flow.nodes.at(-1)!.agentId || flow.nodes[0]!.agentId)))
+      : undefined;
+    if (policy?.evaluation === 'review' && !reviewer) throw new WorkflowError('循环评审成员不可用。');
+    const verifier = policy?.evaluation === 'verifier'
+      ? this.getAvailableVerifiers().find(v => v.id === policy.verifierId && v.readOnly) : undefined;
+    if (policy?.evaluation === 'verifier' && !verifier) throw new WorkflowError('工作区只读验证器不可用。');
+    const perRound = callLimit(flow) + Number(!!reviewer);
     const limit = this.config.maxTurnsPerWave ?? 0;
-    if (limit > 0 && callLimit(flow) > limit) throw new WorkflowError('含返工的工作流超过当前单次调用上限 ' + limit + '。');
+    if (limit > 0 && perRound > limit) throw new WorkflowError('含返工和评审的工作流超过当前单次调用上限 ' + limit + '。');
     const ref = { workflowId: input.id, workflowRevision: input.revision, workflowName: flow.name };
     return this.runWithWaveController(async wave => {
       this.activeProtocol = 'workflow';
       this.emit({ type: 'protocol_state', protocol: 'workflow' });
-      const meta = { ...ref, runId: wave.waveId };
+      const run = { ...ref, runId: wave.waveId };
       let result = '工作流异常停止，未执行后续步骤。';
       let workflowStatus = 'failed';
       let rejected = false;
+      const timer = policy?.minutes && setTimeout(() =>
+        this.tripWaveBudget(wave.budget, wave.controller, '达到循环时间预算。', true), policy.minutes * 60000);
       try {
         const request = this.addMessage({
           role: 'user', senderId: 'user', senderName: 'You', content: topic,
-          phase: 'workflow:call', meta: { ...meta, workflow: flow },
+          phase: 'workflow:call', meta: { ...run, workflow: flow },
         });
-        const steps = await scheduleWorkflow<TurnOutcome & { draft?: Message; dispatch?: Dispatch[] }>(flow, {
-          signal: wave.signal,
-          onChange: steps => {
-            this.workflowProgress = { runId: wave.waveId, steps };
+        for (let round = 1; round <= (policy?.maxRounds ?? 1) && !wave.signal.aborted; round++) {
+          const meta = { ...run, round: iteration ? round : undefined };
+          const publish = (steps: WorkflowProgress['steps'], evaluating = false) => {
+            this.workflowProgress = { runId: run.runId, steps, ...(iteration && {
+              round, evaluating, bestRound: iteration.best?.round, calls: wave.budget.turnsStarted,
+            }) };
             this.emit({ type: 'workflow_progress', progress: this.workflowProgress });
-          },
-          approve: (node, attempt, signal) => new Promise<boolean>(resolve => {
-            const step = flow.nodes.indexOf(node) + 1;
-            const finish = (approved: boolean) => {
-              this.approvals.delete(node.id);
-              signal.removeEventListener('abort', cancel);
-              resolve(approved);
-            };
-            const cancel = () => finish(false);
-            signal.addEventListener('abort', cancel, { once: true });
-            this.approvals.set(node.id, { attempt, decide: approved => {
-              finish(approved);
-              if (!approved) {
-                rejected = true;
-                wave.controller.abort();
-              }
-              this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', phase: 'workflow:decision',
-                content: '第 ' + step + ' 步 · 第 ' + attempt + ' 次交付' + (approved ? '已获人工批准。' : '已被人工拒绝，工作流中止。'),
-                meta: { ...meta, approvalNode: node.id, attempt, approved } });
-            } });
-            this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', phase: 'workflow:approval',
-              content: '第 ' + step + ' 步 · ' + agents.get(node.id)!.name + ' 的第 ' + attempt + ' 次交付需要人工审批。',
-              meta: { ...meta, approvalNode: node.id, attempt } });
-          }),
-          execute: async (node, parents, signal, { attempt, retry }) => {
-            const index = flow.nodes.indexOf(node);
-            const phase = '工作流 ' + (index + 1) + '/' + flow.nodes.length + (attempt > 1 ? ' · 第 ' + attempt + ' 轮' : '');
-            const parentSeqs = parents.map(p => p.message!.seq);
-            const stepMeta = { ...meta, nodeId: node.id, step: index + 1, stepCount: flow.nodes.length, parentSeqs, attempt };
-            const deliveries = parents.map(p => {
-              if (!p.dispatch) return p.message!.content + (p.draft ? '\n[通过稿 #' + p.draft.seq + ']\n' + p.draft.content : '');
-              const item = p.dispatch.find(d => d.to === node.id);
-              if (!item) throw new WorkflowError('未找到本节点的分派内容。');
-              return item.task;
-            });
-            if (node.kind === 'collect') {
-              const links = parents.map((p, i) => p.agent.name + ' · #' + p.message!.seq + (p.draft ? '（通过稿 #' + p.draft.seq + '）' : '') +
-                (p.dispatch ? '\n' + deliveries[i] : ''));
-              this.addMessage({
-                role: 'system', senderId: 'system', senderName: 'System', phase, meta: stepMeta,
-                content: '汇集 ' + links.length + ' 份交付，详见上方回答。\n\n' + links.join('　'),
+          };
+          const { steps, delivery: candidate, outputs } = await executeWorkflowRound(flow, agents, topic,
+            this.config.contextBudgetChars, meta, round, iteration, {
+            signal: wave.signal, onChange: publish,
+            collect: msg => { this.addMessage(msg); },
+            invoke: (agent, phase, signal, taskInstruction, messageMeta, parentTurnId) => this.executeAgentTurn({
+              agent, scenario: 'workflow', phase, hop: 0, waveId: run.runId, waveContext: wave,
+              signal, replyToSeq: request.seq, parentTurnId,
+              visibleMessagesSnapshot: fixedSnapshot([]), forceReadOnly: true, taskInstruction, messageMeta,
+            }),
+            approve: (node, attempt, signal) => new Promise<boolean>(resolve => {
+              const step = flow.nodes.indexOf(node) + 1;
+              const finish = (approved: boolean) => {
+                this.approvals.delete(node.id);
+                signal.removeEventListener('abort', cancel);
+                resolve(approved);
+              };
+              const cancel = () => finish(false);
+              signal.addEventListener('abort', cancel, { once: true });
+              this.approvals.set(node.id, { round: meta.round, attempt, decide: approved => {
+                finish(approved);
+                if (!approved) {
+                  rejected = true;
+                  wave.controller.abort();
+                }
+                this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', phase: 'workflow:decision',
+                  content: '第 ' + step + ' 步 · 第 ' + attempt + ' 次交付' + (approved ? '已获人工批准。' : '已被人工拒绝，工作流中止。'),
+                  meta: { ...meta, approvalNode: node.id, attempt, approved } });
+              } });
+              this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', phase: 'workflow:approval',
+                content: '第 ' + step + ' 步 · ' + agents.get(node.id)!.name + ' 的第 ' + attempt + ' 次交付需要人工审批。',
+                meta: { ...meta, approvalNode: node.id, attempt } });
+            }),
+          });
+          if (!iteration || !candidate || wave.signal.aborted || wave.budget.trippedReason) {
+            const delivered = steps.at(-1)?.status === 'completed';
+            const incomplete = steps.filter(s => s.status !== 'completed').length;
+            const inactive = steps.filter(s => s.inactive).length;
+            const terminal = flow.nodes.at(-1)!;
+            const approvedDraft = delivered && terminal.revisions && this.getMessages().findLast(m =>
+              m.meta?.runId === wave.waveId && m.meta?.nodeId === steps.at(-1)?.inputs[0]);
+            const delivery = approvedDraft ? '，通过稿为回答 #' + approvedDraft.seq + '。'
+              : !incomplete ? '，最后一步为最终交付。'
+              : inactive === incomplete ? '，按条件跳过 ' + inactive + ' 步。'
+              : '，其中 ' + incomplete + ' 步未完成，已按汇聚策略交付。';
+            const canceled = wave.signal.aborted || (steps.some(s => s.status === 'canceled') &&
+              !steps.some(s => s.status === 'failed') && !steps.at(-1)?.inactive);
+            workflowStatus = delivered ? 'completed' : canceled ? 'canceled' : 'failed';
+            result = delivered ? '工作流已完成 · 共 ' + steps.length + ' 步' + delivery
+              : wave.budget.trippedReason || (workflowStatus === 'canceled'
+                ? rejected ? '人工审批未通过，工作流已中止。' : '工作流已中止。'
+                : '工作流执行失败，' + (steps.find(s => s.status === 'failed')?.reason || steps.at(-1)?.reason || '未满足最终交付条件。'));
+            break;
+          }
+          publish(steps, true);
+          wave.signal.throwIfAborted();
+          let stop = await iteration.finish(candidate, steps, outputs, topic, this.config.contextBudgetChars, wave.signal, {
+            review: async taskInstruction => {
+              const outcome = await this.executeAgentTurn({
+                agent: reviewer!, scenario: 'workflow', phase: '第 ' + round + ' 轮 · 循环评审', hop: 0,
+                waveId: run.runId, waveContext: wave, signal: wave.signal, replyToSeq: request.seq,
+                visibleMessagesSnapshot: fixedSnapshot([]), forceReadOnly: true, taskInstruction,
+                messageMeta: { ...meta, evaluation: true, parentSeqs: candidate.seqs },
               });
-              return { status: 'completed' };
-            }
-            const incoming = flow.edges.filter(e => e.to === node.id);
-            const children = downstream(flow, node);
-            const choices = children.filter(n => n.kind !== 'collect').map(n => {
-              const agent = agents.get(n.id)!;
-              return { id: n.id, name: agent.name, role: agent.role?.slice(0, 200) || '', task: n.task.slice(0, 240) };
-            });
-            const includeTopic = !incoming.length || incoming[0]!.includeTopic;
-            const retryShare = retry ? Math.floor(this.config.contextBudgetChars / 4) : 0;
-            const budget = this.config.contextBudgetChars - 2 * retryShare;
-            const original = includeTopic ? truncateHeadTail(topic, parents.length ? Math.floor(budget / 2) : budget) : '';
-            const share = Math.floor((budget - original.length) / Math.max(1, parents.length));
-            const taskInstruction = [
-              original && '[用户原题]\n' + original,
-              parents.length < incoming.length && '[汇聚情况] 本步采用 ' + parents.length + ' / ' + incoming.length + ' 份上游交付。',
-              ...parents.map((p, i) => '[上游交付 · ' + p.agent.name + ' · #' + p.message!.seq + ']\n' +
-                truncateHeadTail(deliveries[i]!, share)),
-              retry && '[上一版]\n' + truncateHeadTail(retry.previous.message!.content, retryShare),
-              retry && '[返工意见] 根据以下评审修改上一版，重新提交完整交付。\n' + truncateHeadTail(retry.feedback, retryShare),
-              '[本步任务]\n' + node.task,
-              outputInstruction(node, choices),
-            ].filter(Boolean).join('\n\n');
-            const outcome = await this.executeAgentTurn({
-              agent: agents.get(node.id)!, scenario: 'workflow', phase, hop: 0, waveId: wave.waveId, waveContext: wave,
-              signal, replyToSeq: request.seq, parentTurnId: parents.length === 1 ? parents[0]!.turn?.id : undefined,
-              visibleMessagesSnapshot: fixedSnapshot([]), forceReadOnly: true, taskInstruction, messageMeta: stepMeta,
-            });
-            if (outcome.status === 'completed' && outcome.message?.content.trim()) {
-              const checked = checkOutput(node, outcome.message.content, children);
-              return { status: 'completed', decision: checked.decision, feedback: checked.feedback,
-                content: outcome.message.content, fields: checked.fields,
-                targets: checked.dispatch?.map(d => d.to),
-                value: { ...outcome, dispatch: checked.dispatch, draft: node.revisions ? parents[0]!.message : undefined } };
-            }
-            return { status: outcome.status === 'canceled' ? 'canceled' : 'failed', reason: outcome.error };
-          },
-        });
-        const delivered = steps.at(-1)?.status === 'completed';
-        const incomplete = steps.filter(s => s.status !== 'completed').length;
-        const inactive = steps.filter(s => s.inactive).length;
-        const terminal = flow.nodes.at(-1)!;
-        const approvedDraft = delivered && terminal.revisions && this.getMessages().findLast(m =>
-          m.meta?.runId === wave.waveId && m.meta?.nodeId === steps.at(-1)?.inputs[0]);
-        const delivery = approvedDraft ? '，通过稿为回答 #' + approvedDraft.seq + '。'
-          : !incomplete ? '，最后一步为最终交付。'
-          : inactive === incomplete ? '，按条件跳过 ' + inactive + ' 步。'
-          : '，其中 ' + incomplete + ' 步未完成，已按汇聚策略交付。';
-        const canceled = wave.signal.aborted || (steps.some(s => s.status === 'canceled') &&
-          !steps.some(s => s.status === 'failed') && !steps.at(-1)?.inactive);
-        workflowStatus = delivered ? 'completed' : canceled ? 'canceled' : 'failed';
-        result = delivered ? '工作流已完成 · 共 ' + steps.length + ' 步' + delivery
-          : wave.budget.trippedReason || (workflowStatus === 'canceled'
-            ? rejected ? '人工审批未通过，工作流已中止。' : '工作流已中止。'
-            : '工作流执行失败，' + (steps.find(s => s.status === 'failed')?.reason || steps.at(-1)?.reason || '未满足最终交付条件。'));
+              if (outcome.status !== 'completed' || !outcome.message) throw new WorkflowError('循环评审未完成。');
+              return outcome.message.content;
+            },
+            verify: () => this.executeVerifierInternal(verifier!, wave.signal),
+          });
+          const summary = iteration.history.at(-1)!;
+          publish(steps);
+          this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', phase: 'workflow:round',
+            meta: { ...meta, summary, steps }, content: '第 ' + round + ' 轮 · ' +
+              (summary.improved ? '更新最佳交付' : '未改善') + '\n' + summary.feedback });
+          if (!stop && limit && wave.budget.turnsStarted + perRound > limit) stop = '剩余调用预算不足一轮';
+          if (stop) {
+            result = '工作流已完成 · ' + round + ' 轮 · ' + stop;
+            workflowStatus = 'completed';
+            break;
+          }
+        }
+      } catch (error) {
+        result = '工作流执行失败，' + (error instanceof Error ? error.message : '未知错误');
       } finally {
+        if (timer) clearTimeout(timer);
         this.approvals.clear();
         const progress = this.workflowProgress;
         this.workflowProgress = undefined;
         this.activeProtocol = null;
         this.emit({ type: 'protocol_state', protocol: null });
+        if (wave.signal.aborted || wave.budget.trippedReason) {
+          workflowStatus = 'canceled';
+          result = wave.budget.trippedReason || (rejected ? '人工审批未通过，工作流已中止。' : '工作流已中止。');
+        }
+        const best = iteration?.best;
+        if (iteration) result += best
+          ? ' · 最佳第 ' + best.round + ' 轮' + (best.score !== undefined ? '（' + best.score + '）' : '') +
+            '，见回答 #' + best.delivery.seqs.join('、#')
+          : ' · 暂无通过评价的交付';
         this.addMessage({ role: 'system', senderId: 'system', senderName: 'System', content: result,
-          phase: 'workflow:end', meta: { ...meta, progress, workflowStatus } });
+          phase: 'workflow:end', meta: { ...run, progress, workflowStatus, ...(iteration && {
+            bestRound: best?.round, bestSeqs: best?.delivery.seqs, reached: iteration.history.at(-1)?.reached ?? false,
+          }) } });
       }
     });
   }

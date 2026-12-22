@@ -11,7 +11,7 @@ import { getProjectMemoryPath, loadProjectMemory, saveProjectMemory } from '../c
 import { TaskNotAcceptedError } from '../core/room.js';
 import { ImageInputError, parseImages, readImage } from '../core/images.js';
 import { SessionStore } from '../core/store.js';
-import { WorkflowLibrary, WorkflowError, previewBranches } from '../core/workflow.js';
+import { compileWorkflow, WorkflowLibrary, WorkflowError, previewBranches } from '../core/workflow.js';
 import { workflowOutline } from '../core/workflow-outline.js';
 import { workflowPresets } from '../core/workflow-presets.js';
 import type {
@@ -1001,7 +1001,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
             progress,
             launch: room.getMessages().findLast(m => m.phase === 'workflow:call' && m.meta?.runId === progress.runId),
           } : {}),
-          workflowVersion: 2,
+          workflowVersion: 3,
+          callBudget: room.getConfig().maxTurnsPerWave ?? 0,
+          verifiers: room.getAvailableVerifiers().filter(v => v.readOnly).map(({ id, name, command }) => ({ id, name, command })),
           edgeRules: true,
           items: new WorkflowLibrary(runtime.cwd).list(),
           members, presets: workflowPresets(),
@@ -1019,8 +1021,17 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         } else if (body.action === 'run') {
           requireIdleRoom();
           const flow = library.get(body.id, body.revision);
-          startProtocol(res, () => room.runWorkflow(flow, typeof body.topic === 'string' ? body.topic : ''));
+          if (flow.iteration && body.workflowVersion !== 3) throw new WorkflowError('工作流包含循环设置，请刷新页面。', 409);
+          const iteration = body.iteration === undefined ? flow.iteration : body.iteration === null ? undefined
+            : compileWorkflow({ ...flow, iteration: body.iteration }).iteration;
+          if (iteration?.evaluation === 'verifier' && body.confirmVerifier !== iteration.verifierId) {
+            throw new WorkflowError('请核对本次运行的工作区验证器。');
+          }
+          startProtocol(res, () => room.runWorkflow({ ...flow, iteration }, typeof body.topic === 'string' ? body.topic : ''));
         } else if (body.action === 'save') {
+          if (body.id !== undefined && body.workflowVersion !== 3 && library.get(body.id, body.revision).iteration) {
+            throw new WorkflowError('请刷新页面以保留循环设置。', 409);
+          }
           sendJson(res, 200, { item: library.save(body) });
         } else if (body.action === 'remove') {
           library.remove(body.id, body.revision);

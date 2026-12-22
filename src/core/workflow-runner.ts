@@ -17,6 +17,10 @@ export interface StepProgress {
 export interface WorkflowProgress {
   runId: string;
   steps: StepProgress[];
+  round?: number;
+  evaluating?: boolean;
+  bestRound?: number;
+  calls?: number;
 }
 
 interface StepResult<T> {

@@ -3,6 +3,7 @@ import { renderMessageImages } from './images.js';
 import { decorateDiscussionCard, syncDiscussion } from './discussion.js';
 import { bindMessageTools, registerMessageTools, resetMessageTools } from './message-tools.js';
 import { renderLiveText, renderMarkdown } from '../markdown.js';
+import { renderMermaidBlocks } from './mermaid.js';
 import { bindReceiptQuote, openMail, renderReceipts } from './room-mail.js';
 import { registerFileReferences, resetFilePreview } from './file-preview.js';
 import { minimap } from './minimap.js';
@@ -731,6 +732,7 @@ export function appendMessageCard(msg, scroll = true) {
   const workflowLabel = msg.phase === 'workflow:call' ? '启动 · ' + msg.meta?.workflowName
     : msg.phase === 'workflow:approval' ? '人工审批'
     : msg.phase === 'workflow:decision' ? '审批结果'
+    : msg.phase === 'workflow:round' ? '轮次评价'
     : msg.phase === 'workflow:end' ? '结束 · ' + msg.meta?.workflowName : '';
   const phaseBadge = isAsideMsg
     ? '<span class="msg-badge badge-aside">旁路协作</span>'
@@ -905,7 +907,9 @@ export function appendMessageCard(msg, scroll = true) {
     </div>
     ${quoteHtml}
     ${processHtml}
-    <div class="md-body">${renderMarkdown(msg.content, { files: msg.role === 'agent' })}</div>
+    <div class="md-body">${msg.meta?.evaluation && msg.meta?.runId && turnStatus !== 'failed' && turnStatus !== 'canceled'
+      ? '<details><summary>查看评审原文</summary><pre>' + escapeAttr(msg.content) + '</pre></details>'
+      : renderMarkdown(msg.content, { files: msg.role === 'agent' })}</div>
     ${deltaCardHtml}
     ${isLongCard ? '<button type="button" class="msg-expand-footer hidden">展开完整内容 ▾</button>' : ''}
     ${hoverBarHtml}
@@ -1031,11 +1035,9 @@ export function appendMessageCard(msg, scroll = true) {
   }
 
   card.querySelectorAll('[data-copy-code]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const idx = btn.getAttribute('data-copy-code');
-      const pre = card.querySelector(`pre[data-code-idx="${idx}"]`);
-      if (!pre) return;
-      navigator.clipboard?.writeText(pre.textContent || '');
+    btn.addEventListener('click', async () => {
+      const pre = btn.closest('.code-block').querySelector('pre');
+      if (!await copyToClipboard(pre.textContent)) return;
       btn.textContent = 'COPIED';
       setTimeout(() => {
         btn.textContent = 'COPY';
@@ -1045,6 +1047,10 @@ export function appendMessageCard(msg, scroll = true) {
 
   decorateDiscussionCard(card, msg, isMessageMilestone(msg));
   el.timeline.appendChild(card);
+  renderMermaidBlocks(card, update => {
+    scrollController.preserveAnchor(update);
+    minimap.scheduleRefresh();
+  });
   if (scroll) {
     syncDiscussion();
     scrollController.onContentAppended({

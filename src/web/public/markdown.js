@@ -178,12 +178,13 @@ export function renderMarkdown(markdown, { files = false, filePreview = false } 
 
   // 1. Pull out fenced code blocks
   const codeBlocks = [];
-  const withPlaceholders = src.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_m, lang, code) => {
+  const withPlaceholders = src.replace(/```[ \t]*([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g, (_m, lang, code) => {
     const idx = codeBlocks.length;
     const label = (lang || 'CODE').toUpperCase();
+    const diagram = !filePreview && (label === 'MERMAID' || label === 'MERMAI');
     const safeCode = escapeHtml(code.replace(/\n$/, ''));
     codeBlocks.push(
-      `<div class="code-block"><div class="code-head"><span>${escapeHtml(label)}</span><button class="code-copy" type="button" data-copy-code="${idx}">${filePreview ? '复制代码' : 'COPY'}</button></div><pre data-code-idx="${idx}"><code>${safeCode}</code></pre></div>`,
+      `<div class="code-block"${diagram ? ' data-mermaid' : ''}><div class="code-head"><span>${escapeHtml(label)}</span><button class="code-copy" type="button" data-copy-code="${idx}">${filePreview ? '复制代码' : 'COPY'}</button></div><pre data-code-idx="${idx}"><code>${safeCode}</code></pre></div>`,
     );
     return `\n\u0000BLOCK${idx}\u0000\n`;
   });

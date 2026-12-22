@@ -19,8 +19,67 @@ export interface WorkflowNode {
 
 export interface Workflow {
   name: string;
+  iteration?: Iteration;
   nodes: WorkflowNode[];
   edges: { from: string; to: string; includeTopic: boolean; when?: EdgeRule }[];
+}
+
+export interface Iteration {
+  maxRounds: number;
+  criteria?: string;
+  minutes?: number;
+  plateau?: number;
+  feedbackTargets?: string[];
+  evaluation: 'review' | 'metric' | 'decision' | 'verifier';
+  reviewerId?: string;
+  field?: string;
+  direction?: 'min' | 'max';
+  target?: number;
+  verifierId?: string;
+}
+
+function compileIteration(value: Iteration, nodes: WorkflowNode[]): Iteration {
+  const integer = (n: number, max: number, label: string) => {
+    if (!Number.isInteger(n) || n < 1 || n > max) throw new WorkflowError(label + '须为 1 至 ' + max + ' 的整数。');
+    return n;
+  };
+  if (!value || typeof value !== 'object') throw new WorkflowError('循环设置无效。');
+  const result: Iteration = { maxRounds: integer(value.maxRounds, 100, '最大轮次'), evaluation: value.evaluation };
+  if (value.criteria !== undefined) result.criteria = required(value.criteria, '改进目标', 2000);
+  if (value.minutes !== undefined) result.minutes = integer(value.minutes, 1440, '时间预算（分钟）');
+  if (value.plateau !== undefined) result.plateau = integer(value.plateau, 100, '停滞轮数');
+  const targets = value.feedbackTargets;
+  if (targets !== undefined) {
+    if (!Array.isArray(targets) || !targets.length || new Set(targets).size !== targets.length ||
+        !targets.every(id => nodes.some(n => n.id === id && n.kind !== 'collect'))) {
+      throw new WorkflowError('反馈接收节点不存在、重复或无法接收反馈。');
+    }
+    result.feedbackTargets = [...targets];
+  }
+  const last = nodes.at(-1)!;
+  switch (value.evaluation) {
+    case 'review':
+      if (value.reviewerId !== undefined) result.reviewerId = required(value.reviewerId, '评审成员', 128);
+      break;
+    case 'metric':
+      if (last.output !== 'json') throw new WorkflowError('数值评价需要末步输出 JSON。');
+      result.field = required(value.field, '数值字段', 100);
+      if (value.direction !== 'min' && value.direction !== 'max') throw new WorkflowError('请选择优化方向。');
+      result.direction = value.direction;
+      if (value.target !== undefined) {
+        if (!Number.isFinite(value.target)) throw new WorkflowError('目标值须为有限数字。');
+        result.target = value.target;
+      }
+      break;
+    case 'decision':
+      if (last.output !== 'decision') throw new WorkflowError('复用评审判定需要末步输出评审决策。');
+      break;
+    case 'verifier':
+      result.verifierId = required(value.verifierId, '工作区验证器', 128);
+      break;
+    default: throw new WorkflowError('未知循环评价方式。');
+  }
+  return result;
 }
 
 export type Decision = 'pass' | 'revise';
@@ -290,7 +349,7 @@ export function compileWorkflow(input: unknown): Workflow {
       throw new WorkflowError(canFinish ? '交接和自由协作节点还需直连汇集节点，以便自行交付。' : '路由和任务分派只能直接连接候选成员。');
     }
   }
-  return { name, nodes, edges };
+  return { name, nodes, edges, ...(flow.iteration !== undefined ? { iteration: compileIteration(flow.iteration, nodes) } : {}) };
 }
 
 // One small library per workspace. Write through a sibling file to avoid partial JSON on interruption.
@@ -303,7 +362,7 @@ export class WorkflowLibrary {
   list(): SavedWorkflow[] {
     if (!existsSync(this.file)) return [];
     const data = JSON.parse(readFileSync(this.file, 'utf8'));
-    if (![1, 2].includes(data?.version) || !Array.isArray(data.items)) throw new WorkflowError('工作流库格式不支持。');
+    if (![1, 2, 3].includes(data?.version) || !Array.isArray(data.items)) throw new WorkflowError('工作流库格式不支持。');
     return data.items.map((item: SavedWorkflow) => {
       if (!Number.isSafeInteger(item?.revision) || item.revision < 1) throw new WorkflowError('工作流版本无效。');
       return { id: required(item.id, '工作流 ID', 64), revision: item.revision, ...compileWorkflow(item) };
@@ -316,8 +375,14 @@ export class WorkflowLibrary {
     try {
       // Older compilers silently drop unknown fields. Never let them run a
       // guarded workflow as a plain sequence after a downgrade.
-      const version = items.some(flow => flow.edges.some(e => e.when) ||
+      const version = items.some(flow => flow.iteration) ? 3 : items.some(flow => flow.edges.some(e => e.when) ||
         flow.nodes.some(n => n.approval || (n.output && n.output !== 'text'))) ? 2 : 1;
+      if (version === 3 && existsSync(this.file)) {
+        const previous = readFileSync(this.file, 'utf8');
+        if (JSON.parse(previous).version < 3) {
+          writeFileSync(this.file + '.pre-v3-' + randomUUID() + '.bak', previous, { flag: 'wx', mode: 0o600 });
+        }
+      }
       writeFileSync(tmp, JSON.stringify({ version, items }), { flag: 'wx', mode: 0o600 });
       renameSync(tmp, this.file);
     } finally {
