@@ -308,9 +308,15 @@ export class GitService {
   }
 
   private emitIfChanged(status: GitStatusResponse, reason: string): void {
-    const nextKey = `${status.repoId}|${status.revision}|${status.availability}|${status.busy}`;
+    // Git's own lock and the rooms' write permissions change independently.
+    const nextKey = JSON.stringify([
+      status.repoId, status.revision, status.availability, status.busy,
+      status.permissions.canWrite, status.permissions.writeDisabledReason,
+    ]);
     if (nextKey !== this.lastEmittedKey) {
+      const initialRead = !this.lastEmittedKey && reason === 'status';
       this.lastEmittedKey = nextKey;
+      if (initialRead) return;
       this.onChanged?.({
         type: 'git_changed',
         workspaceId: this.workspaceId,
@@ -425,7 +431,8 @@ export class GitService {
     this.hasStatusConsumer = true;
     const raw = await this.fetchRawStatus(force);
     const response = this.decorateStatus(raw);
-    this.lastEmittedKey = `${response.repoId}|${response.revision}|${response.availability}|${response.busy}`;
+    // A read in one view can observe the transition before the background refresh.
+    this.emitIfChanged(response, 'status');
     return response;
   }
 
@@ -469,21 +476,7 @@ export class GitService {
   }
 
   private emitBusyChange(reason: string): void {
-    if (!this.cachedStatus) return;
-    const busy = this.activeWriteOp !== null;
-    const nextKey = `${this.cachedStatus.repoId}|${this.cachedStatus.revision}|${this.cachedStatus.availability}|${busy}`;
-    if (nextKey !== this.lastEmittedKey) {
-      this.lastEmittedKey = nextKey;
-      this.onChanged?.({
-        type: 'git_changed',
-        workspaceId: this.workspaceId,
-        repoId: this.cachedStatus.repoId,
-        revision: this.cachedStatus.revision,
-        reason,
-        busy,
-        availability: this.cachedStatus.availability,
-      });
-    }
+    if (this.cachedStatus) this.emitIfChanged(this.decorateStatus(this.cachedStatus), reason);
   }
 
   private assertWritableStatus(status: GitStatusSnapshot): void {

@@ -164,7 +164,7 @@ export function applyStateSync(snapshot, patch = false) {
   // Permission changes need a fresh authorization view even when the repo revision stays identical.
   if (!scopeChanged && permissionChanged && state.git.supported) {
     state.git.status = null;
-    void fetchGitStatus(false, { permissionChanged: true });
+    void fetchGitStatus(false, { supersede: true });
   }
   renderWorkspaceRecoveryBanner();
   renderConcurrencyStrip();
@@ -201,7 +201,9 @@ export function handleWireEvent(ev) {
           state.git.staleNotice = '仓库状态已发生变化，请刷新并核对后再操作。';
         }
       }
-      void fetchGitStatus(true);
+      // The event may arrive while an older forced request is still in flight.
+      // A status read has already populated the server cache for all views.
+      void fetchGitStatus(ev.reason !== 'status', { supersede: true });
       break;
     }
 
@@ -595,6 +597,8 @@ export function connectSse() {
   const es = new EventSource('/api/events?compact=1&folderPicker=1&' + viewParams(session, workspace));
   es.onopen = () => {
     el.sseLed.className = 'led led-green';
+    // Reconnects may have missed the last room's completion notification.
+    if (state.sessionId && state.git.supported) void fetchGitStatus(false, { supersede: true });
   };
   es.onerror = () => {
     if (wslId !== null) window.frameElement?.dispatchEvent(new Event('wsl-interrupted'));

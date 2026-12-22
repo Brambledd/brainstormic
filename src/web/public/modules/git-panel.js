@@ -122,7 +122,7 @@ export function renderGitTopbarButton() {
   }
 }
 
-export async function fetchGitStatus(force = false, { forceRemote = false, permissionChanged = false } = {}) {
+export async function fetchGitStatus(force = false, { forceRemote = false, supersede = false } = {}) {
   renderGitTopbarButton();
   if (!state.git.supported || state.removedWorkspace || (state.executionRootId !== 'primary' && state.executionAvailable === false)) {
     state.git.status = null;
@@ -131,8 +131,8 @@ export async function fetchGitStatus(force = false, { forceRemote = false, permi
     return null;
   }
 
-  // Coalesce concurrent requests: reuse a matching/stronger in-flight fetch; only force supersedes non-force.
-  if (!permissionChanged && activeStatusPromise && (!force || activeStatusForce)) {
+  // Ordinary refreshes can share a request. An invalidation can postdate its response.
+  if (!supersede && activeStatusPromise && (!force || activeStatusForce)) {
     if (forceRemote) {
       return activeStatusPromise.then((res) => {
         if (res) void refreshRemote(true);

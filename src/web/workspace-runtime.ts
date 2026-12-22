@@ -837,7 +837,8 @@ export class WorkspaceRuntime {
   track(room: BrainstormRoom, completion: Promise<unknown>, onError: (error: unknown) => void): void {
     if (!this.pending.has(room)) this.outcomes.delete(room.sessionId);
     const rootId = room.getExecutionRootId();
-    const wasRootBusy = this.isExecutionRootBusy(rootId);
+    // The new wave may already have set room.isBusy before track() is called.
+    const wasRootBusy = [...this.pending.keys()].some(active => active.getExecutionRootId() === rootId);
     this.pending.set(room, (this.pending.get(room) ?? 0) + 1);
     if (!wasRootBusy) this.executionRoots.get(rootId)?.git.invalidate('room_busy');
     this.scheduleActivity();
