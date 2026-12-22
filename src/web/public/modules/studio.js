@@ -1,6 +1,8 @@
 import {
   apiFetch,
   EFFORT_LABELS,
+  effortOptions,
+  renderCodexSpeed,
   el,
   escapeAttr,
   getNodeColor,
@@ -61,7 +63,7 @@ function renderColorSwatches() {
 }
 
 function renderEffortBar(adapterKind) {
-  const options = state.effortOptionsByAdapter?.[adapterKind] || ['auto'];
+  const options = effortOptions(adapterKind, el.fModel.value.trim());
   if (!options.includes(state.studioEffort)) {
     state.studioEffort = 'auto';
   }
@@ -72,9 +74,13 @@ function renderEffortBar(adapterKind) {
     btn.className = `effort-btn ${state.studioEffort === eff ? 'selected' : ''}`;
     btn.textContent = eff;
     btn.title = EFFORT_LABELS[eff] || eff;
+    btn.setAttribute('aria-pressed', String(state.studioEffort === eff));
     btn.addEventListener('click', () => {
       state.studioEffort = eff;
-      renderEffortBar(adapterKind);
+      for (const option of el.fEffortBar.children) {
+        option.classList.toggle('selected', option === btn);
+        option.setAttribute('aria-pressed', String(option === btn));
+      }
     });
     el.fEffortBar.appendChild(btn);
   }
@@ -159,7 +165,7 @@ function syncHookSetupBox(adapterKind) {
   }
 }
 
-function syncFormAdapterSections(adapterKind = el.fAdapter.value) {
+function syncFormAdapterSections(adapterKind = el.fAdapter.value, tier = 'auto') {
   const api = isApiAdapter(adapterKind);
   el.secCli.classList.toggle('hidden', api);
   const dsh = adapterKind === 'dsh';
@@ -177,6 +183,8 @@ function syncFormAdapterSections(adapterKind = el.fAdapter.value) {
   el.btnTestNode.textContent = managed ? '检查 CLI 配置' : '测试连通';
   syncModelOptionsDatalist(adapterKind);
   renderEffortBar(adapterKind);
+  el.fCodexSpeed.classList.toggle('hidden', adapterKind !== 'codex');
+  if (adapterKind === 'codex') renderCodexSpeed(el.fCodexSpeed, el.fModel.value.trim(), tier);
   syncHookSetupBox(adapterKind);
 }
 
@@ -348,7 +356,7 @@ function openStudioEditorForAgent(agent) {
   el.fEnabled.checked = agent.enabled !== false;
 
   renderColorSwatches();
-  syncFormAdapterSections(agent.adapter);
+  syncFormAdapterSections(agent.adapter, agent.codexServiceTier);
   renderStudioNodeList();
   // Existing HTTP members have no option in the CLI picker. Keep their binding for edits and probes.
   originalFields = collectStudioPayload(agent.adapter);
@@ -363,6 +371,7 @@ function collectStudioPayload(adapter = state.studioEditingId ? originalFields?.
     adapter,
     model: el.fModel.value.trim(),
     reasoningEffort: state.studioEffort,
+    ...(adapter === 'codex' ? { codexServiceTier: el.fCodexSpeed.dataset.tier } : {}),
     color: state.studioColor,
     command: api ? '' : el.fCommand.value.trim(),
     extraArgs: api || adapter === 'dsh' ? '' : el.fExtraArgs.value.trim(),
@@ -467,6 +476,12 @@ export function bindStudioEvents() {
       if (canLeaveStudioForm()) renderTemplateGallery();
     });
   }
+
+  el.fModel.addEventListener('input', () => {
+    if (el.fAdapter.value !== 'codex') return;
+    renderEffortBar('codex');
+    renderCodexSpeed(el.fCodexSpeed, el.fModel.value.trim(), el.fCodexSpeed.dataset.tier);
+  });
 
   el.fAdapter?.addEventListener('change', () => {
     const template = state.providersCatalog.find(t => t.adapter === el.fAdapter.value);
@@ -585,7 +600,7 @@ export function bindStudioEvents() {
     el.btnDeleteNode.classList.add('hidden');
     el.btnBackGallery.classList.remove('hidden');
     renderColorSwatches();
-    syncFormAdapterSections();
+    syncFormAdapterSections(el.fAdapter.value, el.fCodexSpeed.dataset.tier);
     el.fName.focus();
     toast('已解锁提供方与模型，修改后保存即可创建新智能体');
   });

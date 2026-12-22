@@ -18,12 +18,12 @@ import type {
   BrainstormConfig,
   FallbackTargetPolicy,
   PermissionMode,
-  ReasoningEffort,
   RoomEvent,
   SessionRecord,
   SessionSummary,
 } from '../core/types.js';
 import { EFFORT_OPTIONS_BY_ADAPTER } from '../adapters/registry.js';
+import { codexModels } from './codex-models.js';
 import {
   normalizeComparablePath,
   verifyRecordIdentity,
@@ -1113,6 +1113,7 @@ export class WorkspaceRuntime {
       tokenBreakdown: byModel,
       presets: TEAM_PRESETS.map((p) => ({ id: p.id, name: p.name, description: p.description })),
       effortOptionsByAdapter: EFFORT_OPTIONS_BY_ADAPTER,
+      codexModels,
       config: {
         ...cfg,
         agents: cfg.agents.map((a) => sanitizeAgentForClient(a)),

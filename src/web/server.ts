@@ -21,7 +21,6 @@ import type {
   BrainstormConfig,
   FallbackTargetPolicy,
   PermissionMode,
-  ReasoningEffort,
   SessionRecord,
   WorkspaceConcurrencyMode,
 } from '../core/types.js';
@@ -75,6 +74,7 @@ const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.woff2': 'font/woff2',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
@@ -147,14 +147,6 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
     'Cache-Control': 'no-store',
   });
   res.end(body);
-}
-
-const VALID_EFFORTS = new Set<ReasoningEffort>(['auto', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
-
-function normalizeEffort(raw: unknown): ReasoningEffort | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const v = raw.trim().toLowerCase() as ReasoningEffort;
-  return VALID_EFFORTS.has(v) ? v : undefined;
 }
 
 const VALID_ADAPTER_KINDS = new Set<AdapterKind>([
@@ -1210,7 +1202,6 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
             normalizeAgentId,
             normalizeAliases,
             normalizeExtraArgs,
-            normalizeEffort,
             validAdapters: VALID_ADAPTER_KINDS,
           });
           const hookScope = body.hookScope === 'workspace' || body.hookScope === 'global' ? body.hookScope : undefined;
@@ -1294,12 +1285,12 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       const effortMatch = method === 'PATCH' ? /^\/api\/agents\/([^/]+)\/effort$/.exec(pathname) : null;
       if (effortMatch?.[1]) {
         const body = await readBody(false);
-        const effort = normalizeEffort(body.reasoningEffort);
-        if (!effort) {
+        if (body.reasoningEffort === undefined) {
           sendJson(res, 400, { error: '无效的思考强度档位' });
           return;
         }
-        const updated = hub.setSharedAgentEffort(decodeURIComponent(effortMatch[1]), effort);
+        const updated = hub.updateAgent(decodeURIComponent(effortMatch[1]),
+          { reasoningEffort: body.reasoningEffort }, { normalizeAliases, normalizeExtraArgs });
         if (!updated) {
           sendJson(res, 404, { error: '未找到指定 Agent' });
           return;
@@ -1320,7 +1311,6 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const updated = hub.updateAgent(decodeURIComponent(agentItemMatch[1]), body, {
           normalizeAliases,
           normalizeExtraArgs,
-          normalizeEffort,
         });
         if (!updated) {
           sendJson(res, 404, { error: '未找到指定 Agent' });

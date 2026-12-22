@@ -103,6 +103,7 @@ export function applyStateSync(snapshot, patch = false) {
   state.decisionLedger = snapshot.decisionLedger || null;
   state.presets = snapshot.presets || [];
   state.effortOptionsByAdapter = snapshot.effortOptionsByAdapter || {};
+  state.codexModels = snapshot.codexModels || {};
   const permissionChanged = state.config?.permissionMode !== snapshot.config?.permissionMode;
   state.config = snapshot.config;
   state.roomMemberIds = Array.isArray(snapshot.roomMemberIds) ? [...snapshot.roomMemberIds] : null;

@@ -42,8 +42,11 @@ export function buildCodexInvocationArgs(
 
   const effort = req.agent.reasoningEffort;
   if (effort && effort !== 'auto' && effort !== 'none') {
-    const mapped = effort === 'max' ? 'xhigh' : effort;
-    execOptions.push('-c', `model_reasoning_effort="${mapped}"`);
+    execOptions.push('-c', `model_reasoning_effort="${effort}"`);
+  }
+  const tier = req.agent.codexServiceTier;
+  if (tier === 'fast' || tier === 'default') {
+    execOptions.push('-c', `service_tier="${tier}"`);
   }
 
   if (req.inbox?.codexBypassHookTrust && options.capabilities?.supportsBypassHookTrust !== false) {

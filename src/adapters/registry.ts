@@ -47,7 +47,7 @@ export interface ProviderTemplate {
 
 export const EFFORT_OPTIONS_BY_ADAPTER: Record<AdapterKind, readonly ReasoningEffort[]> = {
   claude: ['auto', 'low', 'medium', 'high', 'max'],
-  codex: ['auto', 'low', 'medium', 'high', 'xhigh'],
+  codex: ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
   dsh: ['auto'],
   gemini: ['auto'],
   agy: ['auto', 'none', 'low', 'medium', 'high', 'xhigh', 'max'],
@@ -103,8 +103,8 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
     badge: 'LOCAL CLI',
     description: '复用本机 Codex CLI 与沙箱能力（支持推理摘要与工程代码审查）',
     defaultCommand: 'codex',
-    defaultModel: 'gpt-5.3-codex',
-    modelOptions: ['gpt-5.3-codex', 'gpt-5.2-codex', 'o3', 'gpt-4.1'],
+    defaultModel: 'gpt-6.3-astra',
+    modelOptions: ['gpt-6.3-astra', 'gpt-5.3-codex', 'gpt-5.2-codex', 'o3', 'gpt-4.1'],
     effortOptions: EFFORT_OPTIONS_BY_ADAPTER.codex,
     defaultAvatar: '🦊',
     defaultColor: '#34d399',

@@ -381,8 +381,10 @@ export function renderNodesAndInspector() {
     const shiftHint = visual.colorAutoShifted ? `\n[色彩避让] 与「${visual.conflictWithName}」配置同色，已自动区分显示` : '';
     pill.title = `${agent.name} ${docTag} ${agent.model ? `[${agent.model}] ` : ''}— 单击 @ 提及 · 右键配置智能体\n${agent.role || ''}${shiftHint}${doctor?.detail ? `\n${doctor.detail}` : ''}`;
 
+    const fast = agent.adapter === 'codex' && agent.codexServiceTier === 'fast';
+    const tuning = agent.adapter === 'codex' ? '调整思考强度与速度' : '调整思考强度';
     const effortHtml = showEffortBadge
-      ? `<button type="button" class="pill-effort ${effort === 'auto' ? 'is-auto' : ''}" title="调整思考强度 · ${escapeAttr(effort)}">${effort === 'auto' ? '<svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>' : escapeAttr(effort)}</button>`
+      ? `<button type="button" class="pill-effort ${effort === 'auto' && !fast ? 'is-auto' : ''}" title="${tuning} · ${escapeAttr(effort)}">${fast ? 'Fast ' : ''}${effort === 'auto' ? '<svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>' : escapeAttr(effort)}</button>`
       : '';
     pill.innerHTML = `<button type="button" class="node-toggle"><span class="led ${ledClass}"></span><span>${escapeAttr(agent.name)}</span></button>${effortHtml}`;
 

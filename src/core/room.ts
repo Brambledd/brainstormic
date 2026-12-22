@@ -1565,6 +1565,7 @@ export class BrainstormRoom {
     return {
       adapter: agent.adapter,
       ...(agent.model ? { model: agent.model } : {}),
+      ...(agent.adapter === 'codex' && agent.codexServiceTier ? { codexServiceTier: agent.codexServiceTier } : {}),
       ...(agent.command ? { command: agent.command } : {}),
       ...(agent.apiBaseUrl ? { apiBaseUrl: agent.apiBaseUrl } : {}),
       cwd: this.cwd,
@@ -1612,6 +1613,8 @@ export class BrainstormRoom {
       this.memoryBindingValid(b) &&
       b.compactionGeneration === this.compactionGeneration &&
       b.adapter === agent.adapter &&
+      // codex exec resume retains the original thread tier even with a new -c service_tier.
+      (agent.adapter !== 'codex' || b.codexServiceTier === agent.codexServiceTier) &&
       (b.model ?? '') === (agent.model ?? '') &&
       (b.command ?? '') === (agent.command ?? '') &&
       (b.apiBaseUrl ?? '') === (agent.apiBaseUrl ?? '') &&
@@ -2163,7 +2166,9 @@ export class BrainstormRoom {
   }
 
   private async executeAgentTurn(opts: TurnExecutionOptions): Promise<TurnOutcome> {
-    const { agent, scenario, hop, phase, taskInstruction, directMessageFrom, pingPongWarning, signal, waveContext } = opts;
+    const { scenario, hop, phase, taskInstruction, directMessageFrom, pingPongWarning, signal, waveContext } = opts;
+    // Keep the persisted binding in sync with the actual request if speed changes mid-turn.
+    const agent = opts.agent.adapter === 'codex' ? { ...opts.agent } : opts.agent;
     const adapter = this.adapters.get(agent.adapter);
     const queuedAt = opts.queuedAt ?? Date.now();
     const capabilities = resolveAdapterCapabilities(adapter, agent.adapter);

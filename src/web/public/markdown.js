@@ -1,8 +1,9 @@
 /**
- * Lightweight, zero-dependency, XSS-safe Markdown renderer tailored for
+ * Lightweight Markdown renderer tailored for
  * multi-agent technical brainstorming (headings, fenced code blocks with copy,
  * inline code, lists, blockquotes, tables, bold/italic, @mention highlights).
  */
+import { renderToString } from './vendor/katex/katex.min.js';
 
 function escapeHtml(raw) {
   return String(raw)
@@ -14,7 +15,7 @@ function escapeHtml(raw) {
 }
 
 // Plain prose needs a stronger signal than an explicit Markdown destination.
-const fileName = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|css|scss|less|jsonl?|json5|ya?ml|toml|xml|sql|graphql|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|bat|ps1|mdx?|txt|log|diff|patch|csv|tsv|pdf|docx?|xlsx?|pptx?|zip|tar|gz|7z|png|jpe?g|gif|webp|bmp|svg|avif|ico|mp[34]|wav|webm|lock|ini|conf)$/i;
+const fileName = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|css|scss|less|jsonl?|json5|ya?ml|toml|xml|sql|graphql|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|bat|ps1|mdx?|markdown|txt|log|diff|patch|csv|tsv|pdf|docx?|xlsx?|pptx?|zip|tar|gz|7z|png|jpe?g|gif|webp|bmp|svg|avif|ico|mp[34]|wav|webm|lock|ini|conf)$/i;
 const locationSuffix = /(?:#L(\d+)(?:C\d+)?(?:-L?(\d+))?|:(\d+)(?::\d+)?)$/i;
 
 function fileButton(raw, label, { explicit = false, interactive = false } = {}) {
@@ -44,11 +45,89 @@ function visualizationButton(payload) {
   return fileButton(path, `交互预览 · ${name}`, { explicit: true, interactive: true });
 }
 
-function renderInline(text, files) {
+const delimiters = { '\\(': '\\)', '\\[': '\\]', '$$': '$$', '$': '$' };
+
+function typeset(raw, open) {
+  const tex = raw.slice(open.length, -open.length).trim();
+  if (!tex || tex.length > 4096) return escapeHtml(raw);
+  try {
+    return renderToString(tex, {
+      displayMode: open === '\\[' || open === '$$',
+      throwOnError: true, trust: false, maxExpand: 500, maxSize: 10, strict: 'ignore',
+    });
+  } catch {
+    return escapeHtml(raw);
+  }
+}
+
+// Scan before splitting paragraphs and tables. Keep code, escaped delimiters,
+// link destinations and preview metadata opaque to the math parser.
+function extractMath(src, cache, markupBudget = Infinity) {
+  const formulas = [];
+  if (!/[$\\]/.test(src)) return { text: src, formulas };
+  const token = /`+|!?\[[^[\]\n]*\]\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)|\uE200visualize\uE202[^\uE201\n]*\uE201|\\[\\$]|\$\$?|\\\(|\\\[/g;
+  let cursor = 0;
+  let text = '';
+  let match;
+  while ((match = token.exec(src))) {
+    const open = match[0];
+    if (open[0] === '`') {
+      const end = src.indexOf(open, token.lastIndex);
+      if (end < 0) break;
+      token.lastIndex = end + open.length;
+      continue;
+    }
+    const close = delimiters[open];
+    if (!close) continue;
+    const start = token.lastIndex;
+    const inline = open === '$' || open === '\\(';
+    if (open === '$' && /\s/.test(src[start])) continue;
+    let end = start;
+    for (; end < src.length; end++) {
+      if (src.startsWith(close, end)) break;
+      if (src[end] === '`' || (inline && src[end] === '\n') || src.startsWith(open, end)) break;
+      if (src[end] === '\\' && src[end + 1] !== '\n') end++;
+    }
+    if (!src.startsWith(close, end)) continue;
+    // Avoid pairing prices ($5 and $10), shell variables ($HOME/bin:$PATH)
+    // or consuming the opener of a following display equation.
+    if (open === '$' && (/\s/.test(src[end - 1]) || /[\w$]/.test(src[end + 1] ?? ''))) continue;
+    token.lastIndex = end + close.length;
+    const raw = src.slice(match.index, token.lastIndex);
+    const html = cache?.get(raw) ?? typeset(raw, open);
+    markupBudget -= html.length;
+    if (markupBudget < 0) throw new RangeError('Excessive formula markup');
+    if (cache && cache.size < 64) cache.set(raw, html);
+    text += src.slice(cursor, match.index) + '\0MATH' + formulas.length + '\0';
+    formulas.push(html);
+    cursor = token.lastIndex;
+  }
+  return { text: text + src.slice(cursor), formulas };
+}
+
+// Live cards otherwise show plain text. Only insert markup for complete math.
+export function renderLiveText(source, cache) {
+  const { text, formulas } = extractMath(source.replace(/\0/g, ''), cache);
+  return escapeHtml(text).replace(/\0MATH(\d+)\0/g, (_, i) => formulas[i]);
+}
+
+function documentLink(path, label, image) {
+  const target = escapeHtml(path);
+  const caption = escapeHtml(label || path);
+  // Reading a document must not fetch resources or follow local paths.
+  if (image) return `<span class="md-image-alt" title="${target}">图片 · ${caption}</span>`;
+  if (/^https?:\/\/[^\s\x00-\x1f<>"\\]+$/i.test(path)) {
+    return `<a href="${target}" target="_blank" rel="noopener noreferrer">${caption}</a>`;
+  }
+  return `<span title="${target}">${caption}</span>`;
+}
+
+function renderInline(text, files, formulas, filePreview) {
   // Keep generated markup out of the emphasis and mention passes.
   const parts = [];
   const hold = html => `\u0000CODE${parts.push(html) - 1}\u0000`;
-  let out = text.replace(/\0/g, '').replace(/!?\[([^[\]\n]*)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)|`([^`\n]+)`|\uE200visualize\uE202([^\uE201\n]*)\uE201/g,
+  let out = text.replace(/\0MATH(\d+)\0/g, (_, i) => hold(formulas[i]));
+  out = out.replace(/!?\[([^[\]\n]*)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)|`([^`\n]+)`|\uE200visualize\uE202([^\uE201\n]*)\uE201/g,
     (match, label, target, code, visualization) => {
       if (visualization !== undefined) {
         const button = files && visualizationButton(visualization);
@@ -58,8 +137,9 @@ function renderInline(text, files) {
         const content = files && fileButton(code, code);
         return hold(`<code class="inline-code">${content || escapeHtml(code)}</code>`);
       }
-      if (!files) return match;
+      if (!files && !filePreview) return match;
       const path = target.trim().replace(/^<(.+)>$/, '$1');
+      if (filePreview) return hold(documentLink(path, label, match.startsWith('!')));
       return hold(fileButton(path, label.replace(/^`(.+)`$/, '$1'), { explicit: true }) || escapeHtml(match));
     });
   if (files) {
@@ -76,18 +156,25 @@ function renderInline(text, files) {
   out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
 
-  // Highlight @handles (ASCII & Unicode such as @全体 or @氖基米)
-  out = out.replace(/(^|[\s(>])(@[^\s,.:;!?()[\]{}<>，。！？、：；（）【】《》「」『』〈〉]+)/gu, '$1<span class="md-mention">$2</span>');
+  if (filePreview) {
+    out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  } else {
+    // Highlight @handles in messages only.
+    out = out.replace(/(^|[\s(>])(@[^\s,.:;!?()[\]{}<>，。！？、：；（）【】《》「」『』〈〉]+)/gu, '$1<span class="md-mention">$2</span>');
+  }
 
   // Restore inline code
   out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => parts[Number(i)] ?? '');
   return out;
 }
 
-export function renderMarkdown(markdown, { files = false } = {}) {
+export function renderMarkdown(markdown, { files = false, filePreview = false } = {}) {
   if (!markdown) return '';
-  const inline = text => renderInline(text, files);
-  const src = String(markdown).replace(/\r\n/g, '\n');
+  const source = String(markdown).replace(/\r\n?/g, '\n').replace(/\0/g, '');
+  // A short document can expand into megabytes of KaTeX before the DOM is built.
+  const { text: src, formulas } = filePreview ? extractMath(source, new Map(), 2 * 1024 * 1024) : extractMath(source);
+  const inline = text => renderInline(text, files && !filePreview, formulas, filePreview);
+  const heading = filePreview ? /^(#{1,6})\s+(.+)$/ : /^(#{1,4})\s+(.+)$/;
 
   // 1. Pull out fenced code blocks
   const codeBlocks = [];
@@ -96,7 +183,7 @@ export function renderMarkdown(markdown, { files = false } = {}) {
     const label = (lang || 'CODE').toUpperCase();
     const safeCode = escapeHtml(code.replace(/\n$/, ''));
     codeBlocks.push(
-      `<div class="code-block"><div class="code-head"><span>${escapeHtml(label)}</span><button class="code-copy" type="button" data-copy-code="${idx}">COPY</button></div><pre data-code-idx="${idx}"><code>${safeCode}</code></pre></div>`,
+      `<div class="code-block"><div class="code-head"><span>${escapeHtml(label)}</span><button class="code-copy" type="button" data-copy-code="${idx}">${filePreview ? '复制代码' : 'COPY'}</button></div><pre data-code-idx="${idx}"><code>${safeCode}</code></pre></div>`,
     );
     return `\n\u0000BLOCK${idx}\u0000\n`;
   });
@@ -123,7 +210,7 @@ export function renderMarkdown(markdown, { files = false } = {}) {
     }
 
     // Heading
-    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    const headingMatch = heading.exec(trimmed);
     if (headingMatch) {
       const level = headingMatch[1].length;
       html.push(`<h${level}>${inline(headingMatch[2])}</h${level}>`);
@@ -177,7 +264,11 @@ export function renderMarkdown(markdown, { files = false } = {}) {
     if (/^[-*+]\s+/.test(trimmed)) {
       const items = [];
       while (i < lines.length && /^[-*+]\s+/.test((lines[i] ?? '').trim())) {
-        items.push(`<li>${inline((lines[i] ?? '').trim().replace(/^[-*+]\s+/, ''))}</li>`);
+        const item = lines[i].trim().replace(/^[-*+]\s+/, '');
+        const task = filePreview && /^\[([xX ])\]\s+(.*)/.exec(item);
+        items.push(task
+          ? `<li class="md-task"><label><input type="checkbox" disabled${task[1] === ' ' ? '' : ' checked'}> ${inline(task[2])}</label></li>`
+          : `<li>${inline(item)}</li>`);
         i += 1;
       }
       html.push(`<ul>${items.join('')}</ul>`);
@@ -202,7 +293,7 @@ export function renderMarkdown(markdown, { files = false } = {}) {
       if (!cur) break;
       const isBlockBoundary =
         paraLines.length > 0 &&
-        /^(?:#{1,4}\s+\S|[-*+]\s+|\d+[.)]\s+|>|(?:-{3,}|\*{3,})$|\u0000BLOCK\d+\u0000$)/.test(cur);
+        (heading.test(cur) || /^(?:[-*+]\s+|\d+[.)]\s+|>|(?:-{3,}|\*{3,})$|\u0000BLOCK\d+\u0000$)/.test(cur));
       if (isBlockBoundary) break;
       paraLines.push(inline(lines[i] ?? ''));
       i += 1;
@@ -215,5 +306,14 @@ export function renderMarkdown(markdown, { files = false } = {}) {
     }
   }
 
-  return html.join('\n');
+  const result = html.join('\n');
+  if (filePreview) {
+    // Count generated elements before inserting dense tables and lists into the reader.
+    const tag = /<[a-z]/gi;
+    let count = 0;
+    while (tag.test(result)) {
+      if (++count > 25_000) throw new RangeError('Excessive Markdown elements');
+    }
+  }
+  return result;
 }

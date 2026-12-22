@@ -28,7 +28,7 @@ export type TurnAttribution = 'exclusive' | 'shared' | 'unknown';
  */
 export type PermissionMode = 'read-only' | 'edit' | 'full';
 
-export type ReasoningEffort = 'auto' | 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type ReasoningEffort = 'auto' | 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
 
 export interface AgentConfig {
   readonly id: string;
@@ -42,6 +42,8 @@ export interface AgentConfig {
   contextWindowTokens?: number;
   /** Thinking / reasoning effort tier, adjustable on the fly without recreating the assistant. */
   reasoningEffort?: ReasoningEffort;
+  /** Omit to inherit the Codex CLI service tier. */
+  codexServiceTier?: 'default' | 'fast';
   aliases: string[];
   role: string;
   enabled: boolean;
@@ -645,6 +647,7 @@ export type RoomEvent =
   | { readonly type: 'notice'; readonly level: 'info' | 'warn' | 'error'; readonly text: string };
 
 export interface NativeSessionBinding {
+  readonly codexServiceTier?: AgentConfig['codexServiceTier'];
   readonly memoryDelivery?: readonly { id: string; revision: number }[];
   readonly memoryUncertain?: boolean;
   readonly compactionGeneration?: string;

@@ -80,7 +80,7 @@ export class TurnInboxManager {
   ) {
     this.cwd = cwd;
     this.sessionId = sessionId;
-    this.runtimeDir = resolve(runtimeBaseDir ?? cwd, '.brainstormic', 'runtime');
+    this.runtimeDir = runtimeBaseDir ? resolve(runtimeBaseDir) : resolve(cwd, '.brainstormic', 'runtime');
     this.hookScriptPath = resolveHookScriptPath();
     this.onDelivered = onDelivered;
   }

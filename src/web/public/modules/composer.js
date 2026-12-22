@@ -4,6 +4,8 @@ import {
   apiFetch,
   COMMAND_ITEMS,
   EFFORT_LABELS,
+  effortOptions,
+  renderCodexSpeed,
   el,
   escapeAttr,
   formatTokenCount,
@@ -232,6 +234,10 @@ export function closeAllPopovers(restoreFocus = false) {
   if (restoreFocus && prev === 'members') {
     el.btnOpenStudio?.focus();
   }
+  if (restoreFocus && prev === 'effort') {
+    const id = el.effortPopover.dataset.agentId;
+    el.nodePills.querySelector(`[data-agent-id="${CSS.escape(id)}"] .pill-effort`)?.focus({ preventScroll: true });
+  }
 }
 
 export async function updateRoomMembers(memberIds) {
@@ -455,9 +461,21 @@ function renderMentionPopover(query) {
 export function openEffortPopover(agent) {
   closeAllPopovers();
   state.activePopover = 'effort';
-  const options = state.effortOptionsByAdapter?.[agent.adapter] || ['auto'];
+  const options = effortOptions(agent.adapter, agent.model);
   const cur = agent.reasoningEffort || 'auto';
-  el.effortPopover.innerHTML = `<div class="pop-head">${escapeAttr(agent.name)} · 随时调节思考强度</div>`;
+  el.effortPopover.dataset.agentId = agent.id;
+  el.effortPopover.innerHTML = `<div class="pop-head">${escapeAttr(agent.name)} · 下轮生效</div>`;
+  if (agent.adapter === 'codex') {
+    const speed = document.createElement('div');
+    speed.id = 'effort-codex-speed';
+    renderCodexSpeed(speed, agent.model, agent.codexServiceTier, tier =>
+      apiFetch(`/api/agents/${encodeURIComponent(agent.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ codexServiceTier: tier }),
+      }));
+    el.effortPopover.appendChild(speed);
+  }
+  el.effortPopover.insertAdjacentHTML('beforeend', '<div class="pop-head">思考强度</div>');
 
   for (const eff of options) {
     const btn = document.createElement('button');
@@ -484,6 +502,8 @@ export function openEffortPopover(agent) {
     el.effortPopover.appendChild(btn);
   }
   el.effortPopover.classList.remove('hidden');
+  el.effortPopover.scrollTop = 0;
+  el.effortPopover.querySelector('button:enabled')?.focus({ preventScroll: true });
 }
 
 async function applyMentionChoice(item) {

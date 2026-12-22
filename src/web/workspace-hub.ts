@@ -3,7 +3,8 @@ import { validateCliProvider } from '../adapters/cli-provider.js';
 import { existsSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import { join } from 'node:path';
-import { createDefaultAdapters, PROVIDER_TEMPLATES } from '../adapters/registry.js';
+import { createDefaultAdapters, EFFORT_OPTIONS_BY_ADAPTER, PROVIDER_TEMPLATES } from '../adapters/registry.js';
+import { codexModels } from './codex-models.js';
 import { DEFAULT_CONFIG, sanitizeAgentForClient } from '../core/config.js';
 import type { GitChangedEvent } from '../core/git/index.js';
 import { assignPresetRoles, TEAM_PRESETS } from '../core/presets.js';
@@ -14,7 +15,6 @@ import type {
   AgentAdapter,
   AgentConfig,
   BrainstormConfig,
-  ReasoningEffort,
   SessionRecord,
   SessionSummary,
 } from '../core/types.js';
@@ -29,6 +29,27 @@ import {
   type WorkspacePreviewResult,
 } from './workspace-registry.js';
 import { RequestError, WorkspaceRuntime, type RuntimeWireEvent } from './workspace-runtime.js';
+
+function parseAgentSettings(raw: Record<string, unknown>, adapter: AdapterKind, model?: string) {
+  const settings: Pick<AgentConfig, 'reasoningEffort' | 'codexServiceTier'> = {};
+  const options = adapter === 'codex' && model ? codexModels[model] : undefined;
+  if (raw.reasoningEffort !== undefined) {
+    const effort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim().toLowerCase() : '';
+    const allowed = options?.efforts ?? EFFORT_OPTIONS_BY_ADAPTER[adapter];
+    const selected = allowed.find(value => value === effort);
+    if (!selected) throw new RequestError(400, '当前模型不支持此思考强度');
+    settings.reasoningEffort = selected;
+  }
+  const tier = raw.codexServiceTier;
+  if (tier !== undefined) {
+    if (adapter !== 'codex' || (tier !== 'auto' && tier !== 'default' && tier !== 'fast') ||
+        (tier === 'fast' && options?.fast === false)) {
+      throw new RequestError(400, '当前模型不支持此速度档位');
+    }
+    settings.codexServiceTier = tier === 'auto' ? undefined : tier;
+  }
+  return settings;
+}
 
 export interface ViewBinding {
   readonly view: string;
@@ -1515,6 +1536,9 @@ export class WorkspaceHub {
 
     return PROVIDER_TEMPLATES.map((tpl) => ({
       ...tpl,
+      ...(tpl.adapter === 'codex'
+        ? { modelOptions: [...new Set([...Object.keys(codexModels), ...(tpl.modelOptions ?? [])])] }
+        : {}),
       detected: tpl.category === 'cli' && tpl.defaultCommand ? cliStatus.get(tpl.adapter) : undefined,
     }));
   }
@@ -1530,7 +1554,6 @@ export class WorkspaceHub {
       readonly normalizeAgentId: (s: string) => string;
       readonly normalizeAliases: (raw: unknown, id: string) => string[];
       readonly normalizeExtraArgs: (raw: unknown) => string[] | undefined;
-      readonly normalizeEffort: (raw: unknown) => ReasoningEffort | undefined;
       readonly validAdapters: ReadonlySet<AdapterKind>;
     },
   ): AgentConfig {
@@ -1550,15 +1573,16 @@ export class WorkspaceHub {
     }
 
     const extraArgs = helpers?.normalizeExtraArgs(raw.extraArgs);
-    const effort = helpers?.normalizeEffort(raw.reasoningEffort) ?? 'auto';
+    const model = typeof raw.model === 'string' ? raw.model.trim() : '';
     const agent: AgentConfig = {
       id: finalId,
       name,
       ...(typeof raw.avatar === 'string' && raw.avatar.trim() ? { avatar: raw.avatar.trim().slice(0, 8) } : {}),
       adapter,
       ...(typeof raw.command === 'string' && raw.command.trim() ? { command: raw.command.trim() } : {}),
-      ...(typeof raw.model === 'string' && raw.model.trim() ? { model: raw.model.trim() } : {}),
-      reasoningEffort: effort,
+      ...(model ? { model } : {}),
+      reasoningEffort: 'auto',
+      ...parseAgentSettings(raw, adapter, model),
       aliases: helpers ? helpers.normalizeAliases(raw.aliases, finalId) : [`@${finalId}`],
       role: typeof raw.role === 'string' && raw.role.trim() ? raw.role.trim() : '独立讨论视角，按需参与分析与反驳',
       enabled: raw.enabled !== false,
@@ -1584,7 +1608,6 @@ export class WorkspaceHub {
     helpers: {
       readonly normalizeAliases: (raw: unknown, id: string) => string[];
       readonly normalizeExtraArgs: (raw: unknown) => string[] | undefined;
-      readonly normalizeEffort: (raw: unknown) => ReasoningEffort | undefined;
     },
   ): AgentConfig | null {
     const agent = this.sharedAgents.find((a) => a.id === id);
@@ -1601,12 +1624,11 @@ export class WorkspaceHub {
       validateCliProvider({ ...agent, apiBaseUrl, apiKey: newKey ?? agent.apiKey,
         extraArgs: raw.extraArgs === undefined ? agent.extraArgs : helpers.normalizeExtraArgs(raw.extraArgs) });
     }
+    Object.assign(agent, parseAgentSettings(raw, agent.adapter, agent.model));
     if (typeof raw.name === 'string' && raw.name.trim()) agent.name = raw.name.trim();
     if (typeof raw.avatar === 'string') {
       agent.avatar = raw.avatar.trim() ? raw.avatar.trim().slice(0, 8) : undefined;
     }
-    const nextEffort = helpers.normalizeEffort(raw.reasoningEffort);
-    if (nextEffort) agent.reasoningEffort = nextEffort;
     if (typeof raw.command === 'string') agent.command = raw.command.trim() || undefined;
     if (raw.aliases !== undefined) agent.aliases = helpers.normalizeAliases(raw.aliases, agent.id);
     if (typeof raw.role === 'string' && raw.role.trim()) agent.role = raw.role.trim();
@@ -1650,15 +1672,6 @@ export class WorkspaceHub {
     const agent = this.sharedAgents.find((a) => a.id === id);
     if (!agent) return null;
     agent.enabled = !agent.enabled;
-    this.startupRuntime.persistStartupConfig();
-    this.broadcastStateSync();
-    return agent;
-  }
-
-  setSharedAgentEffort(id: string, effort: ReasoningEffort): AgentConfig | null {
-    const agent = this.sharedAgents.find((a) => a.id === id);
-    if (!agent) return null;
-    agent.reasoningEffort = effort;
     this.startupRuntime.persistStartupConfig();
     this.broadcastStateSync();
     return agent;

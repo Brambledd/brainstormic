@@ -2,7 +2,7 @@ import { prepareDirectedQuote } from './composer.js';
 import { renderMessageImages } from './images.js';
 import { decorateDiscussionCard, syncDiscussion } from './discussion.js';
 import { bindMessageTools, registerMessageTools, resetMessageTools } from './message-tools.js';
-import { renderMarkdown } from '../markdown.js';
+import { renderLiveText, renderMarkdown } from '../markdown.js';
 import { bindReceiptQuote, openMail, renderReceipts } from './room-mail.js';
 import { registerFileReferences, resetFilePreview } from './file-preview.js';
 import { minimap } from './minimap.js';
@@ -1280,6 +1280,7 @@ function createLiveCardDom(turn) {
     bodyWrap,
     clock: card.querySelector('.live-clock'),
     bodyText: card.querySelector('.live-body-text'),
+    mathCache: new Map(),
     compactClock: null,
   };
 }
@@ -1472,7 +1473,13 @@ export function renderLiveBay() {
 
     const livePreview =
       turn.text.length > 12000 ? `…[前文已省略，完成后完整展示]…\n${turn.text.slice(-12000)}` : turn.text;
-    entry.bodyText.textContent = livePreview || (turn.thinking ? '正在整理最终回复...' : '正在建立推理链路...');
+    const preview = livePreview || (turn.thinking ? '正在整理最终回复...' : '正在建立推理链路...');
+    if (entry.preview !== preview) {
+      entry.preview = preview;
+      // A truncated prefix may contain the opening code fence.
+      if (turn.text.length > 12000 || !/[$\\]/.test(preview)) entry.bodyText.textContent = preview;
+      else entry.bodyText.innerHTML = renderLiveText(preview, entry.mathCache);
+    }
     scrollController.followLiveScrollable(entry.bodyWrap);
   }
 

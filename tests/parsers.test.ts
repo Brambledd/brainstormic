@@ -149,6 +149,24 @@ describe('3-tier permission CLI arg mapping', () => {
     signal: new AbortController().signal,
   });
 
+  it('keeps Codex effort and speed independent for new and resumed threads', () => {
+    const req = makeReq('read-only');
+    const agent = { ...DEFAULT_CONFIG.agents[1]!, model: 'gpt-6.3-astra' };
+    const defaults = buildCodexArgs({ ...req, agent }, { isGitRepo: true });
+    expect(defaults).not.toContain('-c');
+    for (const reasoningEffort of ['max', 'ultra', 'persistent'] as const) {
+      const args = buildCodexArgs({
+        ...req, agent: { ...agent, reasoningEffort, codexServiceTier: 'fast' }, sessionId: 'thread',
+      }, { isGitRepo: true });
+      expect(args.slice(args.indexOf('-m'))).toEqual([
+        '-m', agent.model, '-c', `model_reasoning_effort="${reasoningEffort}"`,
+        '-c', 'service_tier="fast"', 'resume', 'thread', '-',
+      ]);
+    }
+    const standard = buildCodexArgs({ ...req, agent: { ...agent, codexServiceTier: 'default' } }, { isGitRepo: true });
+    expect(standard.slice(-3)).toEqual(['-c', 'service_tier="default"', '-']);
+  });
+
   it('maps read-only, edit, and full flags cleanly for all 4 CLIs', () => {
     const claudeRo = buildClaudeArgs(makeReq('read-only'));
     expect(claudeRo).toContain('--allowedTools');

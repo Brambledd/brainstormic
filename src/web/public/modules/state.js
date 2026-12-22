@@ -27,7 +27,66 @@ export const EFFORT_LABELS = {
   high: 'HIGH · 深度推理',
   xhigh: 'XHIGH · 极深',
   max: 'MAX · 极限思考',
+  ultra: 'ULTRA · 自动分派多智能体任务',
+  persistent: 'PERSISTENT · 持续处理长任务',
 };
+
+export function effortOptions(adapter, model) {
+  const caps = adapter === 'codex' && Object.hasOwn(state.codexModels, model) ? state.codexModels[model] : null;
+  return caps?.efforts || state.effortOptionsByAdapter?.[adapter] || ['auto'];
+}
+
+export function renderCodexSpeed(container, model, tier = 'auto', save) {
+  const legacy = !Object.keys(state.codexModels).length;
+  const supported = !legacy && (!Object.hasOwn(state.codexModels, model) || state.codexModels[model].fast);
+  container.classList.add('codex-speed');
+  container.innerHTML = `
+    <div class="codex-speed-row">
+      <button type="button" role="switch" aria-label="Fast 快速模式">
+        Fast 快速模式 <span class="fast-track" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="mini-link">跟随 Codex</button>
+    </div>
+    <div class="codex-speed-note"></div>`;
+  const toggle = container.querySelector('[role="switch"]');
+  const reset = container.querySelector('.mini-link');
+  const note = container.querySelector('.codex-speed-note');
+  note.id = container.id + '-note';
+  toggle.setAttribute('aria-describedby', note.id);
+  toggle.disabled = !supported;
+  note.textContent = legacy ? '重启 Brainstormic 服务后可切换快速模式。'
+    : !supported ? '此模型不支持快速模式。'
+    : 'Fast 会增加用量。切换后下轮新开线程，保留讨论室历史。';
+
+  function show(value) {
+    container.dataset.tier = value;
+    toggle.setAttribute('aria-checked', String(value === 'fast'));
+    reset.hidden = !supported;
+    reset.disabled = value === 'auto';
+    reset.textContent = value === 'auto' ? '跟随 Codex' : '恢复跟随 Codex';
+  }
+  async function change(next) {
+    if (container.hasAttribute('aria-busy')) return;
+    const previous = container.dataset.tier;
+    show(next);
+    if (!save) return;
+    container.setAttribute('aria-busy', 'true');
+    try {
+      await save(next);
+    } catch (err) {
+      show(previous);
+      toast(err.message, 'error');
+    } finally {
+      container.removeAttribute('aria-busy');
+    }
+  }
+  show(!supported && tier === 'fast' ? 'auto' : tier);
+  toggle.addEventListener('click', () => change(container.dataset.tier === 'fast' ? 'default' : 'fast'));
+  reset.addEventListener('click', () => {
+    toggle.focus({ preventScroll: true });
+    void change('auto');
+  });
+}
 
 export const PERM_META = {
   'read-only': { label: '只读', title: 'READ-ONLY', desc: '读文件 + 只读 Git 查询（安全默认）', cls: '' },
@@ -90,6 +149,7 @@ export const state = {
     }
   })(),
   effortOptionsByAdapter: {},
+  codexModels: {},
   messages: [],
   sessions: [],
   sessionFilter: '',
@@ -294,6 +354,7 @@ export const el = {
   fModel: document.getElementById('f-model'),
   fModelList: document.getElementById('f-model-list'),
   fEffortBar: document.getElementById('f-effort-bar'),
+  fCodexSpeed: document.getElementById('f-codex-speed'),
   fColors: document.getElementById('f-colors'),
   fColorHint: document.getElementById('f-color-hint'),
   secCli: document.getElementById('sec-cli'),

@@ -24,9 +24,16 @@ const IGNORED_DIRS = new Set([
   '__pycache__',
 ]);
 
-const MAX_SCAN_FILES = 15_000;
+const MAX_SCAN_FILES = 4_000;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_CACHE_BYTES = 64 * 1024 * 1024;
+const MAX_SCAN_DURATION_MS = 1_500;
+
+export interface ScanWorkspaceOptions {
+  readonly maxFiles?: number;
+  readonly maxBytes?: number;
+  readonly maxDurationMs?: number;
+}
 
 interface CachedFileBlob {
   readonly size: number;
@@ -184,13 +191,20 @@ export class CheckpointManager {
     return join(this.sessionsDir, sessionId, `${turnId}.json`);
   }
 
-  scanWorkspace(): WorkspaceSnapshot {
+  scanWorkspace(options?: ScanWorkspaceOptions): WorkspaceSnapshot {
+    const maxFiles = options?.maxFiles ?? MAX_SCAN_FILES;
+    const maxBytes = options?.maxBytes ?? MAX_SNAPSHOT_CACHE_BYTES;
+    const maxDurationMs = options?.maxDurationMs ?? MAX_SCAN_DURATION_MS;
+    const startedAt = performance.now();
     const entries = new Map<string, CachedFileBlob>();
     const skipped: string[] = [];
     let fileCount = 0;
     let totalCachedBytes = 0;
 
     const walk = (dir: string): string | undefined => {
+      if (performance.now() - startedAt > maxDurationMs) {
+        return `工作区扫描超过 ${maxDurationMs}ms，已自动跳过本轮文件快照以防阻塞服务`;
+      }
       let dirents;
       try {
         dirents = readdirSync(dir, { withFileTypes: true });
@@ -199,6 +213,9 @@ export class CheckpointManager {
       }
 
       for (const d of dirents) {
+        if (performance.now() - startedAt > maxDurationMs) {
+          return `工作区扫描超过 ${maxDurationMs}ms，已自动跳过本轮文件快照以防阻塞服务`;
+        }
         if (d.isSymbolicLink()) continue;
         const abs = join(dir, d.name);
         if (d.isDirectory()) {
@@ -210,8 +227,8 @@ export class CheckpointManager {
         if (!d.isFile()) continue;
 
         fileCount += 1;
-        if (fileCount > MAX_SCAN_FILES) {
-          return `工作区文件数超过 ${MAX_SCAN_FILES}，已自动跳过本轮文件快照`;
+        if (fileCount > maxFiles) {
+          return `工作区文件数超过 ${maxFiles}，已自动跳过本轮文件快照以防阻塞服务`;
         }
 
         const rel = normalizeRelPath(this.cwd, abs);
@@ -227,14 +244,15 @@ export class CheckpointManager {
           continue;
         }
 
+        if (totalCachedBytes + st.size > maxBytes) {
+          const mb = Math.round((maxBytes / (1024 * 1024)) * 10) / 10;
+          return `工作区待快照体积超过 ${mb} MiB，已自动跳过本轮文件快照以防阻塞服务`;
+        }
+
         const cached = this.fileCache.get(rel);
         if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
-          if (totalCachedBytes + cached.content.length <= MAX_SNAPSHOT_CACHE_BYTES) {
-            entries.set(rel, cached);
-            totalCachedBytes += cached.content.length;
-          } else {
-            skipped.push(`${rel} (snapshot budget)`);
-          }
+          entries.set(rel, cached);
+          totalCachedBytes += cached.content.length;
           continue;
         }
 
@@ -249,9 +267,9 @@ export class CheckpointManager {
           continue;
         }
 
-        if (totalCachedBytes + content.length > MAX_SNAPSHOT_CACHE_BYTES) {
-          skipped.push(`${rel} (snapshot budget)`);
-          continue;
+        if (totalCachedBytes + content.length > maxBytes) {
+          const mb = Math.round((maxBytes / (1024 * 1024)) * 10) / 10;
+          return `工作区待快照体积超过 ${mb} MiB，已自动跳过本轮文件快照以防阻塞服务`;
         }
 
         const blob: CachedFileBlob = {
@@ -270,13 +288,14 @@ export class CheckpointManager {
 
     const skippedReason = walk(this.cwd);
     if (skippedReason) {
+      this.fileCache.clear();
       return { entries: new Map(), skipped, skippedReason };
     }
     return { entries, skipped };
   }
 
-  capturePreTurn(): WorkspaceSnapshot {
-    return this.scanWorkspace();
+  capturePreTurn(options?: ScanWorkspaceOptions): WorkspaceSnapshot {
+    return this.scanWorkspace(options);
   }
 
   capturePostTurn(

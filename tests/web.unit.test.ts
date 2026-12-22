@@ -1,6 +1,60 @@
 import { expect, it } from 'vitest';
 import { deriveSessionTitle, deriveTitleFromMessages, summarizeTokenBreakdown } from '../src/core/store.js';
-import { renderMarkdown } from '../src/web/public/markdown.js';
+import { renderLiveText, renderMarkdown } from '../src/web/public/markdown.js';
+
+it('typesets inline dependencies and multiline bounds in agent messages', () => {
+  const html = renderMarkdown(String.raw`对于依赖 \(u\to v\)：
+
+\[
+l_v\gets\max(l_v,l_u+1)
+\]
+
+\[
+r_u\gets\min(r_u,r_v-1)
+\]`, { files: true });
+  expect(html.match(/class="katex"/g)).toHaveLength(3);
+  expect(html.match(/class="katex-display"/g)).toHaveLength(2);
+  expect(html).toContain('<mo>→</mo>');
+  expect(html).toContain('<msub>');
+  expect(html).not.toMatch(/<br|data-file-ref/);
+});
+
+it('protects math from emphasis, tables and file detection while retaining surrounding Markdown', () => {
+  const html = renderMarkdown([
+    '**$a*b*c$** and README.md', '',
+    '| Norm | Path |', '| --- | --- |', '| $|x|$ | $src/a.ts$ |',
+    '$$', 'x^2 + y^2', '$$',
+  ].join('\n'), { files: true });
+  expect(html).toContain('<strong><span class="katex">');
+  expect(html).toContain('class="katex-display"');
+  expect(html.match(/<td>/g)).toHaveLength(2);
+  expect(html.match(/data-file-ref=/g)).toHaveLength(1);
+  expect(html).not.toContain('<em>');
+});
+
+it('keeps code, escaped delimiters, prices and partial streams literal', () => {
+  const source = ['`$x$` and `\\(x\\)`', '```tex', '$$x$$', '```',
+    '$HOME/bin:$PATH', String.raw`\$1 and \$2, $5 and $10, \\(a\\)`].join('\n');
+  expect(renderMarkdown(source)).not.toContain('katex');
+  expect(renderLiveText(source)).toBe(source);
+  const partial = source + '\n```tex\n$x$';
+  expect(renderLiveText(partial)).toBe(partial);
+  const cache = new Map();
+  const live = renderLiveText('<b> $x$ \\[\na*b*c', cache);
+  expect(live).toContain('&lt;b&gt; <span class="katex">');
+  expect(live).toMatch(/\\\[\na\*b\*c$/);
+  expect(renderLiveText('$x$ \\[\na*b*c\\]', cache)).toContain('katex-display');
+  expect(cache.size).toBe(2);
+});
+
+it('escapes invalid TeX, bounds expansion and disables trusted commands', () => {
+  const html = renderMarkdown(String.raw`\(\unknown{<img src=x>}\) $\def\a{\a}\a$ $x$
+  \(\href{javascript:alert(1)}{click}\) \(\includegraphics{https://example.com/image}\)`);
+  expect(html).toContain(String.raw`\(\unknown{&lt;img src=x&gt;}\)`);
+  expect(html).toContain(String.raw`$\def\a{\a}\a$`);
+  expect(html).toContain('<mi>x</mi>');
+  expect(html).not.toMatch(/<img|<a\s|<script/);
+});
 
 it('derives clean titles while skipping bare greetings and stripping @mentions', () => {
   expect(deriveSessionTitle('@claude @codex 聊聊轻量级多 agent 架构怎么设计？顺便看下性能')).toBe(

@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BRAINSTORMIC · 多模型讨论室</title>
+    <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/workflow.css" />
     <link rel="stylesheet" href="/room-mail.css" />
@@ -418,6 +419,17 @@
               </div>
               <h3 id="file-path"></h3>
               <p id="file-status" role="status" class="insp-help"></p>
+              <div id="file-view-tools" hidden>
+                <div class="file-views" role="group" aria-label="预览方式">
+                  <button type="button" id="file-formatted" aria-controls="file-content">预览</button>
+                  <button type="button" id="file-source" aria-controls="file-content">源码</button>
+                </div>
+                <span id="csv-range" role="status" hidden></span>
+                <div id="csv-pages" hidden>
+                  <button type="button" id="csv-prev" aria-label="上一页" title="上一页"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></button>
+                  <button type="button" id="csv-next" aria-label="下一页" title="下一页"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></button>
+                </div>
+              </div>
               <div id="file-content" tabindex="0" aria-labelledby="file-path"></div>
             </section>
           </div>
@@ -902,6 +914,7 @@
                 <span>思考强度 <span style="color:var(--accent-ink)">（随时可调，下轮即刻生效）</span></span>
                 <div class="effort-bar" id="f-effort-bar"></div>
               </div>
+              <div class="hidden" id="f-codex-speed"></div>
 
               <!-- CLI Section -->
               <div class="form-section" id="sec-cli">
