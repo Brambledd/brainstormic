@@ -23,6 +23,7 @@
       <symbol id="i-settings" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3M12 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm6 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"/></symbol>
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
       <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m4 18 5-5 3 3 5-6 4 5"/></symbol>
+      <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m21.44 11.05-8.49 8.49a6 6 0 0 1-8.49-8.49l8.49-8.49a4 4 0 0 1 5.66 5.66l-8.5 8.49a2 2 0 0 1-2.83-2.83l7.78-7.78"/></symbol>
       <symbol id="i-flow" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="15" width="8" height="6" rx="1.5"/><path d="M7 9v7q0 2 2 2h4"/></symbol>
       <symbol id="i-tools" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 14h6v6h-6zM4 14h6v6H4zM14 7h6m-3-3v6"/></symbol>
       <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v5q0 6 8 10 8-4 8-10V6zM9 12l2 2 4-4"/></symbol>
@@ -291,18 +292,15 @@
               </div>
 
               <button type="button" class="foot-btn" id="mail-suggest" hidden aria-haspopup="dialog"></button>
-              <input hidden type="file" id="image-picker" multiple accept="image/png,image/jpeg,image/webp">
-              <div id="draft-images" class="image-strip" aria-label="待发送图片" aria-live="polite"></div>
+              <input hidden type="file" id="image-picker" multiple>
+              <div id="draft-images" class="image-strip" aria-label="待发送附件" aria-live="polite"></div>
               <div class="composer-line">
-                <button type="button" id="attach-image" class="foot-btn" aria-label="添加图片" title="添加图片，也可粘贴或拖入。最多 4 张，每张 5 MB，合计 8 MB">
-                  <svg class="icon" aria-hidden="true"><use href="#i-image"/></svg>
-                </button>
                 <textarea
                   id="msg-input"
                   class="composer-input"
                   rows="1"
                   aria-label="讨论内容"
-                  placeholder="输入想法，@ 成员，/ 能力"
+                  placeholder="输入想法，@ 成员，/ 能力，或拖入任意文件"
                 ></textarea>
                 <button type="button" id="draft-target" class="foot-btn" title="点击将收件人写入输入框" hidden></button>
                 <button type="button" id="stop-all" class="btn-secondary-act hidden">停止本会话</button>
@@ -334,6 +332,15 @@
                   </button>
                 </div>
 
+                <button
+                  type="button"
+                  id="attach-image"
+                  class="foot-btn attach-trigger"
+                  aria-label="添加文件或图片"
+                  title="添加任意文件或图片，也可粘贴或拖入。最多 6 个文件，单个 10 MB，合计 20 MB"
+                >
+                  <svg class="icon" aria-hidden="true"><use href="#i-paperclip"/></svg><span class="attach-label">附件</span><span class="attach-count hidden" id="attach-count"></span>
+                </button>
                 <button type="button" id="btn-primary-action" class="btn-primary-act">发送</button>
               </div>
             </div>
@@ -883,8 +890,11 @@
                   </div>
                 </div>
               </div>
-              <h2>选择本地 CLI</h2>
-              <p class="gallery-help">选择已安装的命令行工具。DSH 和 Claude Code 支持在下一步配置模型服务。</p>
+              <div class="studio-gallery-head">
+                <h2>选择本地 CLI</h2>
+                <button type="button" id="btn-refresh-providers" class="mini-link">重新探测</button>
+              </div>
+              <p class="gallery-help">选择已安装的命令行工具。若未加入系统 PATH，点入后可浏览可执行文件或直接选用本机发现的安装位置。</p>
               <div class="template-grid" id="template-grid"></div>
             </div>
 
@@ -960,13 +970,17 @@
                 <div class="form-grid-2">
                   <label class="field">
                     <span>CLI 命令名或绝对路径</span>
-                    <input id="f-command" class="ctrl-input" type="text" placeholder="例：claude / codex / opencode / C:\...\cli.exe" />
+                    <div class="cli-cmd-wrap">
+                      <input id="f-command" class="ctrl-input" type="text" placeholder="例：claude / codex / C:\...\codex.cmd（支持粘贴带引号路径）" />
+                      <button type="button" id="btn-browse-cli" class="mini-link cli-browse-btn hidden">浏览…</button>
+                    </div>
                   </label>
                   <label class="field">
                     <span>附加命令行参数（可选）</span>
                     <input id="f-extra-args" class="ctrl-input" type="text" placeholder="例：run --model deepseek-r1（支持 {prompt}）" />
                   </label>
                 </div>
+                <div class="cli-assist-box hidden" id="cli-assist-box"></div>
                 <div class="hook-setup-box hidden" id="f-hook-box">
                   <label class="morph-check" id="f-install-hooks-wrap">
                     <input id="f-install-hooks" type="checkbox" checked />

@@ -239,7 +239,7 @@ export class ClaudeAdapter implements AgentAdapter {
   async checkAvailable(command = 'claude', agent?: Partial<AgentConfig>): Promise<AdapterHealth> {
     const health = await probeCliVersionAsync(command);
     if (!health.ok || !agent) return health;
-    try { cliProviderKey(agent); } catch (error) { return { ...health, ok: false, error: (error as Error).message }; }
+    try { cliProviderKey(agent); } catch (error) { return { ...health, ok: false, error: (error as Error).message, errorCode: 'CONFIG_INVALID' }; }
     return { ...health, detail: 'Claude Code 已安装，配置检查通过，未调用模型' };
   }
 

@@ -10,6 +10,7 @@ import { MemoryError, changeMemory, evidence, readEvidence, readMemories, withMe
 import { getProjectMemoryPath, loadProjectMemory, saveProjectMemory } from '../core/memory.js';
 import { TaskNotAcceptedError } from '../core/room.js';
 import { ImageInputError, parseImages, readImage } from '../core/images.js';
+import { AttachmentInputError, MAX_TOTAL_ATTACHMENT_BYTES, parseAttachments, readAttachment } from '../core/attachments.js';
 import { SessionStore } from '../core/store.js';
 import { compileWorkflow, WorkflowLibrary, WorkflowError, previewBranches } from '../core/workflow.js';
 import { workflowOutline } from '../core/workflow-outline.js';
@@ -26,9 +27,11 @@ import type {
 } from '../core/types.js';
 import { handleGitRoute } from './git.js';
 import { readPreviewFile } from './file-preview.js';
-import { createFolderPicker } from './folder-picker.js';
+import { validateCliCommandInput } from '../adapters/process.js';
+import { createFolderPicker, pickCliExecutable } from './folder-picker.js';
 import { WorkspaceHub } from './workspace-hub.js';
 import { RequestError } from './workspace-runtime.js';
+import { WslSession, type WslLauncher } from './wsl-session.js';
 
 export interface WebServerOptions {
   readonly config: BrainstormConfig;
@@ -56,8 +59,12 @@ export interface WebServerOptions {
   readonly workspaceRegistryDir?: string;
   /** Desktop integration. Tests supply an isolated picker. */
   readonly pickFolder?: (signal: AbortSignal) => Promise<string | null>;
+  /** Desktop integration for selecting a local CLI executable. Tests supply an isolated picker. */
+  readonly pickCliFile?: (signal: AbortSignal) => Promise<string | null>;
   /** Per-process secret injected by the desktop main process, never by the page. */
   readonly desktopToken?: string;
+  /** Allow an isolated distribution launcher in integration tests. */
+  readonly wslLauncher?: WslLauncher;
 }
 
 export interface WebServerHandle {
@@ -259,6 +266,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   const authority = isIP(host) === 6 ? '[' + host + ']' : host;
   const publicDir = resolvePublicDir();
   const remote = !['localhost', '127.0.0.1', '::1'].includes(host);
+  const wsl = !remote && options.desktopToken === undefined && (process.platform === 'win32' || options.wslLauncher)
+    ? new WslSession(options.wslLauncher) : undefined;
   const cookieName = 'bs_' + randomBytes(10).toString('hex');
   const sessions = new Map<string, number>();
   let loginCode: Buffer | undefined;
@@ -359,6 +368,35 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           ? Number(rawEpoch)
           : undefined;
 
+      if (pathname.startsWith('/api/')) {
+        const connection = req.headers['x-brainstorm-wsl'] ?? parsedUrl.searchParams.get('wsl');
+        if (connection !== null) {
+          if (!wsl || pathname.startsWith('/api/wsl')) throw new RequestError(403, '无法从当前环境切换 WSL。');
+          wsl.proxy(connection, req, res, parsedUrl);
+          return;
+        }
+        if (method === 'GET' && pathname === '/api/wsl') {
+          sendJson(res, 200, wsl?.status() ?? { available: false });
+          return;
+        }
+        if (method === 'POST' && pathname.startsWith('/api/wsl/')) {
+          if (!wsl) throw new RequestError(403, '仅 Windows 本机 Web 服务可连接 WSL。');
+          if (!view || !headerWorkspace || !expected || headerEpoch === undefined) {
+            throw new RequestError(400, '请选择当前讨论室后再试。');
+          }
+          const scope = hub.resolveScope({ view, workspaceId: headerWorkspace, sessionId: expected, epoch: headerEpoch });
+          const body = await readJsonBody(req, 4096);
+          hub.assertScopeMatches(scope);
+          if (pathname === '/api/wsl/list') sendJson(res, 200, await wsl.list());
+          else if (pathname === '/api/wsl/connect') {
+            if (hub.hasActiveWork) throw new RequestError(409, '请先等待 Windows 任务结束或停止任务，再连接 WSL。');
+            sendJson(res, 200, await wsl.connect(body.name));
+          } else if (pathname === '/api/wsl/disconnect') sendJson(res, 200, await wsl.disconnect(body.id));
+          else throw new RequestError(404, 'WSL 操作不存在。');
+          return;
+        }
+      }
+
       // ── SSE Stream ────────────────────────────────────────────────────────
       if (method === 'GET' && pathname === '/api/events') {
         hub.addSseClient(
@@ -411,6 +449,43 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const preview = await hub.previewWorkspace(path, view, false);
         hub.assertScopeMatches(scope);
         sendJson(res, preview.ok ? 200 : 400, preview);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/agents/pick-cli') {
+        if (remote) throw new RequestError(403, '只能在本机选择 CLI 可执行文件。');
+        if (!view || !headerWorkspace || !expected || headerEpoch === undefined) {
+          throw new RequestError(400, '请选择当前讨论室后再试。');
+        }
+        const scope = hub.resolveScope({ view, workspaceId: headerWorkspace, sessionId: expected, epoch: headerEpoch });
+        await readJsonBody(req);
+        hub.assertScopeMatches(scope);
+        if (picker) throw new RequestError(409, '已有文件选择窗口打开，请先完成选择。');
+        const active = picker = new AbortController();
+        const cancel = () => active.abort();
+        res.once('close', cancel);
+        let pickedPath: string | null;
+        try {
+          pickedPath = await (options.pickCliFile ?? pickCliExecutable)(active.signal);
+        } catch {
+          if (active.signal.aborted) return;
+          throw new RequestError(503, '无法打开系统文件选择窗口，请手动填写可执行文件路径。', 'PICKER_UNAVAILABLE');
+        } finally {
+          res.off('close', cancel);
+          picker = undefined;
+        }
+        if (active.signal.aborted) return;
+        hub.assertScopeMatches(scope);
+        if (!pickedPath) {
+          sendJson(res, 200, { cancelled: true });
+          return;
+        }
+        const validation = validateCliCommandInput(pickedPath);
+        if (!validation.ok) {
+          sendJson(res, 400, { ok: false, error: validation.error, code: validation.code });
+          return;
+        }
+        sendJson(res, 200, { ok: true, path: validation.normalized });
         return;
       }
 
@@ -580,7 +655,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const isSafePost =
           pathname === '/api/stop' ||
           gitRead ||
-          pathname === '/api/agents/test';
+          pathname === '/api/agents/test' ||
+          pathname === '/api/agents/discover-cli';
         checkRoom(!isSafePost);
       }
 
@@ -738,8 +814,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
       if (method === 'GET' && pathname === '/api/providers') {
         const provCwd = room.isExecutionAvailable() ? runtime.getRoomExecutionRootState(room, false).cwd : runtime.cwd;
-        const providers = await hub.getProvidersWithStatus(runtime, provCwd);
-        sendJson(res, 200, { providers });
+        const fresh = parsedUrl.searchParams.get('fresh') === '1';
+        const providers = await hub.getProvidersWithStatus(runtime, provCwd, { fresh });
+        sendJson(res, 200, { providers, localToolsAvailable: !remote });
         return;
       }
 
@@ -912,16 +989,57 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         return;
       }
 
+      const attachRoute = /^\/api\/attachments\/([a-f0-9-]+)\/([0-5])$/.exec(pathname);
+      if (method === 'GET' && attachRoute) {
+        checkRoom();
+        const message = room.getMessages().find(m => m.id === attachRoute[1] && m.role === 'user');
+        const attachment = message?.attachments?.[Number(attachRoute[2])];
+        if (!attachment) throw new RequestError(404, '附件不存在。');
+        let bytes;
+        try { bytes = readAttachment(runtime.cwd, attachment).bytes; }
+        catch { throw new RequestError(404, '附件不可用。'); }
+        const encodedName = encodeURIComponent(attachment.name);
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodedName}`,
+          'Content-Length': bytes.length,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+        });
+        res.end(bytes);
+        return;
+      }
+
       const imagePost = pathname === '/api/message/images';
-      if (method === 'POST' && (pathname === '/api/message' || imagePost)) {
-        // Only the image endpoint needs room for 8 MiB expanded to base64.
-        const { images: uploads, ...body } = await readJsonBody(req, imagePost ? 12 * 1024 * 1024 : undefined);
+      const attachPost = pathname === '/api/message/attachments';
+      const uploadPost = imagePost || attachPost;
+      if (method === 'POST' && (pathname === '/api/message' || uploadPost)) {
+        // Upload endpoints need room for base64 expansion (12 MiB for images, 30 MiB for arbitrary attachments).
+        const maxBody = attachPost ? 30 * 1024 * 1024 : imagePost ? 12 * 1024 * 1024 : undefined;
+        const { images: uploads, attachments: rawAttachments, ...body } = await readJsonBody(req, maxBody);
         checkRoom(true);
-        if (imagePost && Buffer.byteLength(JSON.stringify(body)) > 1_048_576) {
+        if (uploadPost && Buffer.byteLength(JSON.stringify(body)) > 1_048_576) {
           throw new RequestError(413, '消息正文过长。');
         }
-        const images = imagePost || uploads !== undefined ? parseImages(uploads) : undefined;
-        const text = (typeof body.text === 'string' ? body.text.trim() : '') || (images ? '请查看附图。' : '');
+        const images = imagePost || (uploads !== undefined && (!Array.isArray(uploads) || uploads.length > 0))
+          ? parseImages(uploads)
+          : undefined;
+        const attachments = rawAttachments !== undefined && (!Array.isArray(rawAttachments) || rawAttachments.length > 0)
+          ? parseAttachments(rawAttachments)
+          : undefined;
+        if (attachPost && !images?.length && !attachments?.length) {
+          throw new AttachmentInputError('请至少添加一个文件或图片。');
+        }
+        const combinedBytes =
+          (images?.reduce((n, i) => n + i.size, 0) ?? 0) +
+          (attachments?.reduce((n, a) => n + a.size, 0) ?? 0);
+        if (combinedBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+          throw new AttachmentInputError('单条消息所有附件合计不能超过 20 MB。');
+        }
+        const text =
+          (typeof body.text === 'string' ? body.text.trim() : '') ||
+          (attachments?.length ? '请查看附件。' : images?.length ? '请查看附图。' : '');
         if (!text) {
           sendJson(res, 400, { error: '消息内容不能为空' });
           return;
@@ -949,7 +1067,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const key = id ? JSON.stringify([runtime.id, room.sessionId, id]) : '';
         const digest = key
           ? createHash('sha256').update(JSON.stringify([text, requestedMode, priority, body.quote, expectedAgentId, expectedTurnId,
-              images?.map(image => image.hash)])).digest('hex')
+              images?.map(image => image.hash), attachments?.map(a => a.hash)])).digest('hex')
           : '';
         const previous = admissions.get(key);
         if (previous) {
@@ -960,7 +1078,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const quote = resolveQuote(room, body.quote, text, runtime.messenger,
           (workspaceId, sessionId) => hub.resolveQuoteRoom(capturedScope, workspaceId, sessionId));
         const { completion, ...routes } = room.acceptUserMessage(text, {
-          mode: requestedMode, priority, quote, images,
+          mode: requestedMode, priority, quote, images, attachments,
           expectedAgentId: expectedAgentId as string | undefined,
           expectedTurnId: expectedTurnId as string | undefined,
         });
@@ -1351,11 +1469,29 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
 
       // ── Agent & Config Mutation ───────────────────────────────────────────
+      if (method === 'POST' && pathname === '/api/agents/discover-cli') {
+        const body = await readBody(false);
+        sendJson(res, 200, hub.discoverCli(body, VALID_ADAPTER_KINDS));
+        return;
+      }
+
       if (method === 'POST' && pathname === '/api/agents/test') {
         const body = await readBody(false);
         const testCwd = room.isExecutionAvailable() ? runtime.getRoomExecutionRootState(room, false).cwd : runtime.cwd;
         const health = await hub.testAgentConnection(runtime, body, VALID_ADAPTER_KINDS, testCwd);
-        sendJson(res, 200, { health });
+        const isApi = body.adapter === 'openai-api' || body.adapter === 'anthropic-api';
+        if (isApi) {
+          sendJson(res, 200, { health });
+          return;
+        }
+        const discovery = hub.discoverCli({ adapter: body.adapter, command: body.command }, VALID_ADAPTER_KINDS);
+        sendJson(res, 200, {
+          health,
+          normalizedCommand: discovery.normalizedCommand,
+          candidates: discovery.candidates,
+          guidance: discovery.guidance,
+          localToolsAvailable: discovery.localToolsAvailable,
+        });
         return;
       }
 
@@ -1787,7 +1923,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           ? err.status
           : err instanceof TaskNotAcceptedError || err instanceof MemoryError
             ? 409
-            : err instanceof URIError || err instanceof ImageInputError
+            : err instanceof URIError || err instanceof ImageInputError || err instanceof AttachmentInputError
               ? 400
               : 500;
       const code = err instanceof RequestError ? err.code : undefined;
@@ -1821,6 +1957,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     get hasActiveWork() { return hub.hasActiveWork; },
     async close() {
       clearInterval(heartbeatTimer);
+      wsl?.dispose();
       picker?.abort();
       await hub.dispose();
       await new Promise<void>((resolveClose) => {

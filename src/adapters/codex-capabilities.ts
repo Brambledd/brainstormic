@@ -197,6 +197,10 @@ export function checkCodexProjectTrust(
   return 'unknown';
 }
 
+export function clearCodexHelpCache(): void {
+  execFlagsCache.clear();
+}
+
 export function probeCodexExecHelpFlags(command = 'codex', commandPath?: string): CodexExecHelpFlags {
   const cacheKey = commandPath ?? command;
   const cached = execFlagsCache.get(cacheKey);

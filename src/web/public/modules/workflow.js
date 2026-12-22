@@ -1,4 +1,4 @@
-import { apiFetch, el, escapeAttr, getNodeColor, scopeKey, state, toast } from './state.js';
+import { apiFetch, el, escapeAttr, getNodeColor, scopeKey, state, storagePrefix, toast } from './state.js';
 import { extractDiscussion } from './workflow-outline.js';
 import { openRules, ruleLabel } from './workflow-rules.js';
 import { confirmIteration, loadIteration, readIteration, refreshIteration, selectRound } from './workflow-iteration.js';
@@ -874,7 +874,7 @@ export function openWorkflow() {
     for (const option of field('format').options) {
       if (dispatchModes[option.value]) option.disabled = !presets.length;
     }
-    draftKey = 'brainstormic.flow.v1:' + JSON.stringify([state.cwd, scope]);
+    draftKey = storagePrefix + 'brainstormic.flow.v1:' + JSON.stringify([state.cwd, scope]);
     stored = readDraft();
     const draft = drafts.get(scope) || (stored && { ...stored, dirty: true, editingDraft: true });
     const item = draft?.dirty ? draft.flow : items.find(w => w.id === draft?.flow.id) || items[0];

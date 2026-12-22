@@ -10,6 +10,13 @@ import { CheckpointManager, type RollbackResult, type TurnDiffReport, type TurnD
 import { assembleTurnPrompts, ContextCapacityError, truncateHeadTail, type PromptScenario, type StaticDeliveryDecision } from './context.js';
 import { RoomTimeline, afterSeq, fixedSnapshot, type RoomSnapshot } from './timeline.js';
 import { imageInstructions, imagePath, saveImages, turnImages, type UploadedImage } from './images.js';
+import {
+  attachmentInstructions,
+  readAttachment,
+  saveAttachments,
+  turnAttachments,
+  type UploadedAttachment,
+} from './attachments.js';
 import { assembleWithinWindow, currentWindow } from './context-capacity.js';
 import { canAutoRecall, canRecall, parseRecallReply, recallableMessage, recallVersion, userRecall, visibleRecallReply } from './context-coverage.js';
 import { batchLayout, exclusionReason, isSummary, planBatches, planCompaction, verifiedHistory } from './compaction.js';
@@ -1905,7 +1912,12 @@ export class BrainstormRoom {
    * its predecessor and has taken over the room, so two quick steers queue up instead of
    * racing for the same slot.
    */
-  async steerUserMessage(text: string, quote?: MessageQuote, images?: Message['images']): Promise<void> {
+  async steerUserMessage(
+    text: string,
+    quote?: MessageQuote,
+    images?: Message['images'],
+    attachments?: Message['attachments'],
+  ): Promise<void> {
     // Checked before joining the queue as well as after leaving it: a room that is
     // sealing must not be left with a steer that only fails once it reaches the front.
     this.assertAcceptsWork();
@@ -1936,7 +1948,7 @@ export class BrainstormRoom {
         // room was being switched: run the stale steer now would be a surprise.
         throw new TaskNotAcceptedError('这条消息因房间切换已被取消，请重新发送。');
       }
-      await this.sendUserMessage(text, markAcquired, quote, images);
+      await this.sendUserMessage(text, markAcquired, quote, images, attachments);
     } finally {
       // Never keep later steers waiting, even if this one was rejected before acquiring.
       markAcquired();
@@ -2890,14 +2902,26 @@ export class BrainstormRoom {
         try {
           const seqs = opts.inboxRelaySource?.seqs ?? (!hop && opts.replyToSeq ? [opts.replyToSeq] : []);
           const images = isolated ? [] : turnImages(this.memoryCwd, snapshot, agent.id, seqs);
+          const attachments = isolated ? [] : turnAttachments(this.memoryCwd, snapshot, agent.id, seqs);
           const usePaths = images.length && !isStatelessHttp && agent.adapter !== 'codex' && agent.adapter !== 'claude';
+          const attachText = attachments.length ? attachmentInstructions(attachments, isStatelessHttp) : '';
+          const finalPrompt = (usePaths ? prompt + imageInstructions(images.map(image => image.path)) : prompt) + attachText;
+          const finalStructuredPrompt =
+            structuredPrompt && attachText && structuredPrompt.messages.length > 0
+              ? {
+                  ...structuredPrompt,
+                  messages: structuredPrompt.messages.map((m, idx) =>
+                    idx === structuredPrompt.messages.length - 1 ? { ...m, content: m.content + attachText } : m,
+                  ),
+                }
+              : structuredPrompt;
           timing.beginAttempt(Date.now());
           for await (const event of adapter.invoke({
             onSpawn: () => timing.spawned(Date.now()),
             agent,
-            prompt: usePaths ? prompt + imageInstructions(images.map(image => image.path)) : prompt,
+            prompt: finalPrompt,
             ...(images.length ? { images } : {}),
-            ...(structuredPrompt ? { structuredPrompt } : {}),
+            ...(finalStructuredPrompt ? { structuredPrompt: finalStructuredPrompt } : {}),
             cwd: opts.cwdOverride ?? this.cwd,
             sessionId: runtimeState.sessionId,
             permissionMode: effectivePermissionMode,
@@ -3773,7 +3797,13 @@ export class BrainstormRoom {
    * Mode 1: Free-pass discussion with deterministic @mention routing and
    * line-start A2A pass-the-ball relays.
    */
-  async sendUserMessage(text: string, onAcquired?: () => void, quote?: MessageQuote, images?: Message['images']): Promise<void> {
+  async sendUserMessage(
+    text: string,
+    onAcquired?: () => void,
+    quote?: MessageQuote,
+    images?: Message['images'],
+    attachments?: Message['attachments'],
+  ): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) return;
 
@@ -3814,6 +3844,7 @@ export class BrainstormRoom {
           senderName: 'You',
           content: trimmed,
           ...(images && { images }),
+          ...(attachments && { attachments }),
           targets: initialTargets.map((a) => a.id),
           ...(quote ? { meta: { quote } } : {}),
         }).seq;
@@ -3861,6 +3892,7 @@ export class BrainstormRoom {
   /** All capacity checks precede the first mutation, in the same JS tick. */
   acceptUserMessage(text: string, options: {
     images?: readonly UploadedImage[];
+    attachments?: readonly UploadedAttachment[];
     expectedAgentId?: string;
     expectedTurnId?: string;
     mode?: 'auto' | 'steer';
@@ -3876,12 +3908,14 @@ export class BrainstormRoom {
       this.assertAcceptsWork();
       if (!trimmed) throw new TaskNotAcceptedError('消息不能为空。');
       const images = options.images && saveImages(this.memoryCwd, options.images);
+      const attachments = options.attachments && saveAttachments(this.memoryCwd, options.attachments);
       const userMsg = this.addMessage({
         role: 'user',
         senderId: 'user',
         senderName: 'You',
         content: trimmed,
         ...(images && { images }),
+        ...(attachments && { attachments }),
         phase: 'goal:supervisor',
         meta: {
           goalId: this.goalSnapshot.activeGoal.id,
@@ -3889,9 +3923,13 @@ export class BrainstormRoom {
           ...(options.quote ? { quote: options.quote } : {}),
         },
       });
+      const resolvedAttach = attachments?.map((a) => readAttachment(this.memoryCwd, a));
+      const supervisorText = resolvedAttach?.length
+        ? trimmed + attachmentInstructions(resolvedAttach, false)
+        : trimmed;
       this.goalSnapshot.activeGoal.supervisorNotes.push({
         seq: userMsg.seq,
-        content: trimmed,
+        content: supervisorText,
         createdAt: Date.now(),
       });
       this.persistAndEmitGoal();
@@ -3900,11 +3938,15 @@ export class BrainstormRoom {
       for (const agentId of this.busyTurnByAgent.keys()) {
         const agent = this.getEnabledAgents().find((a) => a.id === agentId);
         if (!agent) continue;
+        const isHttp = agent.adapter === 'openai-api' || agent.adapter === 'anthropic-api';
+        const noteBody =
+          trimmed +
+          (resolvedAttach?.length ? attachmentInstructions(resolvedAttach, isHttp) : '');
         const ok = this.enqueueToRunningAgent(agent, {
           seq: userMsg.seq,
           fromId: 'user',
           fromName: 'You（监督者）',
-          content: trimmed,
+          content: noteBody,
           priority: options.priority ?? 'urgent',
         });
         if (ok) inboxTargets.push(agent.id);
@@ -3966,8 +4008,9 @@ export class BrainstormRoom {
       }
     }
     const images = options.images && saveImages(this.memoryCwd, options.images);
+    const attachments = options.attachments && saveAttachments(this.memoryCwd, options.attachments);
     const completion = this.executeAcceptedMessage(trimmed, enabled, resolvedTargets, busyTargets, idleTargets,
-      resolved.hasExplicitTargets, mode, options.priority ?? 'normal', options.quote, images);
+      resolved.hasExplicitTargets, mode, options.priority ?? 'normal', options.quote, images, attachments);
     return { inboxTargets: busyTargets.map(a => a.id), startedTargets: idleTargets.map(a => a.id), completion };
   }
 
@@ -3975,6 +4018,7 @@ export class BrainstormRoom {
     trimmed: string, enabled: AgentConfig[], resolvedTargets: AgentConfig[], busyTargets: AgentConfig[],
     idleTargets: AgentConfig[], hasExplicitTargets: boolean, mode: 'auto' | 'steer', priority: InboxPriority, quote?: MessageQuote,
     images?: Message['images'],
+    attachments?: Message['attachments'],
   ): Promise<{ mode: 'started' | 'concurrent' | 'inbox' | 'mixed' | 'steered'; inboxTargets: string[]; startedTargets: string[] }> {
     if (mode === 'steer') {
       const otherBusyNow = [...this.busyTurnByAgent.keys()].some(
@@ -4039,6 +4083,7 @@ export class BrainstormRoom {
                 senderName: 'You',
                 content: trimmed,
                 ...(images && { images }),
+                ...(attachments && { attachments }),
                 targets: targetIds,
                 ...(asideAfterWait ? { phase: 'roundtable:aside' } : {}),
                 ...(quote || asideAfterWait
@@ -4060,13 +4105,13 @@ export class BrainstormRoom {
         }
       }
 
-      await this.steerUserMessage(trimmed, quote, images);
+      await this.steerUserMessage(trimmed, quote, images, attachments);
       return { mode: 'steered', inboxTargets: [], startedTargets: resolvedTargets.map((a) => a.id) };
     }
 
     // Normal idle room start
     if (this.activeWaves.size === 0 && busyTargets.length === 0) {
-      await this.sendUserMessage(trimmed, undefined, quote, images);
+      await this.sendUserMessage(trimmed, undefined, quote, images, attachments);
       return { mode: 'started', inboxTargets: [], startedTargets: idleTargets.map((a) => a.id) };
     }
 
@@ -4092,6 +4137,7 @@ export class BrainstormRoom {
       senderName: 'You',
       content: trimmed,
       ...(images && { images }),
+      ...(attachments && { attachments }),
       targets: resolvedTargets.map((a) => a.id),
       ...(isRoundtableAside ? { phase: 'roundtable:aside' } : {}),
       ...(Object.keys(userMsgMeta).length > 0 ? { meta: userMsgMeta } : {}),
@@ -4101,15 +4147,21 @@ export class BrainstormRoom {
     const inboxContent = quote?.excerpt
       ? `> [引用${quote.kind === 'selection' ? '·用户摘录' : ''}${quote.seq != null ? ` #${String(quote.seq).padStart(3, '0')}` : ''}${quote.senderName ? ` ${quote.senderName}` : ''}] ${quote.excerpt}\n\n${trimmed}`
       : trimmed;
+    const resolvedAttach = attachments?.map((a) => readAttachment(this.memoryCwd, a));
     for (const target of busyTargets) {
+      const isHttp = target.adapter === 'openai-api' || target.adapter === 'anthropic-api';
+      const imgSuffix = images && !isHttp
+        ? imageInstructions(images.map(image => imagePath(this.memoryCwd, image)))
+        : '';
+      const attachSuffix = resolvedAttach?.length
+        ? attachmentInstructions(resolvedAttach, isHttp)
+        : '';
       if (
         this.enqueueToRunningAgent(target, {
           seq: userMsg.seq,
           fromId: 'user',
           fromName: 'You',
-          content: images && target.adapter !== 'openai-api' && target.adapter !== 'anthropic-api'
-            ? inboxContent + imageInstructions(images.map(image => imagePath(this.memoryCwd, image)))
-            : inboxContent,
+          content: inboxContent + imgSuffix + attachSuffix,
           priority,
         })
       ) {

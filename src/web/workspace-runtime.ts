@@ -1069,6 +1069,7 @@ export class WorkspaceRuntime {
         git: true,
         workspaces: extra.workspacesEnabled,
         worktrees: !this.isRemote,
+        localCliTools: !this.isRemote,
       },
       workspaceId: this.id,
       workspaceName: extra.workspaceName,

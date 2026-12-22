@@ -1,4 +1,4 @@
-import { apiFetch, el, escapeAttr, state, toast } from './state.js';
+import { apiFetch, distro, el, escapeAttr, state, storagePrefix, toast, wslId } from './state.js';
 
 let hooks = {
   renderSessionList: () => {},
@@ -17,7 +17,7 @@ export function getRememberedMembersForWorkspace(workspaceId, allAgents) {
   const validIds = new Set((allAgents || []).map((a) => a.id));
   const wsKey = workspaceId || 'ws-startup';
   try {
-    const rawMap = localStorage.getItem('bs.lastRoomMembersByWs');
+    const rawMap = localStorage.getItem(storagePrefix + 'bs.lastRoomMembersByWs');
     if (rawMap) {
       const parsed = JSON.parse(rawMap);
       if (parsed && typeof parsed === 'object' && Array.isArray(parsed[wsKey])) {
@@ -25,7 +25,7 @@ export function getRememberedMembersForWorkspace(workspaceId, allAgents) {
       }
     }
     if (wsKey === 'ws-startup' || wsKey === state.workspaceId) {
-      const legacy = localStorage.getItem('bs.lastRoomMembers');
+      const legacy = localStorage.getItem(storagePrefix + 'bs.lastRoomMembers');
       if (legacy) {
         const parsedLegacy = JSON.parse(legacy);
         if (Array.isArray(parsedLegacy)) {
@@ -42,13 +42,13 @@ export function getRememberedMembersForWorkspace(workspaceId, allAgents) {
 export function saveRememberedMembersForWorkspace(workspaceId, memberIds) {
   const wsKey = workspaceId || 'ws-startup';
   try {
-    const raw = localStorage.getItem('bs.lastRoomMembersByWs');
+    const raw = localStorage.getItem(storagePrefix + 'bs.lastRoomMembersByWs');
     const parsed = raw ? JSON.parse(raw) : {};
     const map = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     map[wsKey] = [...memberIds];
-    localStorage.setItem('bs.lastRoomMembersByWs', JSON.stringify(map));
+    localStorage.setItem(storagePrefix + 'bs.lastRoomMembersByWs', JSON.stringify(map));
     if (wsKey === 'ws-startup') {
-      localStorage.setItem('bs.lastRoomMembers', JSON.stringify(memberIds));
+      localStorage.setItem(storagePrefix + 'bs.lastRoomMembers', JSON.stringify(memberIds));
     }
   } catch {
     // ignore
@@ -113,7 +113,9 @@ function closeWsDialog() {
 // Only used when the server has no desktop picker (e.g. a headless Linux host).
 function askForPath() {
   el.wsDialogTitle.textContent = '添加工作区';
-  el.wsDialogContext.textContent = '系统文件夹窗口不可用，请粘贴本机文件夹路径。';
+  el.wsDialogContext.textContent = distro
+    ? '请输入发行版内的 Linux 绝对路径，例如 /home/me/project。'
+    : '系统文件夹窗口不可用，请粘贴本机文件夹路径。';
   el.wsDialogBody.innerHTML = `
     <form id="ws-path-form">
       <label class="ws-path-input">
@@ -476,9 +478,125 @@ export function renderWorkspaceGroupedList({ renderSessionCard }) {
   }
 }
 
+function wslAction(action, body = {}) {
+  return apiFetch('/api/wsl/' + action, { method: 'POST', body: JSON.stringify(body) });
+}
+
+// Keep the Windows room mounted, including its unsent message and attachments.
+function openLinuxRoom({ id, name }) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'ws-linux';
+  dialog.setAttribute('aria-label', 'WSL · ' + name);
+  dialog.addEventListener('cancel', event => event.preventDefault());
+  const bar = document.createElement('div');
+  const status = document.createElement('span');
+  status.setAttribute('role', 'status');
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'top-btn';
+  back.textContent = '返回 Windows';
+  bar.append('WSL · ' + name, status, back);
+  const frame = document.createElement('iframe');
+  frame.title = 'WSL · ' + name;
+  frame.src = '/#' + new URLSearchParams({ wsl: id, distro: name });
+  function finish() {
+    dialog.close();
+    dialog.remove();
+    el.btnWorkspaces.focus();
+  }
+  back.onclick = async () => {
+    back.disabled = true;
+    try {
+      await wslAction('disconnect', { id });
+      finish();
+    } catch (error) {
+      if (error.status === 410) return finish();
+      status.textContent = error.message;
+      back.disabled = false;
+    }
+  };
+  frame.addEventListener('wsl-return', () => back.click());
+  frame.addEventListener('wsl-interrupted', async () => {
+    if (back.disabled) return;
+    const current = await apiFetch('/api/wsl').catch(() => null);
+    if (current && current.active?.id !== id && dialog.open && !back.disabled) {
+      finish();
+      toast('WSL 连接中断，已返回 Windows。', 'error');
+    }
+  });
+  dialog.append(bar, frame);
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+async function webEnvironment() {
+  if (wslId !== null) {
+    return { distro, returnToWindows: () => {
+      closeWsDialog();
+      window.frameElement?.dispatchEvent(new Event('wsl-return'));
+    } };
+  }
+  const info = await apiFetch('/api/wsl');
+  if (!info.available) return null;
+  return {
+    nodeVersion: info.nodeVersion,
+    list: () => info.active ? { names: [info.active.name] } : wslAction('list'),
+    connect: name => wslAction('connect', { name }),
+  };
+}
+
+async function showDistributions(environment) {
+  el.wsDialogTitle.textContent = '连接 WSL';
+  el.wsDialogContext.textContent = '选择信任的发行版。CLI、Git 和验证命令都在 Linux 中运行，使用发行版内的配置和账号。';
+  const status = document.createElement('p');
+  status.className = 'git-dialog-context';
+  status.setAttribute('role', 'status');
+  status.textContent = '正在查找已安装的发行版…';
+  el.wsDialogBody.replaceChildren(status);
+  el.wsDialogFoot.innerHTML = '<button type="button" class="top-btn">返回工作区</button>';
+  const back = el.wsDialogFoot.firstChild;
+  back.onclick = openWorkspaceList;
+  back.focus();
+  try {
+    const { names, error } = await environment.list();
+    if (!status.isConnected || !el.wsDialog.open) return;
+    if (!names?.length) {
+      status.textContent = error || '没有可用的发行版。可在 PowerShell 运行 wsl --list --verbose 检查。';
+      return;
+    }
+    status.textContent = '需要 Linux 版 Node.js ' + (environment.nodeVersion || 20) + ' 或更高版本。可从工作区返回 Windows。';
+    for (const name of names) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'ws-choice';
+      button.textContent = name;
+      button.onclick = async () => {
+        status.textContent = '正在连接 ' + name + '…';
+        button.disabled = true;
+        try {
+          const result = await environment.connect(name);
+          if (!status.isConnected || !el.wsDialog.open) return;
+          if (result.active || result.ok) {
+            closeWsDialog();
+            if (result.active) openLinuxRoom(result.active);
+          } else status.textContent = result.error;
+        } catch (error) {
+          status.textContent = error.message || '无法连接 WSL，请稍后重试。';
+        } finally {
+          button.disabled = false;
+        }
+      };
+      el.wsDialogBody.insertBefore(button, status);
+    }
+    el.wsDialogBody.firstChild.focus();
+  } catch (error) {
+    status.textContent = error.message || '无法读取发行版，请重新打开工作区重试。';
+  }
+}
+
 function openWorkspaceList() {
   if (!state.workspacesEnabled || picking) return;
-  el.wsDialogTitle.textContent = '工作区';
+  el.wsDialogTitle.textContent = distro ? '工作区 · WSL · ' + distro : '工作区';
   el.wsDialogContext.textContent = '选择要打开的项目文件夹';
   el.wsDialogBody.replaceChildren();
   for (const ws of state.workspaces) {
@@ -504,12 +622,24 @@ function openWorkspaceList() {
     <button type="button" class="btn-primary-act" id="btn-add-workspace">
       <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加工作区
     </button>`;
-  el.wsDialogFoot.querySelector('#btn-add-workspace').onclick = async () => {
+  const add = el.wsDialogFoot.querySelector('#btn-add-workspace');
+  function offerEnvironment(environment) {
+    if (!environment || !add.isConnected) return;
+    const switcher = document.createElement('button');
+    switcher.type = 'button';
+    switcher.className = 'top-btn';
+    switcher.textContent = environment.distro ? '返回 Windows' : '连接 WSL…';
+    switcher.onclick = environment.distro ? () => environment.returnToWindows() : () => showDistributions(environment);
+    el.wsDialogFoot.prepend(switcher);
+  }
+  if (window.desktopEnvironment) offerEnvironment(window.desktopEnvironment);
+  else void webEnvironment().then(offerEnvironment).catch(() => {});
+  add.onclick = async () => {
     closeWsDialog();
     const id = await chooseWorkspace(el.btnWorkspaces);
     if (id) await selectWorkspace(id);
   };
-  el.wsDialog.showModal();
+  if (!el.wsDialog.open) el.wsDialog.showModal();
   el.wsDialogBody.querySelector('[aria-current]')?.focus();
 }
 

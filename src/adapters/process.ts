@@ -1,8 +1,9 @@
 import { promisify } from 'node:util';
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { accessSync, constants as fsConstants, readFileSync, statSync } from 'node:fs';
+import { dirname, extname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import type { CliProbeErrorCode } from '../core/types.js';
 
 export interface ResolvedSpawnPlan {
   readonly command: string;
@@ -108,15 +109,276 @@ export function createInactivityTimeout(
   };
 }
 
-const shimResolutionCache = new Map<string, string | null>();
+const SHIM_CACHE_TTL_MS = 30_000;
+const shimResolutionCache = new Map<string, { expires: number; target: string; shimDir?: string }>();
+
+const STANDARD_CMD_SET_VARS = new Set([
+  'dp0',
+  '_prog',
+  'node_path',
+  'pathext',
+  'node_exe',
+  'npm_cli_js',
+  'npx_cli_js',
+  'basedir',
+  'prog',
+  'ret',
+]);
+
+export interface CliCommandValidationOk {
+  readonly ok: true;
+  readonly normalized: string;
+  readonly isExplicitPath: boolean;
+}
+
+export interface CliCommandValidationError {
+  readonly ok: false;
+  readonly normalized: string;
+  readonly code: Extract<CliProbeErrorCode, 'EMPTY' | 'SHORTCUT' | 'NOT_FOUND' | 'IS_DIRECTORY'>;
+  readonly error: string;
+}
+
+export type CliCommandValidation = CliCommandValidationOk | CliCommandValidationError;
 
 /**
- * Parse a Windows npm .cmd shim to locate its real .js or .exe entrypoint.
- * Adapted from Clowder AI's cli-spawn-win.ts to bypass cmd.exe quoting issues
- * and the 8191-character command line limit.
+ * Trim whitespace and strip a single pair of matching outer quotes (e.g. from
+ * Windows Explorer "Copy as path").
+ */
+export function normalizeCliCommand(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return trimmed.slice(1, -1).trim();
+    }
+  }
+  return trimmed;
+}
+
+export function isExplicitCommandPath(command: string, platform: NodeJS.Platform = process.platform): boolean {
+  return /[/\\]/.test(command) || (platform === 'win32' && /^[A-Za-z]:/.test(command));
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isExistingDirectory(filePath: string): boolean {
+  try {
+    return statSync(filePath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate a user-supplied CLI command name or explicit path before probing or saving.
+ */
+export function validateCliCommandInput(
+  raw: string,
+  platform: NodeJS.Platform = process.platform,
+): CliCommandValidation {
+  const normalized = normalizeCliCommand(raw);
+  if (!normalized) {
+    return {
+      ok: false,
+      normalized,
+      code: 'EMPTY',
+      error: '请填写本地 CLI 命令名或可执行路径',
+    };
+  }
+  if (/\.lnk$/i.test(normalized)) {
+    return {
+      ok: false,
+      normalized,
+      code: 'SHORTCUT',
+      error: '不能直接使用 Windows 快捷方式（.lnk），请选择实际的可执行文件（.exe / .cmd / .bat）。',
+    };
+  }
+  const explicit = isExplicitCommandPath(normalized, platform);
+  if (explicit) {
+    if (isExistingDirectory(normalized)) {
+      return {
+        ok: false,
+        normalized,
+        code: 'IS_DIRECTORY',
+        error: `填写的是文件夹而不是可执行文件：${normalized}。请选择目录内的可执行文件。`,
+      };
+    }
+    if (isExistingFile(normalized)) {
+      return { ok: true, normalized, isExplicitPath: true };
+    }
+    if (platform === 'win32' && !extname(normalized)) {
+      for (const ext of ['.exe', '.cmd', '.bat']) {
+        const candidate = normalized + ext;
+        if (isExistingFile(candidate)) {
+          return { ok: true, normalized: candidate, isExplicitPath: true };
+        }
+      }
+    }
+    return {
+      ok: false,
+      normalized,
+      code: 'NOT_FOUND',
+      error: `未找到指定文件：${normalized}。请检查路径是否正确，或点击「浏览…」重新选择。`,
+    };
+  }
+  return { ok: true, normalized, isExplicitPath: false };
+}
+
+export function getWindowsPathValue(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== 'win32') return env.PATH ?? '';
+  if (env.PATH !== undefined) return env.PATH;
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === 'path' && typeof value === 'string') return value;
+  }
+  return '';
+}
+
+function getWindowsPathextList(env: NodeJS.ProcessEnv): string[] {
+  let raw = env.PATHEXT;
+  if (raw === undefined) {
+    for (const [key, value] of Object.entries(env)) {
+      if (key.toLowerCase() === 'pathext' && typeof value === 'string') {
+        raw = value;
+        break;
+      }
+    }
+  }
+  const parsed = (raw ?? '.COM;.EXE;.BAT;.CMD')
+    .split(';')
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e.startsWith('.') && e !== '.ps1' && e !== '.lnk');
+
+  // Prefer .exe, then .cmd/.bat, then remaining PATHEXT entries
+  const priority = ['.exe', '.cmd', '.bat'];
+  const ordered: string[] = [];
+  for (const ext of priority) {
+    if (!ordered.includes(ext)) ordered.push(ext);
+  }
+  for (const ext of parsed) {
+    if (!ordered.includes(ext)) ordered.push(ext);
+  }
+  return ordered;
+}
+
+export function resolveExecutableInDirectory(
+  dir: string,
+  command: string,
+  options: { readonly env?: NodeJS.ProcessEnv; readonly platform?: NodeJS.Platform } = {},
+): string | null {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+
+  if (platform === 'win32') {
+    const ext = extname(command).toLowerCase();
+    if (ext) {
+      if (ext === '.lnk') return null;
+      const exact = join(dir, command);
+      return isExistingFile(exact) ? exact : null;
+    }
+    for (const candidateExt of getWindowsPathextList(env)) {
+      const candidate = join(dir, command + candidateExt);
+      if (isExistingFile(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  const candidate = join(dir, command);
+  if (!isExistingFile(candidate)) return null;
+  try {
+    accessSync(candidate, fsConstants.X_OK);
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Search PATH entries directly for a bare command name.
+ * Unlike Windows `where.exe`, this never implicitly searches CWD unless CWD is
+ * explicitly in PATH, preventing local-repo shadowing / hijacking.
+ */
+export function locateCommandInPath(
+  command: string,
+  options: { readonly env?: NodeJS.ProcessEnv; readonly platform?: NodeJS.Platform } = {},
+): string[] {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const normalized = normalizeCliCommand(command);
+  if (!normalized || isExplicitCommandPath(normalized, platform) || /\.lnk$/i.test(normalized)) {
+    return [];
+  }
+
+  const sep = platform === 'win32' ? ';' : ':';
+  const rawPath = getWindowsPathValue(env, platform);
+  const dirs = rawPath
+    .split(sep)
+    .map((segment) => segment.trim().replace(/^"(.*)"$/, '$1'))
+    .filter((segment) => segment && segment !== '.' && segment !== './' && segment !== '.\\');
+
+  const hits: string[] = [];
+  const seen = new Set<string>();
+  for (const dir of dirs) {
+    const found = resolveExecutableInDirectory(dir, normalized, { env, platform });
+    if (!found) continue;
+    const key = platform === 'win32' ? found.toLowerCase() : found;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    hits.push(found);
+  }
+  return hits;
+}
+
+/**
+ * Check whether a Windows .cmd script appears to set custom environment variables
+ * outside standard npm/pnpm/yarn/volta shims. If so, we should NOT unwrap it to
+ * a raw JS entrypoint because doing so would silently discard wrapper semantics.
+ */
+function hasCustomCmdWrapperSemantics(content: string): boolean {
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^@?rem\b/i.test(line) || line.startsWith('::')) continue;
+    // Match `set VAR=...`, `@SET "VAR=..."`, `set /a ...`, etc. (but not SETLOCAL)
+    const setMatch = /^@?set(?:\s+\/[a-z])?\s+"?([A-Za-z_][A-Za-z0-9_]*)\s*=/i.exec(line);
+    if (setMatch?.[1]) {
+      const varName = setMatch[1].toLowerCase();
+      if (!STANDARD_CMD_SET_VARS.has(varName)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Verify a candidate token on a .cmd line is not followed by hardcoded extra
+ * arguments before `%*` (e.g. `node "%~dp0\cli.js" --flag %*`), which would be
+ * lost if unwrapped directly.
+ */
+function hasHardcodedArgsAfterMatch(line: string, matchEndIndex: number): boolean {
+  const tail = line.slice(matchEndIndex).replace(/^"/, '').trim();
+  if (!tail) return false;
+  // Standard shims end with `%*` or `"%*"` (optionally preceded by whitespace)
+  return !/^"?%\*"?$/.test(tail);
+}
+
+/**
+ * Parse a Windows npm/pnpm .cmd shim to locate its real .js or .exe entrypoint.
+ * Bypasses cmd.exe quoting issues and the 8191-character command line limit,
+ * while refusing to unwrap custom wrapper scripts that set extra env vars or
+ * inject hardcoded CLI arguments.
  */
 export function parseWindowsCmdShim(cmdPath: string): string | null {
-  if (!existsSync(cmdPath)) return null;
+  if (!isExistingFile(cmdPath)) return null;
   let content: string;
   try {
     content = readFileSync(cmdPath, 'utf-8');
@@ -124,37 +386,58 @@ export function parseWindowsCmdShim(cmdPath: string): string | null {
     return null;
   }
 
+  if (hasCustomCmdWrapperSemantics(content)) {
+    return null;
+  }
+
   const shimDir = dirname(cmdPath);
   const candidates: string[] = [];
 
-  for (const match of content.matchAll(/%~?dp0%?\\([^"\r\n]+)/gi)) {
-    const raw = (match[1] ?? '').replace(/\\/g, '/').replace(/\s+%\*.*$/, '').trim();
-    if (raw) candidates.push(join(shimDir, raw));
-  }
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^@?rem\b/i.test(line) || line.startsWith('::')) continue;
 
-  for (const match of content.matchAll(/%([A-Z_][A-Z0-9_]*)%\\([^"\r\n]+)/gi)) {
-    const varName = match[1] ?? '';
-    if (/^~?dp0$/i.test(varName)) continue;
-    const envVal = process.env[varName];
-    if (!envVal) continue;
-    const raw = (match[2] ?? '').replace(/\\/g, '/').replace(/\s+%\*.*$/, '').trim();
-    if (raw) candidates.push(join(envVal, raw));
-  }
+    for (const match of line.matchAll(/%~?dp0%?\\([^"\r\n]+)/gi)) {
+      const fullEnd = (match.index ?? 0) + match[0].length;
+      const rawTail = (match[1] ?? '').trim();
+      const raw = rawTail.replace(/\\/g, '/').replace(/\s+%\*.*$/, '').trim();
+      if (!raw) continue;
+      // If unquoted, check if there are extra args between the file token and %*
+      if (/\s+/.test(raw) && !isExistingFile(join(shimDir, raw))) continue;
+      if (hasHardcodedArgsAfterMatch(line, fullEnd)) continue;
+      candidates.push(join(shimDir, raw));
+    }
 
-  // Absolute quoted paths like "C:\Users\...\agy.exe" %*
-  for (const match of content.matchAll(/"([A-Za-z]:\\[^"\r\n]+\.(?:[cm]?js|exe))"/gi)) {
-    if (match[1]) candidates.push(match[1]);
+    for (const match of line.matchAll(/%([A-Z_][A-Z0-9_]*)%\\([^"\r\n]+)/gi)) {
+      const varName = match[1] ?? '';
+      if (/^~?dp0$/i.test(varName)) continue;
+      const envVal = process.env[varName];
+      if (!envVal) continue;
+      const fullEnd = (match.index ?? 0) + match[0].length;
+      const raw = (match[2] ?? '').replace(/\\/g, '/').replace(/\s+%\*.*$/, '').trim();
+      if (!raw) continue;
+      if (hasHardcodedArgsAfterMatch(line, fullEnd)) continue;
+      candidates.push(join(envVal, raw));
+    }
+
+    // Absolute quoted paths like "C:\Users\...\agy.exe" %*
+    for (const match of line.matchAll(/"([A-Za-z]:\\[^"\r\n]+\.(?:[cm]?js|exe))"/gi)) {
+      const fullEnd = (match.index ?? 0) + match[0].length;
+      if (match[1] && !hasHardcodedArgsAfterMatch(line, fullEnd)) {
+        candidates.push(match[1]);
+      }
+    }
   }
 
   // Prefer .js entrypoint (runs cleanly under Node without cmd.exe)
   for (const candidate of candidates) {
-    if (/\.[cm]?js$/i.test(candidate) && existsSync(candidate)) return candidate;
+    if (/\.[cm]?js$/i.test(candidate) && isExistingFile(candidate)) return candidate;
   }
 
   // Fallback to native .exe entrypoint
   for (const candidate of candidates) {
     const tail = candidate.split(/[/\\]/).pop() ?? '';
-    if (/\.exe$/i.test(tail) && !/^node(\.exe)?$/i.test(tail) && existsSync(candidate)) {
+    if (/\.exe$/i.test(tail) && !/^node(\.exe)?$/i.test(tail) && isExistingFile(candidate)) {
       return candidate;
     }
   }
@@ -162,56 +445,72 @@ export function parseWindowsCmdShim(cmdPath: string): string | null {
   return null;
 }
 
-function selectCommand(output: string): string | null {
-  const lines = output
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-
-  if (process.platform === 'win32') {
-    // Prefer .exe or .cmd over bare unix shims or .ps1
-    const exe = lines.find((l) => /\.exe$/i.test(l) && existsSync(l));
-    if (exe) return exe;
-    const cmd = lines.find((l) => /\.(cmd|bat)$/i.test(l) && existsSync(l));
-    if (cmd) return cmd;
+function resolveNodeForShim(shimDir?: string): string {
+  if (shimDir) {
+    const siblingNode = join(shimDir, 'node.exe');
+    if (isExistingFile(siblingNode)) return siblingNode;
   }
-
-  return lines.find((l) => existsSync(l)) ?? null;
+  const pathNode = locateCommandInPath('node')[0];
+  if (pathNode) return pathNode;
+  return process.execPath;
 }
 
-export function locateCommandPath(command: string): string | null {
-  if (/[/\\]/.test(command) && existsSync(command)) {
-    return command;
-  }
+export function locateCommandPath(rawCommand: string): string | null {
+  const normalized = normalizeCliCommand(rawCommand);
+  if (!normalized || /\.lnk$/i.test(normalized)) return null;
 
-  const lookupBin = process.platform === 'win32' ? 'where.exe' : 'which';
-  try {
-    const output = execFileSync(lookupBin, [command], {
-      encoding: 'utf-8',
-      timeout: 5000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return selectCommand(output);
-  } catch {
+  if (isExplicitCommandPath(normalized)) {
+    if (isExistingFile(normalized)) return normalized;
+    if (process.platform === 'win32' && !extname(normalized)) {
+      for (const ext of ['.exe', '.cmd', '.bat']) {
+        const candidate = normalized + ext;
+        if (isExistingFile(candidate)) return candidate;
+      }
+    }
     return null;
   }
+
+  return locateCommandInPath(normalized)[0] ?? null;
 }
 
-export function resolveSpawnPlan(command: string, args: readonly string[]): ResolvedSpawnPlan {
+export function resolveSpawnPlan(rawCommand: string, args: readonly string[]): ResolvedSpawnPlan {
+  const command = normalizeCliCommand(rawCommand);
   if (process.platform !== 'win32') {
     return { command, args: [...args], shell: false };
   }
 
-  const cacheKey = `${command}\0${process.env.PATH ?? ''}`;
-  let resolvedTarget = shimResolutionCache.get(cacheKey);
-  if (resolvedTarget === undefined) {
+  const cacheKey = `${command}\0${getWindowsPathValue()}\0${process.env.PATHEXT ?? ''}`;
+  const cached = shimResolutionCache.get(cacheKey);
+  let resolvedTarget: string | null = null;
+  let shimDir: string | undefined;
+
+  if (cached && cached.expires > Date.now() && isExistingFile(cached.target)) {
+    resolvedTarget = cached.target;
+    shimDir = cached.shimDir;
+  } else {
+    if (cached) shimResolutionCache.delete(cacheKey);
     const found = locateCommandPath(command);
     if (found && /\.(cmd|bat)$/i.test(found)) {
-      resolvedTarget = parseWindowsCmdShim(found) ?? found;
+      const unwrapped = parseWindowsCmdShim(found);
+      if (unwrapped) {
+        resolvedTarget = unwrapped;
+        shimDir = dirname(found);
+      } else {
+        resolvedTarget = found;
+      }
     } else {
       resolvedTarget = found;
     }
-    shimResolutionCache.set(cacheKey, resolvedTarget);
+    if (resolvedTarget) {
+      if (shimResolutionCache.size >= 128) {
+        shimResolutionCache.delete(shimResolutionCache.keys().next().value!);
+      }
+      shimResolutionCache.set(cacheKey, {
+        expires: Date.now() + SHIM_CACHE_TTL_MS,
+        target: resolvedTarget,
+        shimDir,
+      });
+    }
   }
 
   if (!resolvedTarget) {
@@ -221,7 +520,7 @@ export function resolveSpawnPlan(command: string, args: readonly string[]): Reso
 
   if (/\.[cm]?js$/i.test(resolvedTarget)) {
     return {
-      command: process.execPath,
+      command: resolveNodeForShim(shimDir),
       args: [resolvedTarget, ...args],
       shell: false,
     };
@@ -289,45 +588,86 @@ export const execAsync = promisify(execFile);
 type Health = ReturnType<typeof probeCliVersion>;
 const probes = new Map<string, { expires: number; result: Promise<Health> }>();
 
+export function clearCliProbeCache(rawCommand?: string): void {
+  if (!rawCommand) {
+    probes.clear();
+    shimResolutionCache.clear();
+    return;
+  }
+  const normalized = normalizeCliCommand(rawCommand);
+  for (const key of probes.keys()) {
+    if (key.includes(JSON.stringify(normalized))) {
+      probes.delete(key);
+    }
+  }
+  for (const key of shimResolutionCache.keys()) {
+    if (key.startsWith(`${normalized}\0`)) {
+      shimResolutionCache.delete(key);
+    }
+  }
+}
+
 /** Async doctor path. Keep the synchronous public helper for existing SDK clients. */
-export function probeCliVersionAsync(command: string): Promise<Health> {
-  const key = JSON.stringify([command, process.cwd(), process.env.PATH, process.env.PATHEXT]);
+export function probeCliVersionAsync(
+  rawCommand: string,
+  options: { readonly fresh?: boolean } = {},
+): Promise<Health> {
+  const normalized = normalizeCliCommand(rawCommand);
+  if (options.fresh) {
+    clearCliProbeCache(normalized);
+  }
+  const key = JSON.stringify([normalized, process.cwd(), getWindowsPathValue(), process.env.PATHEXT]);
   const cached = probes.get(key);
   if (cached && cached.expires > Date.now()) return cached.result;
   if (probes.size >= 128) probes.delete(probes.keys().next().value!);
-  const result = checkVersion(command);
+  const result = checkVersion(normalized);
   probes.set(key, { expires: Date.now() + 30_000, result });
   return result;
 }
 
-async function checkVersion(command: string): Promise<Health> {
-  let path: string | null = null;
+async function checkVersion(rawCommand: string): Promise<Health> {
+  const validation = validateCliCommandInput(rawCommand);
+  if (!validation.ok) {
+    return { ok: false, error: validation.error, errorCode: validation.code };
+  }
+  const path = locateCommandPath(validation.normalized);
+  if (!path) {
+    return {
+      ok: false,
+      error: `未在当前 PATH 中找到命令 "${validation.normalized}"`,
+      errorCode: 'NOT_FOUND',
+    };
+  }
   try {
-    path = /[/\\]/.test(command) && existsSync(command) ? command :
-      selectCommand((await execAsync(process.platform === 'win32' ? 'where.exe' : 'which', [command],
-        { timeout: 5000, windowsHide: true })).stdout);
-    if (!path) return { ok: false, error: '未找到命令 ' + command };
     const plan = resolveSpawnPlan(path, ['--version']);
-    const {stdout} = await execAsync(plan.command, plan.args, { timeout: 8000, windowsHide: true });
+    const { stdout } = await execAsync(plan.command, plan.args, { timeout: 8000, windowsHide: true });
     return { ok: true, path, version: stdout.trim().split(/\r?\n/)[0] || 'installed' };
   } catch (err) {
-    if (!path) return { ok: false, error: '未找到命令 ' + command };
     return versionError(path, err);
   }
 }
 
-export function probeCliVersion(command: string): {
+export function probeCliVersion(rawCommand: string): {
   readonly ok: boolean;
   readonly path?: string;
   readonly version?: string;
   readonly error?: string;
+  readonly errorCode?: CliProbeErrorCode;
 } {
-  const path = locateCommandPath(command);
+  const validation = validateCliCommandInput(rawCommand);
+  if (!validation.ok) {
+    return { ok: false, error: validation.error, errorCode: validation.code };
+  }
+  const path = locateCommandPath(validation.normalized);
   if (!path) {
-    return { ok: false, error: `未在 PATH 中找到命令 "${command}"` };
+    return {
+      ok: false,
+      error: `未在当前 PATH 中找到命令 "${validation.normalized}"`,
+      errorCode: 'NOT_FOUND',
+    };
   }
 
-  const plan = resolveSpawnPlan(command, ['--version']);
+  const plan = resolveSpawnPlan(path, ['--version']);
   try {
     const out = execFileSync(plan.command, plan.args, {
       encoding: 'utf-8',
@@ -359,7 +699,7 @@ function versionError(path: string, err: unknown): Health {
   if (maybeStdout) {
     return { ok: true, path, version: maybeStdout };
   }
-  return { ok: false, path, error: msg.split(/\r?\n/)[0] };
+  return { ok: false, path, error: msg.split(/\r?\n/)[0], errorCode: 'EXEC_FAILED' };
 }
 
 /**

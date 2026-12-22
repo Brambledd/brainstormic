@@ -1,5 +1,6 @@
 import {
   apiFetch,
+  copyToClipboard,
   EFFORT_LABELS,
   effortOptions,
   renderCodexSpeed,
@@ -24,6 +25,365 @@ export function initStudio(callbacks) {
 
 function isApiAdapter(kind) {
   return kind === 'openai-api' || kind === 'anthropic-api';
+}
+
+function normalizeCommandInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return trimmed.slice(1, -1).trim();
+    }
+  }
+  return trimmed;
+}
+
+const cliAssist = {
+  adapter: '',
+  health: null,
+  candidates: [],
+  selectedCandidate: '',
+  guidance: null,
+  busy: false,
+  requestToken: 0,
+};
+
+let pickingCliFile = false;
+
+function findTemplateForAdapter(adapterKind) {
+  return (state.providersCatalog || []).find((t) => t.adapter === adapterKind) || null;
+}
+
+function syncBrowseButtonVisibility(adapterKind = el.fAdapter.value) {
+  if (!el.btnBrowseCli) return;
+  const show = !isApiAdapter(adapterKind) && Boolean(state.localCliToolsEnabled);
+  el.btnBrowseCli.classList.toggle('hidden', !show);
+}
+
+function resetCliAssist(adapter = '', initial = {}) {
+  cliAssist.requestToken += 1;
+  cliAssist.adapter = adapter;
+  cliAssist.health = initial.health || null;
+  cliAssist.candidates = Array.isArray(initial.candidates) ? initial.candidates : [];
+  cliAssist.selectedCandidate = cliAssist.candidates[0]?.path || '';
+  cliAssist.guidance = initial.guidance || null;
+  cliAssist.busy = false;
+  renderCliAssist();
+}
+
+function formatCliAssistStatus(adapterKind, command, health) {
+  const cmdLabel = command || (adapterKind === 'custom-cli' ? '自定义 CLI' : adapterKind);
+  if (health?.ok) {
+    const parts = [health.version, health.path].filter(Boolean);
+    return {
+      tone: 'ok',
+      text: `已检测到可执行文件${parts.length ? `：${parts.join(' · ')}` : ''}`,
+    };
+  }
+  if (health?.errorCode === 'SHORTCUT') {
+    return {
+      tone: 'err',
+      text: health.error || '不能直接使用 Windows 快捷方式（.lnk），请选择实际可执行文件。',
+    };
+  }
+  if (health?.errorCode === 'IS_DIRECTORY') {
+    return {
+      tone: 'err',
+      text: health.error || '填写的是文件夹而非可执行文件，请选择目录内的可执行文件。',
+    };
+  }
+  if (health?.errorCode === 'CONFIG_INVALID') {
+    return {
+      tone: 'warn',
+      text: `已找到 CLI${health.path ? `（${health.path}）` : ''}，但连接配置不完整：${health.error || ''}`,
+    };
+  }
+  if (health?.errorCode === 'EXEC_FAILED') {
+    return {
+      tone: 'err',
+      text: `已找到文件但执行检测失败${health.path ? `（${health.path}）` : ''}：${health.error || '无法执行 --version'}`,
+    };
+  }
+  if (health?.error) {
+    const isExplicit = /[/\\]/.test(command) || /^[A-Za-z]:/.test(command);
+    return {
+      tone: isExplicit ? 'err' : 'warn',
+      text: health.error,
+    };
+  }
+  return {
+    tone: 'warn',
+    text: `未在当前 PATH 中找到 ${cmdLabel}`,
+  };
+}
+
+function renderCliAssist() {
+  const box = el.cliAssistBox;
+  if (!box) return;
+  const adapterKind = cliAssist.adapter || (state.studioEditingId ? originalFields?.adapter : el.fAdapter.value);
+  if (!adapterKind || isApiAdapter(adapterKind)) {
+    box.className = 'cli-assist-box hidden';
+    box.innerHTML = '';
+    return;
+  }
+
+  const command = normalizeCommandInput(el.fCommand.value);
+  const health = cliAssist.health;
+  const candidates = cliAssist.candidates || [];
+  const guidance = cliAssist.guidance || findTemplateForAdapter(adapterKind)?.guidance || null;
+  const isCustomEmpty = adapterKind === 'custom-cli' && !command && !health;
+
+  if (!health && candidates.length === 0 && !isCustomEmpty) {
+    box.className = 'cli-assist-box hidden';
+    box.innerHTML = '';
+    return;
+  }
+
+  const statusInfo = isCustomEmpty
+    ? {
+        tone: '',
+        text: state.localCliToolsEnabled
+          ? '填写已加入 PATH 的命令名，或点击上方「浏览…」直接选择本机可执行文件。'
+          : '填写服务端可执行的命令名或绝对路径。',
+      }
+    : formatCliAssistStatus(adapterKind, command, health);
+
+  box.className = `cli-assist-box ${statusInfo.tone}`.trim();
+  box.innerHTML = '';
+
+  const head = document.createElement('div');
+  head.className = 'cli-assist-head';
+  const statusEl = document.createElement('div');
+  statusEl.className = 'cli-assist-status';
+  statusEl.textContent = statusInfo.text;
+  head.appendChild(statusEl);
+  box.appendChild(head);
+
+  // Show candidate paths when not ok, or when multiple installations exist so user can switch
+  const currentNorm = command.toLowerCase();
+  const showCandidates =
+    candidates.length > 0 &&
+    (!health?.ok || candidates.length > 1 || (health.path && !candidates.some((c) => c.path.toLowerCase() === currentNorm)));
+
+  if (showCandidates) {
+    if (!candidates.some((c) => c.path === cliAssist.selectedCandidate)) {
+      const matching = candidates.find((c) => c.path.toLowerCase() === currentNorm);
+      cliAssist.selectedCandidate = matching ? matching.path : candidates[0].path;
+    }
+
+    const title = document.createElement('div');
+    title.className = 'cli-cand-title';
+    title.textContent = health?.ok
+      ? '本机发现以下安装位置（可切换使用）'
+      : '在本机发现以下安装位置（选定后才会执行检测）';
+    box.appendChild(title);
+
+    const list = document.createElement('div');
+    list.className = 'cli-cand-list';
+    for (const cand of candidates) {
+      const row = document.createElement('label');
+      row.className = `cli-cand-row ${cliAssist.selectedCandidate === cand.path ? 'selected' : ''}`;
+
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'cli-candidate-path';
+      radio.value = cand.path;
+      radio.checked = cliAssist.selectedCandidate === cand.path;
+      radio.addEventListener('change', () => {
+        cliAssist.selectedCandidate = cand.path;
+        for (const item of list.children) {
+          item.classList.toggle('selected', item === row);
+        }
+      });
+
+      const pathSpan = document.createElement('span');
+      pathSpan.className = 'cli-cand-path';
+      pathSpan.textContent = cand.path;
+      pathSpan.title = cand.path;
+
+      const srcSpan = document.createElement('span');
+      srcSpan.className = 'cli-cand-src';
+      srcSpan.textContent = cand.sourceLabel || (cand.source === 'path' ? '当前 PATH' : '本机目录');
+
+      row.append(radio, pathSpan, srcSpan);
+      list.appendChild(row);
+    }
+    box.appendChild(list);
+  }
+
+  // Action bar
+  const actions = document.createElement('div');
+  actions.className = 'cli-assist-actions';
+
+  if (showCandidates && cliAssist.selectedCandidate) {
+    const btnUse = document.createElement('button');
+    btnUse.type = 'button';
+    btnUse.className = 'cli-assist-btn primary';
+    btnUse.textContent = '使用所选路径';
+    btnUse.disabled = cliAssist.busy;
+    btnUse.addEventListener('click', () => {
+      if (!cliAssist.selectedCandidate) return;
+      el.fCommand.value = cliAssist.selectedCandidate;
+      void runNodeTest({ fresh: true });
+    });
+    actions.appendChild(btnUse);
+  }
+
+  const btnRedetect = document.createElement('button');
+  btnRedetect.type = 'button';
+  btnRedetect.className = 'cli-assist-btn';
+  btnRedetect.textContent = cliAssist.busy ? '检测中…' : '重新检测';
+  btnRedetect.disabled = cliAssist.busy;
+  btnRedetect.addEventListener('click', () => {
+    void runNodeTest({ fresh: true });
+  });
+  actions.appendChild(btnRedetect);
+
+  if (guidance?.findPathCommand && !health?.ok) {
+    const btnCopyFind = document.createElement('button');
+    btnCopyFind.type = 'button';
+    btnCopyFind.className = 'cli-assist-btn';
+    btnCopyFind.textContent = `复制查路径命令 (${guidance.findPathCommand})`;
+    btnCopyFind.addEventListener('click', () => {
+      void copyToClipboard(guidance.findPathCommand, `已复制：${guidance.findPathCommand}`);
+    });
+    actions.appendChild(btnCopyFind);
+  }
+
+  if (actions.children.length > 0) {
+    box.appendChild(actions);
+  }
+
+  // Install / PATH guidance when not detected
+  if (!health?.ok && guidance) {
+    const guide = document.createElement('div');
+    guide.className = 'cli-assist-guide';
+    if (guidance.installHint) {
+      const looksLikeInstallCmd = /^(npm|pnpm|yarn|brew|pip|curl|irm)\s+/i.test(guidance.installHint);
+      const row = document.createElement('div');
+      row.className = 'cli-assist-code-row';
+      if (looksLikeInstallCmd) {
+        const label = document.createElement('span');
+        label.textContent = '安装参考：';
+        const code = document.createElement('code');
+        code.className = 'cli-assist-code';
+        code.textContent = guidance.installHint;
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'mini-link';
+        copyBtn.textContent = '复制';
+        copyBtn.addEventListener('click', () => {
+          void copyToClipboard(guidance.installHint, '已复制安装命令');
+        });
+        row.append(label, code, copyBtn);
+      } else {
+        row.textContent = guidance.installHint;
+      }
+      guide.appendChild(row);
+    }
+    const tip = document.createElement('div');
+    tip.textContent = state.localCliToolsEnabled
+      ? '若刚安装 CLI 或修改过系统 PATH，可点击「重新检测」、重启 Brainstormic，或直接点击上方「浏览…」指向可执行文件（.exe / .cmd / .bat）。'
+      : '请填写服务端本机可用的 CLI 命令名或绝对路径。';
+    guide.appendChild(tip);
+    box.appendChild(guide);
+  }
+}
+
+async function refreshCliDiscovery(adapterKind, command, fresh = false) {
+  if (!adapterKind || isApiAdapter(adapterKind)) return;
+  const token = ++cliAssist.requestToken;
+  try {
+    const data = await apiFetch('/api/agents/discover-cli', {
+      method: 'POST',
+      body: JSON.stringify({ adapter: adapterKind, command, fresh }),
+    });
+    if (token !== cliAssist.requestToken) return;
+    if (typeof data.localToolsAvailable === 'boolean') {
+      state.localCliToolsEnabled = data.localToolsAvailable;
+      syncBrowseButtonVisibility(adapterKind);
+    }
+    cliAssist.candidates = Array.isArray(data.candidates) ? data.candidates : [];
+    if (data.guidance) cliAssist.guidance = data.guidance;
+    if (data.validation && !data.validation.ok && !cliAssist.health) {
+      cliAssist.health = { ok: false, error: data.validation.error, errorCode: data.validation.code };
+    }
+    renderCliAssist();
+  } catch {
+    // Non-fatal helper discovery failure
+  }
+}
+
+async function runNodeTest({ fresh = true } = {}) {
+  const cleanedCmd = normalizeCommandInput(el.fCommand.value);
+  if (el.fCommand.value.trim() && cleanedCmd !== el.fCommand.value) {
+    el.fCommand.value = cleanedCmd;
+  }
+  const payload = collectStudioPayload();
+  const isApi = isApiAdapter(payload.adapter);
+  const token = ++cliAssist.requestToken;
+  cliAssist.busy = true;
+  if (!isApi) renderCliAssist();
+  showTestBanner('', '正在测试连通性...');
+  try {
+    const data = await apiFetch('/api/agents/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        fresh,
+        existingId: state.studioEditingId || undefined,
+      }),
+    });
+    if (token !== cliAssist.requestToken) return;
+    const h = data.health;
+    if (!isApi) {
+      if (typeof data.localToolsAvailable === 'boolean') {
+        state.localCliToolsEnabled = data.localToolsAvailable;
+        syncBrowseButtonVisibility(payload.adapter);
+      }
+      cliAssist.adapter = payload.adapter;
+      cliAssist.health = h || null;
+      if (Array.isArray(data.candidates)) cliAssist.candidates = data.candidates;
+      if (data.guidance) cliAssist.guidance = data.guidance;
+    }
+    if (h?.ok) {
+      const detail = [h.detail || h.version || '连通成功', h.path].filter(Boolean).join(' · ');
+      showTestBanner('ok', `✔ ${detail}`);
+    } else {
+      showTestBanner('err', `✖ ${h?.error || '连接失败'}`);
+    }
+  } catch (err) {
+    if (token !== cliAssist.requestToken) return;
+    showTestBanner('err', `✖ 测试异常：${err.message}`);
+  } finally {
+    if (token === cliAssist.requestToken) {
+      cliAssist.busy = false;
+      if (!isApi) renderCliAssist();
+    }
+  }
+}
+
+async function loadProvidersCatalog(fresh = false) {
+  const data = await apiFetch(`/api/providers${fresh ? '?fresh=1' : ''}`);
+  if (typeof data.localToolsAvailable === 'boolean') {
+    state.localCliToolsEnabled = data.localToolsAvailable;
+  }
+  state.providersCatalog = (data.providers || []).filter((t) => t.category === 'cli');
+  if (state.studioView === 'gallery') {
+    renderTemplateGallery();
+  } else if (state.studioView === 'form') {
+    const adapterKind = state.studioEditingId ? originalFields?.adapter : el.fAdapter.value;
+    syncBrowseButtonVisibility(adapterKind);
+    const tpl = findTemplateForAdapter(adapterKind);
+    if (tpl) {
+      if (tpl.guidance && !cliAssist.guidance) cliAssist.guidance = tpl.guidance;
+      if (!cliAssist.candidates.length && Array.isArray(tpl.candidates) && tpl.candidates.length) {
+        cliAssist.candidates = tpl.candidates;
+      }
+      renderCliAssist();
+    }
+  }
 }
 
 function renderColorConflictHint() {
@@ -185,6 +545,7 @@ function syncFormAdapterSections(adapterKind = el.fAdapter.value, tier = 'auto')
   renderEffortBar(adapterKind);
   el.fCodexSpeed.classList.toggle('hidden', adapterKind !== 'codex');
   if (adapterKind === 'codex') renderCodexSpeed(el.fCodexSpeed, el.fModel.value.trim(), tier);
+  syncBrowseButtonVisibility(adapterKind);
   syncHookSetupBox(adapterKind);
 }
 
@@ -254,12 +615,18 @@ function renderTemplateGallery() {
     card.style.setProperty('--tpl-color', displayColor(tpl.defaultColor));
 
     const det = tpl.detected;
-    const statusText = det
-      ? det.ok
-        ? `${det.version || '已安装'}`
-        : '未检测到'
-      : tpl.badge;
-    const statusCls = det?.ok ? 'ok' : '';
+    const candidateCount = Array.isArray(tpl.candidates) ? tpl.candidates.length : 0;
+    let statusText = tpl.badge;
+    let statusCls = '';
+    if (det?.ok) {
+      statusText = det.version || '已安装';
+      statusCls = 'ok';
+    } else if (det && candidateCount > 0) {
+      statusText = `发现 ${candidateCount} 个候选路径`;
+      statusCls = 'warn';
+    } else if (det) {
+      statusText = '未在 PATH 中检测到';
+    }
 
     card.innerHTML = `
       <div class="tpl-card-head">
@@ -308,6 +675,11 @@ function openStudioFormFromTemplate(tpl) {
   renderColorSwatches();
   syncFormAdapterSections();
   renderStudioNodeList();
+  resetCliAssist(tpl.adapter, {
+    health: tpl.detected || null,
+    candidates: tpl.candidates || [],
+    guidance: tpl.guidance || null,
+  });
   originalFields = collectStudioPayload();
   el.fName.focus();
 }
@@ -360,6 +732,20 @@ function openStudioEditorForAgent(agent) {
   renderStudioNodeList();
   // Existing HTTP members have no option in the CLI picker. Keep their binding for edits and probes.
   originalFields = collectStudioPayload(agent.adapter);
+  if (api) {
+    resetCliAssist(agent.adapter);
+  } else {
+    const doctor = state.doctorById.get(agent.id) || null;
+    const tpl = findTemplateForAdapter(agent.adapter);
+    resetCliAssist(agent.adapter, {
+      health: doctor,
+      candidates: tpl?.candidates || [],
+      guidance: tpl?.guidance || null,
+    });
+    if (state.localCliToolsEnabled && !doctor?.ok) {
+      void refreshCliDiscovery(agent.adapter, el.fCommand.value, false);
+    }
+  }
 }
 
 function collectStudioPayload(adapter = state.studioEditingId ? originalFields?.adapter : el.fAdapter.value) {
@@ -373,7 +759,7 @@ function collectStudioPayload(adapter = state.studioEditingId ? originalFields?.
     reasoningEffort: state.studioEffort,
     ...(adapter === 'codex' ? { codexServiceTier: el.fCodexSpeed.dataset.tier } : {}),
     color: state.studioColor,
-    command: api ? '' : el.fCommand.value.trim(),
+    command: api ? '' : normalizeCommandInput(el.fCommand.value),
     extraArgs: api || adapter === 'dsh' ? '' : el.fExtraArgs.value.trim(),
     apiBaseUrl: connection ? el.fBaseUrl.value.trim() : '',
     apiKey: connection ? el.fApiKey.value.trim() : '',
@@ -413,11 +799,7 @@ export async function openNodeStudio(editAgentId = null) {
   el.btnCloseStudio.focus();
 
   try {
-    const data = await apiFetch('/api/providers');
-    state.providersCatalog = (data.providers || []).filter(t => t.category === 'cli');
-    if (state.studioView === 'gallery') {
-      renderTemplateGallery();
-    }
+    await loadProvidersCatalog(false);
   } catch (err) {
     toast(`探测模板失败：${err.message}`, 'error');
   }
@@ -425,6 +807,7 @@ export async function openNodeStudio(editAgentId = null) {
 
 export function closeNodeStudio() {
   if (!canLeaveStudioForm()) return;
+  cliAssist.requestToken += 1;
   state.studioOpen = false;
   el.fApiKey.value = '';
   originalFields = undefined;
@@ -483,6 +866,22 @@ export function bindStudioEvents() {
     renderCodexSpeed(el.fCodexSpeed, el.fModel.value.trim(), el.fCodexSpeed.dataset.tier);
   });
 
+  el.btnRefreshProviders?.addEventListener('click', async () => {
+    const btn = el.btnRefreshProviders;
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = '探测中…';
+    try {
+      await loadProvidersCatalog(true);
+      toast('已重新探测本机 CLI');
+    } catch (err) {
+      toast(`重新探测失败：${err.message}`, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev || '重新探测';
+    }
+  });
+
   el.fAdapter?.addEventListener('change', () => {
     const template = state.providersCatalog.find(t => t.adapter === el.fAdapter.value);
     el.fCommand.value = template?.defaultCommand || '';
@@ -491,7 +890,59 @@ export function bindStudioEvents() {
     el.fBaseUrl.value = '';
     el.fModel.value = template?.defaultModel || '';
     state.studioEffort = 'auto';
+    hideTestBanner();
     syncFormAdapterSections();
+    resetCliAssist(el.fAdapter.value, {
+      health: template?.detected || null,
+      candidates: template?.candidates || [],
+      guidance: template?.guidance || null,
+    });
+  });
+
+  el.fCommand?.addEventListener('blur', () => {
+    const cleaned = normalizeCommandInput(el.fCommand.value);
+    if (cleaned !== el.fCommand.value) {
+      el.fCommand.value = cleaned;
+    }
+  });
+
+  el.fCommand?.addEventListener('input', () => {
+    const cleaned = normalizeCommandInput(el.fCommand.value);
+    if (/\.lnk$/i.test(cleaned)) {
+      cliAssist.health = {
+        ok: false,
+        errorCode: 'SHORTCUT',
+        error: '不能直接使用 Windows 快捷方式（.lnk），请选择实际的可执行文件（.exe / .cmd / .bat）。',
+      };
+      renderCliAssist();
+    }
+  });
+
+  el.btnBrowseCli?.addEventListener('click', async () => {
+    if (pickingCliFile || !state.localCliToolsEnabled) return;
+    pickingCliFile = true;
+    const btn = el.btnBrowseCli;
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+    try {
+      const data = await apiFetch('/api/agents/pick-cli', { method: 'POST', body: '{}' });
+      if (data?.cancelled) return;
+      if (data?.path) {
+        el.fCommand.value = data.path;
+        el.fCommand.focus({ preventScroll: true });
+        await runNodeTest({ fresh: true });
+      }
+    } catch (err) {
+      if (err.data?.code === 'PICKER_UNAVAILABLE') {
+        toast('无法打开系统文件选择窗口，请直接粘贴可执行文件路径。', 'error');
+      } else {
+        toast(err.message || '选择文件失败', 'error');
+      }
+    } finally {
+      pickingCliFile = false;
+      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
+    }
   });
 
   el.btnToggleSecret?.addEventListener('click', () => {
@@ -500,24 +951,8 @@ export function bindStudioEvents() {
     el.btnToggleSecret.textContent = isPwd ? '隐藏' : '显示';
   });
 
-  el.btnTestNode?.addEventListener('click', async () => {
-    const payload = collectStudioPayload();
-    showTestBanner('', '正在测试连通性...');
-    try {
-      const data = await apiFetch('/api/agents/test', {
-        method: 'POST',
-        body: JSON.stringify({ ...payload, existingId: state.studioEditingId || undefined }),
-      });
-      const h = data.health;
-      if (h?.ok) {
-        const detail = [h.detail || h.version || '连通成功', h.path].filter(Boolean).join(' · ');
-        showTestBanner('ok', `✔ ${detail}`);
-      } else {
-        showTestBanner('err', `✖ ${h?.error || '连接失败'}`);
-      }
-    } catch (err) {
-      showTestBanner('err', `✖ 测试异常：${err.message}`);
-    }
+  el.btnTestNode?.addEventListener('click', () => {
+    void runNodeTest({ fresh: true });
   });
 
   el.studioForm?.addEventListener('submit', async (e) => {

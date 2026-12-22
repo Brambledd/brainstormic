@@ -932,7 +932,7 @@ export function updatePrimaryButton() {
   const busy = state.isBusy || state.activeTurns.size > 0 || state.activeProtocol === 'workflow';
   const text = el.msgInput.value.trim();
   const hasImages = state.composerMode === 'free' && draftImages.length > 0;
-  const hasText = hasImages ? draftImages.every(item => item.src) : text.length > 0;
+  const hasText = hasImages ? draftImages.every(item => item.ready && !item.error) : text.length > 0;
   const suggestion = document.getElementById('mail-suggest');
   const intent = state.composerMode === 'free' && /^(?:请)?(?:帮我)?(问一下|问问|询问|通知|告诉)\s*([^，,：:\n]{1,64})[，,：:]\s*([\s\S]+)$/.exec(text);
   const matches = intent && state.sessions.filter(s => s.id !== state.sessionId && s.worktreeAvailable !== false &&
@@ -1065,9 +1065,11 @@ async function submitComposer(forceMode) {
   const busy = state.isBusy || state.activeTurns.size > 0;
   const text = el.msgInput.value.trim();
 
-  const images = state.composerMode === 'free' ? draftImages : [];
-  if (!text && !images.length) return;
-  if (images.some(item => !item.src)) return toast('请等图片读取完成，或移除读取失败的图片。');
+  const staged = state.composerMode === 'free' ? draftImages : [];
+  if (!text && !staged.length) return;
+  if (staged.some(item => !item.ready || item.error)) return toast('请等附件读取完成，或移除读取失败的文件。');
+  const images = staged.filter(item => item.kind === 'image' && item.src);
+  const attachments = staged.filter(item => item.kind !== 'image' && item.data);
   if (state.activeProtocol === 'workflow') return toast('请先等待工作流完成或停止本会话');
   if (state.removedWorkspace) {
     return toast('当前工作区已从列表移除，请先返回启动项目或选择其他工作区。', 'error');
@@ -1150,20 +1152,33 @@ async function submitComposer(forceMode) {
   const sentQuote = state.activeQuote ? { ...state.activeQuote } : null;
   el.msgInput.value = '';
   el.msgInput.style.height = 'auto';
-  if (images.length) setImages();
+  if (staged.length) setImages();
   clearComposerQuote();
   updatePrimaryButton();
   hooks.renderContextRibbon();
   const mode = forceMode === 'steer' ? 'steer' : 'auto';
-  const signature = JSON.stringify([sentWorkspaceId, sentSessionId, text, mode, sentQuote, images.map(item => item.id)]);
+  const signature = JSON.stringify([sentWorkspaceId, sentSessionId, text, mode, sentQuote, staged.map(item => item.id)]);
   const clientRequestId = retryDraft?.signature === signature ? retryDraft.clientRequestId : (crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-'));
   retryDraft = undefined;
   try {
-    const receipt = await apiFetch(images.length ? '/api/message/images' : '/api/message', {
+    const endpoint = attachments.length
+      ? '/api/message/attachments'
+      : images.length
+        ? '/api/message/images'
+        : '/api/message';
+    const receipt = await apiFetch(endpoint, {
       method: 'POST',
       body: JSON.stringify({
         text,
         ...(images.length && { images: images.map(item => item.src) }),
+        ...(attachments.length && {
+          attachments: attachments.map(item => ({
+            name: item.name,
+            mime: item.mime,
+            size: item.size,
+            data: item.data,
+          })),
+        }),
         sessionId: sentSessionId,
         clientRequestId,
         mode,
@@ -1191,7 +1206,7 @@ async function submitComposer(forceMode) {
       if (!el.msgInput.value.trim() && !draftImages.length && submitVersion === sentToken) {
         retryDraft = { signature, clientRequestId };
         el.msgInput.value = text;
-        if (images.length) setImages(images);
+        if (staged.length) setImages(staged);
         if (sentQuote && !state.activeQuote) setComposerQuote(sentQuote);
         resizeComposerInput();
         updatePrimaryButton();

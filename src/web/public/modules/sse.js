@@ -14,7 +14,7 @@ import { resetFilePreview } from './file-preview.js';
 import { fetchGitStatus, onSessionChangedForGit, renderGitPanel, renderGitTopbarButton } from './git-panel.js';
 import { scrollController } from './scroll-controller.js';
 import { refreshMemories } from './memory.js';
-import { el, pushTelemetry, scopeKey, state, toast, viewParams } from './state.js';
+import { el, pushTelemetry, scopeKey, state, storagePrefix, toast, viewParams, wslId } from './state.js';
 import { renderStudioNodeList } from './studio.js';
 import { renderWorkspaceRecoveryBanner } from './workspaces.js';
 import {
@@ -67,6 +67,10 @@ export function applyStateSync(snapshot, patch = false) {
   if (typeof snapshot.epoch === 'number') state.epoch = snapshot.epoch;
   state.workspacesEnabled = Boolean(snapshot.capabilities?.workspaces);
   state.worktreesEnabled = Boolean(snapshot.capabilities?.worktrees);
+  state.localCliToolsEnabled =
+    snapshot.capabilities?.localCliTools !== undefined
+      ? Boolean(snapshot.capabilities.localCliTools)
+      : Boolean(snapshot.capabilities?.workspaces);
   if (typeof snapshot.registryRevision === 'number') state.registryRevision = snapshot.registryRevision;
   if (Array.isArray(snapshot.workspaces)) state.workspaces = snapshot.workspaces;
   state.executionRootId = snapshot.executionRootId || 'primary';
@@ -79,8 +83,8 @@ export function applyStateSync(snapshot, patch = false) {
   state.forkedFrom = snapshot.forkedFrom;
   if (scopeChanged) {
     try {
-      sessionStorage.setItem('brainstormic.workspace', state.workspaceId);
-      sessionStorage.setItem('brainstormic.session', state.sessionId);
+      sessionStorage.setItem(storagePrefix + 'brainstormic.workspace', state.workspaceId);
+      sessionStorage.setItem(storagePrefix + 'brainstormic.session', state.sessionId);
     } catch {
       /* disabled */
     }
@@ -583,16 +587,17 @@ export function connectSse() {
   let workspace = state.workspaceId;
   let session = state.sessionId;
   if (!workspace) {
-    try { workspace = sessionStorage.getItem('brainstormic.workspace') || ''; } catch { /* disabled */ }
+    try { workspace = sessionStorage.getItem(storagePrefix + 'brainstormic.workspace') || ''; } catch { /* disabled */ }
   }
   if (!session) {
-    try { session = sessionStorage.getItem('brainstormic.session') || ''; } catch { /* disabled */ }
+    try { session = sessionStorage.getItem(storagePrefix + 'brainstormic.session') || ''; } catch { /* disabled */ }
   }
   const es = new EventSource('/api/events?compact=1&folderPicker=1&' + viewParams(session, workspace));
   es.onopen = () => {
     el.sseLed.className = 'led led-green';
   };
   es.onerror = () => {
+    if (wslId !== null) window.frameElement?.dispatchEvent(new Event('wsl-interrupted'));
     el.sseLed.className = 'led led-red led-pulse';
     // The original EventSource URL may refer to a previous selection.
     es.close();

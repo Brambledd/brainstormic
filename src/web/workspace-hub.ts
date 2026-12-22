@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { discoverLocalCliCandidates, getCliGuidance } from '../adapters/cli-discovery.js';
 import { validateCliProvider } from '../adapters/cli-provider.js';
+import { clearCodexHelpCache } from '../adapters/codex-capabilities.js';
+import { clearCliProbeCache, normalizeCliCommand, validateCliCommandInput } from '../adapters/process.js';
 import { existsSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import { join } from 'node:path';
@@ -1524,7 +1527,15 @@ export class WorkspaceHub {
   }
 
   // ── Global Shared Agent Library ────────────────────────────────────────────
-  async getProvidersWithStatus(runtime: WorkspaceRuntime, cwdOverride?: string) {
+  async getProvidersWithStatus(
+    runtime: WorkspaceRuntime,
+    cwdOverride?: string,
+    options: { readonly fresh?: boolean } = {},
+  ) {
+    if (options.fresh && !this.isRemote) {
+      clearCliProbeCache();
+      clearCodexHelpCache();
+    }
     const cliStatus = new Map<string, Awaited<ReturnType<AgentAdapter['checkAvailable']>>>();
     const cliKinds: AdapterKind[] = ['claude', 'codex', 'gemini', 'agy', 'dsh'];
     const targetCwd = cwdOverride ?? runtime.cwd;
@@ -1536,13 +1547,64 @@ export class WorkspaceHub {
       }),
     );
 
-    return PROVIDER_TEMPLATES.map((tpl) => ({
-      ...tpl,
-      ...(tpl.adapter === 'codex'
-        ? { modelOptions: [...new Set([...Object.keys(codexModels), ...(tpl.modelOptions ?? [])])] }
-        : {}),
-      detected: tpl.category === 'cli' && tpl.defaultCommand ? cliStatus.get(tpl.adapter) : undefined,
-    }));
+    return PROVIDER_TEMPLATES.map((tpl) => {
+      const isCli = tpl.category === 'cli';
+      const candidates =
+        !this.isRemote && isCli && tpl.defaultCommand
+          ? discoverLocalCliCandidates(tpl.defaultCommand)
+          : [];
+      return {
+        ...tpl,
+        ...(tpl.adapter === 'codex'
+          ? { modelOptions: [...new Set([...Object.keys(codexModels), ...(tpl.modelOptions ?? [])])] }
+          : {}),
+        detected: isCli && tpl.defaultCommand ? cliStatus.get(tpl.adapter) : undefined,
+        ...(isCli ? { candidates, guidance: getCliGuidance(tpl.adapter, tpl.defaultCommand) } : {}),
+      };
+    });
+  }
+
+  discoverCli(raw: Record<string, unknown>, validAdapters: ReadonlySet<AdapterKind>) {
+    const adapterKind =
+      typeof raw.adapter === 'string' && validAdapters.has(raw.adapter as AdapterKind)
+        ? (raw.adapter as AdapterKind)
+        : 'custom-cli';
+    const isApi = adapterKind === 'openai-api' || adapterKind === 'anthropic-api';
+    const rawCommand = typeof raw.command === 'string' ? raw.command : '';
+    const normalizedCommand = normalizeCliCommand(rawCommand);
+    const defaultCommand = !isApi && adapterKind !== 'custom-cli' ? adapterKind : '';
+    const lookupCommand = normalizedCommand || defaultCommand;
+
+    if (raw.fresh === true && !this.isRemote) {
+      clearCliProbeCache(lookupCommand || undefined);
+      clearCodexHelpCache();
+    }
+
+    const validation = isApi
+      ? { ok: true as const, normalized: '', isExplicitPath: false }
+      : validateCliCommandInput(lookupCommand);
+
+    let candidates =
+      !this.isRemote && !isApi && lookupCommand
+        ? discoverLocalCliCandidates(lookupCommand)
+        : [];
+    if (
+      candidates.length === 0 &&
+      !this.isRemote &&
+      !isApi &&
+      defaultCommand &&
+      lookupCommand !== defaultCommand
+    ) {
+      candidates = discoverLocalCliCandidates(defaultCommand);
+    }
+
+    return {
+      normalizedCommand,
+      validation,
+      candidates,
+      guidance: isApi ? undefined : getCliGuidance(adapterKind, lookupCommand || defaultCommand),
+      localToolsAvailable: !this.isRemote,
+    };
   }
 
   getAgentById(id: string): AgentConfig | undefined {
@@ -1576,12 +1638,16 @@ export class WorkspaceHub {
 
     const extraArgs = helpers?.normalizeExtraArgs(raw.extraArgs);
     const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+    const normalizedCommand = typeof raw.command === 'string' ? normalizeCliCommand(raw.command) : '';
+    if (adapter !== 'openai-api' && adapter !== 'anthropic-api' && /\.lnk$/i.test(normalizedCommand)) {
+      throw new Error('不能直接使用 Windows 快捷方式（.lnk），请选择实际的可执行文件（.exe / .cmd / .bat）。');
+    }
     const agent: AgentConfig = {
       id: finalId,
       name,
       ...(typeof raw.avatar === 'string' && raw.avatar.trim() ? { avatar: raw.avatar.trim().slice(0, 8) } : {}),
       adapter,
-      ...(typeof raw.command === 'string' && raw.command.trim() ? { command: raw.command.trim() } : {}),
+      ...(normalizedCommand ? { command: normalizedCommand } : {}),
       ...(model ? { model } : {}),
       reasoningEffort: 'auto',
       ...parseAgentSettings(raw, adapter, model),
@@ -1631,7 +1697,14 @@ export class WorkspaceHub {
     if (typeof raw.avatar === 'string') {
       agent.avatar = raw.avatar.trim() ? raw.avatar.trim().slice(0, 8) : undefined;
     }
-    if (typeof raw.command === 'string') agent.command = raw.command.trim() || undefined;
+    if (typeof raw.command === 'string') {
+      const normalizedCommand = normalizeCliCommand(raw.command);
+      if (agent.adapter !== 'openai-api' && agent.adapter !== 'anthropic-api' && /\.lnk$/i.test(normalizedCommand)) {
+        throw new Error('不能直接使用 Windows 快捷方式（.lnk），请选择实际的可执行文件（.exe / .cmd / .bat）。');
+      }
+      agent.command = normalizedCommand || undefined;
+      clearCliProbeCache();
+    }
     if (raw.aliases !== undefined) agent.aliases = helpers.normalizeAliases(raw.aliases, agent.id);
     if (typeof raw.role === 'string' && raw.role.trim()) agent.role = raw.role.trim();
     if (typeof raw.enabled === 'boolean') agent.enabled = raw.enabled;
@@ -1737,9 +1810,36 @@ export class WorkspaceHub {
       apiKey = existing?.apiKey;
     }
 
+    const isApi = adapterKind === 'openai-api' || adapterKind === 'anthropic-api';
+    const rawCommand = typeof raw.command === 'string' ? normalizeCliCommand(raw.command) : '';
+    if (this.isRemote && !isApi) {
+      const requested = rawCommand || (adapterKind !== 'custom-cli' ? adapterKind : '');
+      const allowed = existing
+        ? normalizeCliCommand(existing.command ?? (adapterKind !== 'custom-cli' ? adapterKind : ''))
+        : adapterKind !== 'custom-cli'
+          ? adapterKind
+          : '';
+      if (!allowed || requested !== allowed) {
+        throw new RequestError(403, '远程监听模式下禁止探测自定义本机命令。');
+      }
+    }
+
+    if (!isApi && /\.lnk$/i.test(rawCommand)) {
+      return {
+        ok: false,
+        error: '不能直接使用 Windows 快捷方式（.lnk），请选择实际的可执行文件（.exe / .cmd / .bat）。',
+        errorCode: 'SHORTCUT' as const,
+      };
+    }
+
+    if (!isApi && raw.fresh === true) {
+      clearCliProbeCache(rawCommand || adapterKind);
+      clearCodexHelpCache();
+    }
+
     const draft: Partial<AgentConfig> = {
       adapter: adapterKind,
-      command: typeof raw.command === 'string' && raw.command.trim() ? raw.command.trim() : undefined,
+      command: rawCommand || undefined,
       model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : undefined,
       apiBaseUrl,
       apiKey,

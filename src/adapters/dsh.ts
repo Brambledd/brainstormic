@@ -118,7 +118,7 @@ export class DshAdapter implements AgentAdapter {
   async checkAvailable(command = 'dsh', agent?: Partial<AgentConfig>): Promise<AdapterHealth> {
     const health = await probeCliVersionAsync(command);
     if (!health.ok || !agent) return health;
-    try { connection(agent); } catch (error) { return { ...health, ok: false, error: (error as Error).message }; }
+    try { connection(agent); } catch (error) { return { ...health, ok: false, error: (error as Error).message, errorCode: 'CONFIG_INVALID' }; }
     return { ...health, detail: 'DSH 已安装，配置检查通过，未调用模型' };
   }
 

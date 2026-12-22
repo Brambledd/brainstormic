@@ -1,13 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const desktop = dirname(fileURLToPath(import.meta.url));
 const root = dirname(desktop);
 const backend = join(desktop, 'build', 'backend');
+const webAssets = join(root, 'src/web/public');
 const mode = process.argv[2];
 if (process.platform !== 'win32' || process.arch !== 'x64') throw Error('桌面版目前支持 Windows x64');
 if (!['run', 'dist'].includes(mode)) throw Error('Expected run or dist');
@@ -19,7 +20,7 @@ execFileSync(process.execPath, [
   '--declaration', 'false', '--sourceMap', 'false',
 ], { cwd: root, stdio: 'inherit' });
 writeFileSync(join(backend, 'package.json'), '{"type":"module"}\n');
-cpSync(join(root, 'src/web/public'), join(backend, 'dist/web/public'), { recursive: true });
+cpSync(webAssets, join(backend, 'dist/web/public'), { recursive: true });
 cpSync(join(root, 'scripts/inbox-hook.mjs'), join(backend, 'scripts/inbox-hook.mjs'));
 cpSync(join(root, 'scripts/dsh-inbox.mjs'), join(backend, 'scripts/dsh-inbox.mjs'));
 cpSync(join(desktop, 'backend.mjs'), join(backend, 'backend.mjs'));
@@ -38,8 +39,20 @@ if (mode === 'run') {
       appId: 'com.brainstormic.desktop',
       electronDist: dirname(electron),
       directories: { output: 'release' },
-      files: ['main.cjs', 'package.json'],
+      files: ['main.cjs', 'preload.cjs', 'package.json'],
       extraResources: [{ from: 'build/backend', to: 'backend' }],
+      async afterPack({ appOutDir }) {
+        // Verify the actual package, including modules loaded only on demand.
+        const packaged = join(appOutDir, 'resources/backend/dist/web/public');
+        for (const file of readdirSync(webAssets, { recursive: true, withFileTypes: true })) {
+          if (!file.isFile()) continue;
+          const source = join(file.parentPath, file.name);
+          const asset = relative(webAssets, source);
+          if (!readFileSync(source).equals(readFileSync(join(packaged, asset)))) {
+            throw Error('桌面版与 Web 资源不一致 ' + asset);
+          }
+        }
+      },
       npmRebuild: false,
       toolsets: { winCodeSign: '1.1.0' },
       win: {

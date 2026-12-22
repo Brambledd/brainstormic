@@ -43,6 +43,7 @@ export interface ProviderTemplate {
   readonly suggestedRole: string;
   readonly extraArgsHint?: string;
   readonly apiKeyEnvHint?: string;
+  readonly installHint?: string;
 }
 
 export const EFFORT_OPTIONS_BY_ADAPTER: Record<AdapterKind, readonly ReasoningEffort[]> = {
@@ -75,6 +76,7 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
     suggestedName: 'Claude',
     suggestedAliases: ['@claude', '@opus'],
     suggestedRole: '系统架构与第一性原理分析，擅长拆解问题本质、识别隐含前提和长期演进成本',
+    installHint: 'npm install -g @anthropic-ai/claude-code',
   },
   {
     id: 'tpl-dsh',
@@ -94,6 +96,7 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
     suggestedName: 'DSH',
     suggestedAliases: ['@dsh'],
     suggestedRole: '独立验证方案、复现问题并给出可执行的改进建议',
+    installHint: '请确认已安装 DeepSeek Harness (dsh)，或点击「浏览…」直接选择 dsh 可执行文件',
   },
   {
     id: 'tpl-codex',
@@ -112,6 +115,7 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
     suggestedName: 'Codex',
     suggestedAliases: ['@codex', '@gpt'],
     suggestedRole: '工程落地、边界条件与风险审查，擅长挑刺、找反例、评估实现复杂度与安全隐患',
+    installHint: 'npm install -g @openai/codex',
   },
   {
     id: 'tpl-gemini',
@@ -130,6 +134,7 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
     suggestedName: 'Gemini',
     suggestedAliases: ['@gemini'],
     suggestedRole: '发散联想、产品体验与跨领域视角，擅长提出跳出框架的替代方案与用户视角洞察',
+    installHint: 'npm install -g @google/gemini-cli',
   },
   {
     id: 'tpl-agy',
@@ -148,6 +153,7 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
     suggestedName: 'AGY',
     suggestedAliases: ['@agy'],
     suggestedRole: '全栈协同与综合收敛，擅长把多方分歧整理成结构化取舍与可执行方案',
+    installHint: '请确认已安装 Antigravity CLI (agy)，或点击「浏览…」直接选择 agy 可执行文件',
   },
   {
     id: 'tpl-custom-cli',
@@ -165,6 +171,7 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
     suggestedAliases: ['@cli'],
     suggestedRole: '独立专家视角，按你自定义的本地 CLI 工具或脚本参与讨论',
     extraArgsHint: '例：run --model deepseek-r1（留空则通过 stdin 传入 prompt）',
+    installHint: '可输入命令名，或点击「浏览…」选择本机可执行文件（.exe / .cmd / .bat / 脚本）',
   },
 
   // ── Direct HTTP APIs ────────────────────────────────────────────────────

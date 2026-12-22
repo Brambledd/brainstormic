@@ -135,6 +135,15 @@ export interface MessageImage {
   readonly size: number;
 }
 
+export interface MessageAttachment {
+  readonly hash: string;
+  readonly name: string;
+  readonly mime: string;
+  readonly size: number;
+  readonly ext?: string;
+  readonly isText?: boolean;
+}
+
 export interface Message {
   readonly id: string;
   readonly seq: number;
@@ -145,6 +154,7 @@ export interface Message {
   readonly timestamp: number;
   readonly targets?: readonly string[];
   readonly images?: readonly MessageImage[];
+  readonly attachments?: readonly MessageAttachment[];
   readonly phase?: string;
   readonly meta?: Record<string, unknown>;
 }
@@ -375,6 +385,14 @@ export interface AdapterInvokeRequest {
   readonly inbox?: AdapterInboxConfig;
 }
 
+export type CliProbeErrorCode =
+  | 'EMPTY'
+  | 'SHORTCUT'
+  | 'NOT_FOUND'
+  | 'IS_DIRECTORY'
+  | 'EXEC_FAILED'
+  | 'CONFIG_INVALID';
+
 export interface AdapterHealth {
   readonly ok: boolean;
   readonly version?: string;
@@ -382,6 +400,7 @@ export interface AdapterHealth {
   readonly detail?: string;
   readonly latencyMs?: number;
   readonly error?: string;
+  readonly errorCode?: CliProbeErrorCode;
   readonly codexCapabilities?: CodexCapabilities;
   readonly agyCapabilities?: AgyCapabilities;
 }

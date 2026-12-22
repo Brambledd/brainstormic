@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 
 // NodeNext source imports use the emitted .js names. Resolve only our own
 // relative imports to .ts when running directly from a GitHub checkout.
+const wslWorker = process.argv[2] === '--wsl';
 if (process.features?.typescript && module.registerHooks) {
   const source = new URL('./src/', import.meta.url).href;
   module.registerHooks({
@@ -14,6 +15,9 @@ if (process.features?.typescript && module.registerHooks) {
       return nextResolve(specifier, context);
     },
   });
+} else if (wslWorker) {
+  // A Windows checkout's tsx dependencies may contain Windows-only binaries.
+  process.exit(73);
 } else if (Number(process.versions.node.split('.')[0]) >= 20 && existsSync(new URL('./node_modules/tsx/', import.meta.url))) {
   await import('tsx/esm');
 } else {
@@ -22,5 +26,9 @@ if (process.features?.typescript && module.registerHooks) {
   process.exit(1);
 }
 
-process.argv.splice(2, 0, 'web', '--detect', '--open');
-await import('./src/cli/index.ts');
+if (wslWorker) {
+  await import('./src/web/wsl-worker.ts');
+} else {
+  process.argv.splice(2, 0, 'web', '--detect', '--open');
+  await import('./src/cli/index.ts');
+}

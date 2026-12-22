@@ -1,4 +1,3 @@
-// Runs under the bundled node.exe. Keep Electron out of CLI and Hook execution.
 import { randomBytes, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { loadConfig } from './dist/core/config.js';
@@ -11,23 +10,31 @@ const desktopToken = randomBytes(32).toString('hex');
 let server;
 let closing = false;
 
-function pickFolder(signal) {
+function pickDialog(requestType, replyType, unavailableMessage, signal) {
   return new Promise((accept, reject) => {
     const id = randomUUID();
     const finish = (path, failed) => {
       process.off('message', onReply);
       signal.removeEventListener('abort', abort);
-      if (failed) reject(new Error('Folder picker unavailable'));
+      if (failed) reject(new Error(unavailableMessage));
       else accept(path);
     };
     const abort = () => finish(null);
     const onReply = message => {
-      if (message.type === 'folder' && message.id === id) finish(message.path, message.failed);
+      if (message.type === replyType && message.id === id) finish(message.path, message.failed);
     };
     process.on('message', onReply);
     signal.addEventListener('abort', abort, { once: true });
-    process.send({ type: 'pick', id });
+    process.send({ type: requestType, id });
   });
+}
+
+function pickFolder(signal) {
+  return pickDialog('pick', 'folder', 'Folder picker unavailable', signal);
+}
+
+function pickCliFile(signal) {
+  return pickDialog('pick-cli', 'cli-file', 'CLI file picker unavailable', signal);
 }
 
 async function close() {
@@ -40,15 +47,19 @@ async function close() {
 
 process.once('disconnect', close);
 process.on('message', message => {
-  if (message.type !== 'close') return;
-  if (server?.hasActiveWork) process.send({ type: 'busy' });
-  else void close();
+  if (message.type === 'check-wsl') {
+    process.send({ type: 'wsl-check', busy: server?.hasActiveWork });
+  } else if (message.type === 'close') {
+    if (server?.hasActiveWork) process.send({ type: 'busy' });
+    else void close();
+  }
 });
 
 const { config, sourcePath, hasExplicitWorkspaceConcurrency } = loadConfig(cwd, configPath);
 if (!sourcePath) detectLocalAgents(config);
 server = await startWebServer({
-  cwd, config, configPath, desktopToken, pickFolder,
+  cwd, config, configPath, desktopToken,
+  pickFolder, pickCliFile,
   host: '127.0.0.1', port: 0,
   workspaceConcurrencyExplicit: hasExplicitWorkspaceConcurrency,
   workspaceRegistryDir: resolve(cwd, '..', 'workspaces'),

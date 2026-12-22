@@ -2,6 +2,11 @@ import { resolveAgentVisual, SWATCH_COLORS } from './visuals.js';
 
 export { SWATCH_COLORS };
 
+const environmentParams = new URLSearchParams(globalThis.location?.hash?.slice(1));
+export const wslId = environmentParams.get('wsl');
+export const distro = wslId !== null ? environmentParams.get('distro') || 'WSL' : globalThis.desktopEnvironment?.distro;
+export const storagePrefix = distro ? 'wsl.' + distro + '.' : '';
+
 export const COMMAND_ITEMS = [
   { id: 'rt', cmd: '/rt', title: '圆桌脑暴 (RT-3)', desc: '全员盲发防锚定 → 交叉质询 → 扇入综合', tag: 'PROTOCOL' },
   { id: 'vote', cmd: '/vote', title: '独立投票 (VOTE)', desc: '各模型独立论证并自动计票表决', tag: 'PROTOCOL' },
@@ -105,6 +110,7 @@ export const state = {
   epoch: 0,
   workspacesEnabled: false,
   worktreesEnabled: false,
+  localCliToolsEnabled: false,
   registryRevision: 0,
   workspaces: [],
   executionRootId: 'primary',
@@ -146,7 +152,7 @@ export const state = {
   hasExplicitMembers: false,
   lastNewSessionMemberIds: (() => {
     try {
-      const raw = localStorage.getItem('bs.lastRoomMembers');
+      const raw = localStorage.getItem(storagePrefix + 'bs.lastRoomMembers');
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : null;
@@ -347,6 +353,7 @@ export const el = {
   btnStudioNew: document.getElementById('btn-studio-new'),
   studioNodeList: document.getElementById('studio-node-list'),
   studioGallery: document.getElementById('studio-gallery'),
+  btnRefreshProviders: document.getElementById('btn-refresh-providers'),
   templateGrid: document.getElementById('template-grid'),
   studioForm: document.getElementById('studio-form'),
   formBannerTitle: document.getElementById('form-banner-title'),
@@ -367,6 +374,8 @@ export const el = {
   secCli: document.getElementById('sec-cli'),
   secApi: document.getElementById('sec-api'),
   fCommand: document.getElementById('f-command'),
+  btnBrowseCli: document.getElementById('btn-browse-cli'),
+  cliAssistBox: document.getElementById('cli-assist-box'),
   fExtraArgs: document.getElementById('f-extra-args'),
   fHookBox: document.getElementById('f-hook-box'),
   fInstallHooksWrap: document.getElementById('f-install-hooks-wrap'),
@@ -507,6 +516,7 @@ export function scopeKey(workspaceId = state.workspaceId, sessionId = state.sess
 
 export function viewParams(sessionId = state.sessionId, workspaceId = state.workspaceId) {
   const params = new URLSearchParams({ view: viewId, session: sessionId });
+  if (wslId !== null) params.set('wsl', wslId);
   if (workspaceId) params.set('workspace', workspaceId);
   if (state.epoch) params.set('epoch', String(state.epoch));
   return params;
@@ -521,6 +531,7 @@ export async function apiFetch(url, options = {}) {
   const headers = {
     'Content-Type': 'application/json',
     'X-Brainstorm-View': viewId,
+    ...(wslId !== null ? { 'X-Brainstorm-Wsl': wslId } : {}),
     ...(state.workspaceId ? { 'X-Brainstorm-Workspace': state.workspaceId } : {}),
     'X-Brainstorm-Session': state.sessionId,
     ...(state.epoch ? { 'X-Brainstorm-Epoch': String(state.epoch) } : {}),

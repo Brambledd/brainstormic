@@ -1,4 +1,5 @@
-const { app, BrowserWindow, dialog, session } = require('electron');
+const { app, BrowserWindow, dialog, session, ipcMain } = require('electron');
+const { pathToFileURL } = require('node:url');
 const { fork } = require('node:child_process');
 const { mkdirSync } = require('node:fs');
 const { join } = require('node:path');
@@ -7,11 +8,15 @@ let window;
 let backend;
 let closing = false;
 let exiting = false;
+let connecting = false;
+let linuxWindow;
+let linuxService;
 
 function finish(error) {
   if (exiting) return;
   exiting = true;
   if (backend?.connected) backend.disconnect();
+  linuxService?.stop();
   if (error) dialog.showErrorBox('Brainstormic 无法运行', error);
   app.exit(error ? 1 : 0);
 }
@@ -19,44 +24,132 @@ function finish(error) {
 function requestClose(event) {
   if (exiting) return;
   event.preventDefault();
+  if (linuxWindow) return linuxWindow.close();
+  if (connecting) return;
   if (closing) return;
   closing = true;
   if (backend?.connected) backend.send({ type: 'close' });
   else finish();
 }
 
-async function createWindow(url, token) {
-  const isolated = session.fromPartition('brainstormic-room');
+function createWindow(url, token, distro) {
+  const isolated = session.fromPartition(distro ? 'brainstormic-wsl-' + distro : 'brainstormic-room');
   isolated.setPermissionRequestHandler((_contents, _permission, respond) => respond(false));
   isolated.setPermissionCheckHandler(() => false);
   // Only the app's own top-level page can talk to this process's private server.
   isolated.webRequest.onBeforeSendHeaders((details, callback) => {
-    if (!details.url.startsWith(url + '/') || details.webContentsId !== window?.webContents.id ||
+    if (!details.url.startsWith(url + '/') || win.isDestroyed() || details.webContentsId !== win.webContents.id ||
         details.frame?.parent || details.resourceType === 'subFrame') {
       return callback({ cancel: true });
     }
     details.requestHeaders['X-Brainstormic-Desktop'] = token;
     callback({ requestHeaders: details.requestHeaders });
   });
-  window = new BrowserWindow({
+  const win = new BrowserWindow({
+    ...(distro && { parent: window, modal: true }),
     width: 1400, height: 920, minWidth: 760, minHeight: 560,
     title: 'Brainstormic', backgroundColor: '#fafaf9', show: false,
     webPreferences: {
       session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false,
+      preload: join(__dirname, 'preload.cjs'),
+      additionalArguments: distro ? ['--brainstormic-wsl=' + distro] : [],
       webviewTag: false, devTools: !app.isPackaged,
     },
   });
-  window.removeMenu();
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  window.webContents.on('will-navigate', event => event.preventDefault());
-  window.webContents.on('will-attach-webview', event => event.preventDefault());
-  window.on('close', requestClose);
-  window.once('ready-to-show', () => window.show());
-  await window.loadURL(url);
+  win.removeMenu();
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', event => event.preventDefault());
+  win.webContents.on('will-attach-webview', event => event.preventDefault());
+  if (distro) {
+    win.on('page-title-updated', event => event.preventDefault());
+    win.setTitle('Brainstormic · WSL · ' + distro);
+  } else {
+    win.on('close', requestClose);
+  }
+  return win;
+}
+
+function fromWindow(event, win) {
+  return win && !win.isDestroyed() && event.sender === win.webContents &&
+    event.senderFrame === win.webContents.mainFrame;
+}
+
+function checkWindowsIdle() {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      backend.off('message', receive);
+      reject(Error('无法确认 Windows 任务状态，请稍后重试。'));
+    }, 5000);
+    function receive(message) {
+      if (message.type !== 'wsl-check') return;
+      clearTimeout(timer);
+      backend.off('message', receive);
+      if (message.busy) reject(Error('请先等待 Windows 任务结束或停止任务，再连接 WSL。'));
+      else resolve();
+    }
+    backend.on('message', receive);
+    backend.send({ type: 'check-wsl' });
+  });
+}
+
+function bindEnvironments(entry, { listDistros, startWsl }) {
+  ipcMain.handle('list-wsl', async event => {
+    if (!fromWindow(event, window) || linuxWindow || closing) return { error: '当前无法列出发行版。' };
+    try {
+      return { names: await listDistros() };
+    } catch (error) {
+      return { error: error.message };
+    }
+  });
+  ipcMain.on('return-to-windows', event => {
+    if (fromWindow(event, linuxWindow)) linuxWindow.close();
+  });
+  ipcMain.handle('connect-wsl', async (event, name) => {
+    if (!fromWindow(event, window) || connecting || linuxWindow || closing) return { error: '当前无法切换环境。' };
+    connecting = true;
+    window.setEnabled(false);
+    let returning = false;
+    try {
+      await checkWindowsIdle();
+      linuxService = await startWsl(name, entry, () => {
+        returning = false;
+        void dialog.showMessageBox(linuxWindow, {
+          message: '请先停止讨论或等待 WSL 任务完成，再返回 Windows。', buttons: ['继续使用 WSL'],
+        });
+      }, code => {
+        linuxWindow?.destroy();
+        linuxWindow = linuxService = undefined;
+        if (exiting) return;
+        window.setEnabled(true);
+        window.focus();
+        if (!connecting && (!returning || code !== 0)) {
+          void dialog.showMessageBox(window, { message: 'WSL 连接中断，已返回 Windows。请检查发行版后重新连接。' });
+        }
+      });
+      const win = linuxWindow = createWindow(linuxService.url, linuxService.token, name);
+      win.on('close', event => {
+        event.preventDefault();
+        if (returning) return;
+        returning = true;
+        linuxService.close();
+      });
+      await win.loadURL(linuxService.url);
+      win.show();
+      return { ok: true };
+    } catch (error) {
+      linuxService?.stop();
+      if (!exiting) window.setEnabled(true);
+      return { error: error.message };
+    } finally {
+      connecting = false;
+    }
+  });
 }
 
 async function start() {
   const dir = join(app.isPackaged ? process.resourcesPath : join(__dirname, 'build'), 'backend');
+  const web = join(dir, 'dist', 'web');
+  bindEnvironments(join(web, 'wsl-worker.js'), await import(pathToFileURL(join(web, 'wsl.js')).href));
   const cwd = join(app.getPath('userData'), '讨论室');
   mkdirSync(cwd, { recursive: true });
   const env = { ...process.env };
@@ -79,7 +172,11 @@ async function start() {
   backend.on('message', async message => {
     if (message.type === 'ready') {
       clearTimeout(timeout);
-      if (!closing) createWindow(message.url, message.token).catch(error => finish(error.message));
+      if (!closing) {
+        window = createWindow(message.url, message.token);
+        window.once('ready-to-show', () => window.show());
+        window.loadURL(message.url).catch(error => finish(error.message));
+      }
     } else if (message.type === 'busy') {
       closing = false;
       await dialog.showMessageBox(window, {
@@ -95,6 +192,23 @@ async function start() {
       } catch {
         if (backend.connected) backend.send({ type: 'folder', id: message.id, failed: true });
       }
+    } else if (message.type === 'pick-cli' && !closing) {
+      try {
+        const filters = process.platform === 'win32'
+          ? [
+              { name: 'CLI 可执行文件', extensions: ['exe', 'cmd', 'bat', 'mjs', 'cjs', 'js'] },
+              { name: '所有文件', extensions: ['*'] },
+            ]
+          : undefined;
+        const result = await dialog.showOpenDialog(window, {
+          title: '选择本地 CLI 可执行文件',
+          properties: ['openFile'],
+          ...(filters ? { filters } : {}),
+        });
+        if (backend.connected) backend.send({ type: 'cli-file', id: message.id, path: result.filePaths[0] ?? null });
+      } catch {
+        if (backend.connected) backend.send({ type: 'cli-file', id: message.id, failed: true });
+      }
     }
   });
 }
@@ -103,8 +217,9 @@ if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.setAppUserModelId('com.brainstormic.desktop');
   app.on('second-instance', () => {
-    if (window?.isMinimized()) window.restore();
-    window?.focus();
+    const active = linuxWindow || window;
+    if (active?.isMinimized()) active.restore();
+    active?.focus();
   });
   app.on('before-quit', requestClose);
   app.whenReady().then(start).catch(error => finish(error.message));

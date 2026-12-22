@@ -1,4 +1,5 @@
 export * from './process.js';
+export * from './cli-discovery.js';
 export * from './claude.js';
 export * from './dsh.js';
 export * from './codex.js';

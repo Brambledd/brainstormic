@@ -17,6 +17,20 @@
 
 再次打开会回到已有窗口。关闭窗口会退出应用并停止本地服务，正在执行任务时请先停止讨论或等待操作完成。需要从其他设备访问时请单独使用 Web 入口。
 
+### 连接 WSL（Windows 桌面版和本机 Web 版，实验性）
+
+两端共用工作区界面、发行版检测和 Linux 服务。使用 Web 版时，请在 Windows 上启动服务并保留默认本机监听。远程监听（例如 `--host 0.0.0.0`）不开放 WSL。
+
+1. 在 PowerShell 运行 `wsl --list --verbose` 确认已有可用的[发行版](https://learn.microsoft.com/zh-cn/windows/wsl/basic-commands)。在发行版内安装 Linux 版 Node.js（源码启动 Web 推荐 24+，编译后的 Web 和桌面版需要 20+）、Git 和要用的模型 CLI，并完成登录。启动器需要能通过 `wslpath` 读取 Windows 上的应用目录。
+2. 进入「工作区 → 连接 WSL…」，选择信任的发行版。桌面版会打开子窗口，Web 版会在当前页面打开 Linux 讨论室。首次使用时通过「工作区 → 添加工作区」打开 Linux 项目，如 `/home/me/project`。没有图形选择器时可粘贴绝对路径。
+3. 在标题栏确认发行版。模型 CLI、文件读写、Git、工作树和验证命令都由该发行版内的服务处理。选择「工作区 → 返回 Windows」关闭此连接。切换前请先完成或停止正在运行的任务。
+
+每个本机 Web 服务同时连接一个发行版。刷新或关闭标签页会保留 Linux 服务和运行中的任务，再次选择该发行版即可回到讨论室。使用「返回 Windows」或退出 Windows 服务时，连接会结束。
+
+WSL 使用发行版默认用户，两端在同一发行版内共用 `~/.local/share/brainstormic-desktop` 下的配置和工作区列表。Windows 端的模型密钥和 CLI 路径不会自动复制。项目历史仍在项目的 `.brainstormic` 目录中，避免从多个环境同时写入同一目录。
+
+连接依赖 [WSL 本地端口转发](https://learn.microsoft.com/en-us/windows/wsl/networking)。如果找不到模型 CLI，可在发行版终端运行 `command -v codex`（按需替换命令名），把 Linux 绝对路径填入「智能体管理」。退出时只关闭本应用启动的服务，保留发行版中的其他进程。
+
 ### 从源码启动 Web 版
 
 1. 安装 [Node.js 24 或更高版本](https://nodejs.org/)。已有合适版本可跳过。
