@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>连接手机 · Brainstormic</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;padding:24px;background:#f5f6f5;color:#212426;font:15px/1.6 system-ui;display:grid;min-height:100dvh;place-items:center}
+  main{width:min(100%,430px);background:white;border:1px solid #dedfdf;padding:32px;border-radius:22px}
+  header{display:flex;justify-content:space-between;align-items:center;font-weight:600}
+  h1{font-size:26px;margin:20px 0 6px}
+  p{margin:0;color:#585f64}
+  small,output{color:#59635f;font-size:13px}
+  #qr{width:min(100%,275px);margin:auto}
+  svg{display:block;width:100%;shape-rendering:crispEdges}
+  output{display:block;text-align:center;margin:8px 0 16px}
+  button{cursor:pointer;background:#24282a;color:#fff;padding:12px;border:0;border-radius:10px;font:inherit;width:100%}
+  button+button{margin-top:8px;background:#f6f3f2;color:#943625}
+  footer{margin-top:20px;border-top:1px solid #eceeee;padding-top:14px}
+  footer p{margin-top:12px;font-size:13px}
+  a{color:#285066;text-underline-offset:3px}
+</style>
+<main>
+  <header>Brainstormic <small id="host"></small></header>
+  <h1>连接 Android 手机</h1>
+  <p>打开 Brainstormic，轻点「扫码连接电脑」。配对后，手机可以查看讨论并让智能体在这台电脑上执行任务。</p>
+  <div id="qr"></div>
+  <output id="status" aria-live="polite"></output>
+  <button id="pair">生成配对二维码</button>
+  <button id="revoke" hidden>撤销授权并作废二维码</button>
+  <footer><small>同一时间仅授权一台手机，新配对会替换旧设备。授权最长 12 小时。跨网请在两端使用 Tailscale，普通局域网 HTTP 为明文。请勿分享二维码。</small>
+    <p><a id="room" target="_blank" rel="noopener noreferrer">在电脑上打开讨论室</a>，使用终端中的一次性登录码。</p>
+  </footer>
+</main>
+<script type="module" src="/phone.js"></script>
+</html>

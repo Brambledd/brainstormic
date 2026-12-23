@@ -1,12 +1,5 @@
-import { spawn } from 'node:child_process';
 import type { AdapterHealth, AdapterInvokeRequest, AgentAdapter, AgentConfig, AgentEvent } from '../core/types.js';
-import {
-  createInactivityTimeout,
-  formatAdapterTimeoutError,
-  killProcessTree,
-  probeCliVersionAsync,
-  resolveSpawnPlan,
-} from './process.js';
+import { formatAdapterTimeoutError, probeCliVersionAsync, spawnTextCli } from './process.js';
 
 /**
  * Generic Custom Local CLI Adapter:
@@ -45,76 +38,33 @@ export class CustomCliAdapter implements AgentAdapter {
       a.replace(/\{prompt\}/g, req.prompt).replace(/\{model\}/g, req.agent.model ?? ''),
     );
 
-    const plan = resolveSpawnPlan(command, args);
-    const child = spawn(plan.command, plan.args, {
-      cwd: req.cwd,
-      detached: process.platform !== 'win32',
-      env: req.agent.env ? { ...process.env, ...req.agent.env } : process.env,
-      shell: plan.shell,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-
-    if (req.onSpawn) child.once('spawn', req.onSpawn);
-    let stderrBuf = '';
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      const s = typeof chunk === 'string' ? chunk : chunk.toString('utf-8');
-      if (stderrBuf.length < 8192) stderrBuf += s.slice(0, 8192 - stderrBuf.length);
-    });
-
-    if (!hasPromptArg && child.stdin) {
-      child.stdin.on('error', () => {});
-      child.stdin.write(req.prompt);
-      child.stdin.end();
-    } else {
-      child.stdin?.end();
-    }
-
-    const timeout = createInactivityTimeout(req.timeoutMs, req.signal, () => {
-      killProcessTree(child);
-    });
-
-    const onAbort = () => killProcessTree(child);
-    if (req.signal.aborted) killProcessTree(child);
-    else req.signal.addEventListener('abort', onAbort, { once: true });
-
-    const exitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
-      child.once('error', rejectExit);
-      child.once('close', (code) => resolveExit(code));
-    });
-
     let emitted = false;
-
-    try {
-      if (child.stdout) {
-        for await (const chunk of child.stdout) {
-          const text = typeof chunk === 'string' ? chunk : (chunk as Buffer).toString('utf-8');
-          if (text) {
-            timeout.reset();
-            emitted = true;
-            yield { type: 'text_delta', text };
-          }
+    for await (const raw of spawnTextCli({
+      command,
+      args,
+      cwd: req.cwd,
+      env: req.agent.env ? { ...process.env, ...req.agent.env } : undefined,
+      stdinText: hasPromptArg ? undefined : req.prompt,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+      onSpawn: req.onSpawn,
+    })) {
+      if (raw.kind === 'text') {
+        emitted = true;
+        yield { type: 'text_delta', text: raw.line };
+      } else if (raw.kind === 'exit') {
+        if (raw.timedOut) {
+          yield { type: 'error', message: formatAdapterTimeoutError(command, req.timeoutMs) };
+        } else if (!req.signal.aborted && raw.code !== 0 && !emitted) {
+          yield { type: 'error', message: raw.stderr || `${command} 异常退出 (code=${raw.code})` };
         }
-      }
-
-      const code = await exitPromise;
-      if (timeout.timedOut) {
-        yield { type: 'error', message: formatAdapterTimeoutError(command, req.timeoutMs) };
-      } else if (!req.signal.aborted && code !== 0 && !emitted) {
-        yield { type: 'error', message: stderrBuf.trim() || `${command} 异常退出 (code=${code})` };
-      }
-      yield {
-        type: 'done',
-        stderr: stderrBuf.trim() || undefined,
-        exitCode: code,
-        command,
-        args: rawArgs,
-      };
-    } finally {
-      timeout.dispose();
-      req.signal.removeEventListener('abort', onAbort);
-      if (child.exitCode === null && !child.killed) {
-        killProcessTree(child);
+        yield {
+          type: 'done',
+          stderr: raw.stderr || undefined,
+          exitCode: raw.code,
+          command,
+          args: rawArgs,
+        };
       }
     }
   }

@@ -23,6 +23,8 @@ node start.mjs
 
 浏览器会自动打开 [本地讨论室](http://127.0.0.1:3737)。使用期间保持终端开启，按 `Ctrl+C` 停止服务。下次启动时，在项目目录运行 `node start.mjs` 即可，Windows 也可以双击 `start.cmd`。
 
+**用 Android 手机连接电脑（预览）**　安装 [Android 客户端](android/README.md) 后，在电脑上用 `node start.mjs --phone` 启动 Web 版，点击「生成配对二维码」，在应用里扫码。跨网使用时，两端先接入同一 Tailscale 网络。普通局域网 HTTP 为明文，请仅在可信网络中使用。
+
 ## 基础用法
 
 桌面版和 Web 版操作相同。先在本机安装并登录至少一个 AI 命令行工具（CLI），例如 Claude Code、Codex 或 Gemini CLI。

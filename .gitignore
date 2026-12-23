@@ -2,6 +2,10 @@ node_modules/
 dist/
 desktop/build/
 desktop/release/
+/android/build/
+/android/release/
+/android/*.keystore
+/android/*.jks
 .brainstormic/
 .agents/
 .codex/

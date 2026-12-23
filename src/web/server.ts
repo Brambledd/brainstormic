@@ -32,6 +32,7 @@ import { createFolderPicker, pickCliExecutable } from './folder-picker.js';
 import { WorkspaceHub } from './workspace-hub.js';
 import { RequestError } from './workspace-runtime.js';
 import { WslSession, type WslLauncher } from './wsl-session.js';
+import { PhoneAccess, phoneHost } from './phone.js';
 
 export interface WebServerOptions {
   readonly config: BrainstormConfig;
@@ -39,6 +40,7 @@ export interface WebServerOptions {
   readonly configPath?: string;
   readonly workspaceConcurrencyExplicit?: boolean;
   readonly host?: string;
+  readonly phone?: boolean;
   readonly port?: number;
   readonly adapters?: ReadonlyMap<AdapterKind, AgentAdapter>;
   readonly store?: SessionStore;
@@ -71,6 +73,7 @@ export interface WebServerHandle {
   readonly server: Server;
   readonly url: string;
   readonly issueLoginCode?: () => string;
+  readonly pairingUrl?: string;
   readonly port: number;
   readonly host: string;
   readonly hasActiveWork: boolean;
@@ -261,7 +264,7 @@ const isWorkspaceConcurrency = (value: unknown): value is WorkspaceConcurrencyMo
   value === 'shared' || value === 'serial';
 
 export async function startWebServer(options: WebServerOptions): Promise<WebServerHandle> {
-  const host = options.host ?? '127.0.0.1';
+  const host = options.phone ? phoneHost(options.host) : options.host ?? '127.0.0.1';
   const port = options.port ?? 3737;
   const authority = isIP(host) === 6 ? '[' + host + ']' : host;
   const publicDir = resolvePublicDir();
@@ -270,6 +273,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     ? new WslSession(options.wslLauncher) : undefined;
   const cookieName = 'bs_' + randomBytes(10).toString('hex');
   const sessions = new Map<string, number>();
+  const phone = options.phone ? new PhoneAccess(sessions) : undefined;
   let loginCode: Buffer | undefined;
   const issueLoginCode = () => {
     loginCode = randomBytes(32);
@@ -323,18 +327,14 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       if (remote) {
         res.setHeader('X-Frame-Options', 'DENY');
         res.setHeader('Cache-Control', 'no-store');
-        if (method === 'POST' && pathname === '/api/login') {
-          const { code } = await readJsonBody(req);
-          if (
-            !loginCode ||
-            typeof code !== 'string' ||
-            !/^[0-9a-f]{64}$/.test(code) ||
-            !timingSafeEqual(Buffer.from(code, 'hex'), loginCode)
-          ) {
-            throw new RequestError(401, '登录码错误或已使用');
-          }
-          loginCode = undefined;
+        const pairing = phone && pathname === '/api/phone/login';
+        if (method === 'POST' && (pathname === '/api/login' || pairing)) {
+          const { code } = await readJsonBody(req, 4096);
           const key = randomBytes(32).toString('hex');
+          const valid = typeof code === 'string' && /^[0-9a-f]{64}$/.test(code) &&
+            (pairing ? phone.redeem(code, key) : loginCode && timingSafeEqual(Buffer.from(code, 'hex'), loginCode));
+          if (!valid) throw new RequestError(401, '登录码错误、过期或已使用');
+          if (!pairing) loginCode = undefined;
           for (const [k, expiry] of sessions) if (expiry <= Date.now()) sessions.delete(k);
           sessions.set(key, Date.now() + 12 * 3600_000);
           res.setHeader('Set-Cookie', cookieName + '=' + key + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200');
@@ -342,9 +342,11 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           return;
         }
         const cookie = req.headers.cookie?.split(/;\s*/).find((v) => v.startsWith(cookieName + '='));
-        const expiry = sessions.get(cookie?.slice(cookieName.length + 1) ?? '') ?? 0;
+        const sessionKey = cookie?.slice(cookieName.length + 1) ?? '';
+        const expiry = sessions.get(sessionKey) ?? 0;
         if (expiry <= Date.now()) {
-          if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+          if (method === 'GET' && (pathname === '/' || pathname === '/index.html') &&
+              !req.headers['user-agent']?.includes('BrainstormicAndroid/')) {
             res.setHeader('Content-Type', 'text/html; charset=utf-8');
             res.end(readFileSync(join(publicDir, 'login.html')));
             return;
@@ -352,6 +354,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           throw new RequestError(401, '请使用启动终端中的一次性登录码登录。');
         }
         if (pathname === '/api/events') {
+          phone?.track(sessionKey, res);
           const timer = setTimeout(() => res.end(), Math.max(0, expiry - Date.now()));
           res.on('close', () => clearTimeout(timer));
         }
@@ -1937,16 +1940,28 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
   const url = `http://${authority}:${actualPort}`;
+  let pairingUrl: string | undefined;
+  try {
+    pairingUrl = await phone?.listen(publicDir, authority + ':' + actualPort);
+  } catch (error) {
+    clearInterval(heartbeatTimer);
+    server.close();
+    server.closeAllConnections();
+    await hub.dispose();
+    throw error;
+  }
 
   return {
     server,
     url,
+    pairingUrl,
     ...(remote ? { issueLoginCode } : {}),
     port: actualPort,
     host,
     get hasActiveWork() { return hub.hasActiveWork; },
     async close() {
       clearInterval(heartbeatTimer);
+      phone?.close();
       wsl?.dispose();
       picker?.abort();
       await hub.dispose();

@@ -3,6 +3,7 @@ import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_pro
 import { accessSync, constants as fsConstants, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
 import type { CliProbeErrorCode } from '../core/types.js';
 
 export interface ResolvedSpawnPlan {
@@ -549,9 +550,10 @@ export function killProcessTree(child: ChildProcess): void {
   if (!pid || child.killed) return;
 
   if (process.platform === 'win32') {
+    if (child.exitCode !== null || child.signalCode !== null) return;
     const fallbackKill = () => {
       try {
-        if (!child.killed) child.kill();
+        if (!child.killed && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       } catch {
         // ignore
       }
@@ -560,6 +562,8 @@ export function killProcessTree(child: ChildProcess): void {
       const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
+        timeout: 1500,
+        killSignal: 'SIGKILL',
       });
       killer.once('error', fallbackKill);
       killer.once('exit', (code) => {
@@ -702,12 +706,23 @@ function versionError(path: string, err: unknown): Health {
   return { ok: false, path, error: msg.split(/\r?\n/)[0], errorCode: 'EXEC_FAILED' };
 }
 
-/**
- * Spawn a CLI child process and yield parsed NDJSON objects line-by-line.
- * Key lesson from Clowder AI: stderr is buffered ONLY for diagnostics and
- * never resets the inactivity timeout.
- */
-export async function* spawnNdjsonCli(options: NdjsonSpawnOptions): AsyncGenerator<RawStreamEvent> {
+// A detached helper can inherit the CLI's stdio. 'exit' proves the CLI is gone;
+// 'close' also waits for every copy of the pipe handles, possibly forever.
+const PIPE_DRAIN_MS = 500;
+
+export function spawnNdjsonCli(options: NdjsonSpawnOptions): AsyncGenerator<RawStreamEvent> {
+  return streamCli(options, 'ndjson');
+}
+
+export function spawnTextCli(options: NdjsonSpawnOptions): AsyncGenerator<RawStreamEvent> {
+  return streamCli(options, 'text');
+}
+
+async function* streamCli(options: NdjsonSpawnOptions, format: 'ndjson' | 'text'): AsyncGenerator<RawStreamEvent> {
+  if (options.signal?.aborted) {
+    yield { kind: 'exit', code: null, stderr: '', timedOut: false };
+    return;
+  }
   const plan = resolveSpawnPlan(options.command, options.args);
   const child = spawn(plan.command, plan.args, {
     cwd: options.cwd,
@@ -728,38 +743,56 @@ export async function* spawnNdjsonCli(options: NdjsonSpawnOptions): AsyncGenerat
     }
   });
 
-  if (options.stdinText !== undefined && child.stdin) {
-    child.stdin.on('error', () => {
-      // Ignore EPIPE if child exits early
-    });
-    child.stdin.write(options.stdinText);
-    child.stdin.end();
-  } else {
-    child.stdin?.end();
-  }
+  // Ending this stream flushes readline's final unterminated line and the UTF-8
+  // decoder. Destroying the underlying socket alone does neither reliably.
+  const output = new PassThrough();
+  child.stdout.on('error', err => output.destroy(err));
+  child.stdout.pipe(output);
+  child.stdin.on('error', () => {}); // EPIPE when a CLI exits without reading stdin.
+  child.stdin.end(options.stdinText);
 
-  const timeout = createInactivityTimeout(options.timeoutMs ?? 0, options.signal, () => {
-    killProcessTree(child);
-  });
-
-  const onAbort = () => {
-    killProcessTree(child);
+  const timeout = createInactivityTimeout(options.timeoutMs ?? 0, options.signal);
+  const stop = () => {
+    if (child.exitCode === null && child.signalCode === null) killProcessTree(child);
   };
-
-  if (options.signal?.aborted) {
-    killProcessTree(child);
-  } else {
-    options.signal?.addEventListener('abort', onAbort, { once: true });
-  }
-
-  const exitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
-    child.once('error', rejectExit);
-    child.once('close', (code) => resolveExit(code));
+  timeout.signal.addEventListener('abort', stop, { once: true });
+  let spawnError: Error | undefined;
+  let drainTimer: NodeJS.Timeout | undefined;
+  const exitPromise = new Promise<number | null>(resolveExit => {
+    child.once('error', err => {
+      spawnError = err;
+      // A failed spawn has no exit event. A failed kill is not proof of exit.
+      if (!child.pid) {
+        output.end();
+        resolveExit(null);
+      }
+    });
+    child.once('exit', code => {
+      timeout.dispose();
+      drainTimer = setTimeout(() => {
+        child.stdout.unpipe(output);
+        // Keep any bytes already read into Node while the consumer was paused.
+        if (!output.writableEnded) output.end(child.stdout.read() ?? undefined);
+        child.stdout.destroy();
+        child.stderr.destroy();
+        resolveExit(code);
+      }, PIPE_DRAIN_MS);
+    });
+    child.once('close', code => {
+      clearTimeout(drainTimer);
+      if (!output.writableEnded) output.end();
+      resolveExit(code);
+    });
   });
 
   try {
-    if (child.stdout) {
-      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    if (format === 'text') {
+      for await (const text of output.setEncoding('utf8')) {
+        timeout.reset();
+        yield { kind: 'text', line: text };
+      }
+    } else {
+      const rl = createInterface({ input: output, crlfDelay: Infinity });
       for await (const rawLine of rl) {
         const line = rawLine.trim();
         if (!line) continue;
@@ -773,12 +806,13 @@ export async function* spawnNdjsonCli(options: NdjsonSpawnOptions): AsyncGenerat
     }
 
     const code = await exitPromise;
+    if (spawnError) throw spawnError;
     yield { kind: 'exit', code, stderr: stderrBuf.trim(), timedOut: timeout.timedOut };
   } finally {
     timeout.dispose();
-    options.signal?.removeEventListener('abort', onAbort);
-    if (child.exitCode === null && !child.killed) {
-      killProcessTree(child);
-    }
+    timeout.signal.removeEventListener('abort', stop);
+    output.destroy();
+    if (!timeout.signal.aborted) stop();
+    await exitPromise;
   }
 }

@@ -25,6 +25,7 @@ interface CliArgs {
   hops?: number;
   port?: number;
   host?: string;
+  phone?: boolean;
   open?: boolean;
   detect?: boolean;
   hookAgent?: 'codex' | 'agy' | 'all';
@@ -74,6 +75,8 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       }
     } else if (arg === '--host' && argv[i + 1]) {
       result.host = argv[++i];
+    } else if (arg === '--phone') {
+      result.phone = true;
     } else if (arg === '--agent' && argv[i + 1]) {
       const a = argv[++i];
       if (a === 'codex' || a === 'agy' || a === 'all') {
@@ -115,6 +118,7 @@ ${ansi.bold('选项：')}
   -c, --config <path>                     指定配置文件路径
   -p, --port <n>                          Web 服务端口（默认 3737，0 为系统分配）
   --host <addr>                           Web 服务监听地址（默认 127.0.0.1）
+  --phone                                 启用 Android 配对，优先使用 Tailscale 或指定私网地址
   --open / --no-open                      本机 Web 服务启动后打开 / 不打开浏览器
   --detect                                无配置时仅启用 PATH 中找到的内置 CLI（Web）
   --permission <read-only|edit|full>      执行权限档位：只读 / 改文件 / 全自动含命令（默认 read-only）
@@ -291,7 +295,6 @@ async function main(): Promise<void> {
 
   if (cli.subcommand === 'web') {
     const port = cli.port ?? 3737;
-    const host = cli.host ?? '127.0.0.1';
     if (cli.detect && !sourcePath && !cli.configPath) {
       detectLocalAgents(config);
     }
@@ -299,7 +302,8 @@ async function main(): Promise<void> {
       config,
       cwd: cli.cwd,
       configPath: sourcePath ?? cli.configPath,
-      host,
+      host: cli.host,
+      phone: cli.phone,
       port,
       adapters,
       store,
@@ -322,6 +326,10 @@ ${ansi.bold(ansi.cyan('╰──────────────────
 `);
 
     if (cli.open && !handle.issueLoginCode) openBrowser(handle.url);
+    if (handle.pairingUrl) {
+      console.log('手机配对与撤销（仅限本机）：' + handle.pairingUrl);
+      if (cli.open) openBrowser(handle.pairingUrl);
+    }
     if (handle.issueLoginCode) {
       const issue = handle.issueLoginCode;
       const printCode = () => console.log('一次性登录码（仅交给可信用户）：' + issue());
