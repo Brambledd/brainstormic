@@ -2983,7 +2983,9 @@ export class BrainstormRoom {
             } else if (event.type === 'text_delta') {
               if (ttftMs === undefined) ttftMs = Math.max(0, Date.now() - attemptStartedAt);
               accumulated += event.text;
-              const body = requestNotes ? visibleReply(accumulated, activeEntry.text.length) : accumulated;
+              // Always hide `<commit-notes>` during streaming — even when `requestNotes` is false
+              // (e.g. skipped checkpoint or resumed native thread remembering prior instructions).
+              const body = visibleReply(accumulated, activeEntry.text.length);
               const withoutRecall = acceptRecallRequest ? visibleRecallReply(body) : body;
               const visible =
                 scenario === 'goal-lead' || scenario === 'goal-worker' || opts.allowGoalProposal
@@ -3098,7 +3100,9 @@ export class BrainstormRoom {
       }
       const durationMs = Date.now() - startedAt;
       const rawReply = (accumulated || finalOverride || '').trim();
-      const { content: body, notes } = requestNotes ? parseNotes(rawReply) : { content: rawReply, notes: [] };
+      const parsedNotes = parseNotes(rawReply);
+      const body = parsedNotes.content;
+      const notes = requestNotes ? parsedNotes.notes : [];
       const { content: recalledContent, requested } = acceptRecallRequest && nextCoverage
         ? parseRecallReply(body, nextCoverage)
         : { content: body, requested: autoRecall && !ordinary ? runtimeState.coverage?.requested ?? [] : [] };

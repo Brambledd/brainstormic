@@ -997,6 +997,7 @@ export class WorkspaceRuntime {
       readonly workspacesEnabled: boolean;
       readonly registryRevision: number;
       readonly workspaces: readonly unknown[];
+      readonly phoneLink?: unknown;
     },
   ) {
     const messages = room.getMessages();
@@ -1079,6 +1080,7 @@ export class WorkspaceRuntime {
       epoch: extra.epoch,
       registryRevision: extra.registryRevision,
       workspaces: extra.workspaces,
+      phoneLink: extra.phoneLink ?? null,
       sessionId: room.sessionId,
       sessionTitle: room.getTitle(),
       forkedFrom: room.forkedFrom,

@@ -1,7 +1,7 @@
 import { el, getRoomAgents, scopeKey, state, toast } from './state.js';
-import { prepareDirectedQuote, quoteInRoom, setComposerMode, setComposerQuote } from './composer.js';
+import { appendPinnedBrief, prepareDirectedQuote, quoteInRoom, setComposerMode, setComposerQuote } from './composer.js';
 import { availableRooms, mailTargets, openMail } from './room-mail.js';
-import { editEntry } from './memory.js';
+import { editEntry, quickSaveMemory } from './memory.js';
 
 const picker = document.getElementById('pass-picker');
 const filter = picker.querySelector('input');
@@ -31,9 +31,40 @@ function roomDestinations(quote) {
   return rooms;
 }
 
+function canSaveAsMemory(source) {
+  const msg = source?.msg;
+  if (!msg || state.strictBlind || state.removedWorkspace || !state.executionAvailable || state.workspaceAvailability !== 'ready') {
+    return false;
+  }
+  if (!['user', 'agent'].includes(msg.role)) return false;
+  if (msg.meta?.status || msg.meta?.quote?.origin || msg.meta?.compactionOutput || msg.phase === 'roundtable:aside') {
+    return false;
+  }
+  return Boolean((source.selected || msg.content || '').trim());
+}
+
+function canPinToBrief(source) {
+  if (state.strictBlind || state.removedWorkspace || !state.executionAvailable || state.workspaceAvailability !== 'ready') {
+    return false;
+  }
+  return Boolean((source?.selected || source?.msg?.content || '').trim());
+}
+
+function bucketDestinations(source) {
+  const buckets = [];
+  if (canPinToBrief(source)) {
+    buckets.push({ key: 'bucket:brief', label: '钉入背景', bucket: 'brief' });
+  }
+  if (canSaveAsMemory(source)) {
+    buckets.push({ key: 'bucket:memory', label: '收进记忆', bucket: 'memory' });
+  }
+  return buckets;
+}
+
 function destinations(source) {
   const rooms = roomDestinations(source.quote);
-  if (!source.quote || source.msg.role === 'user') return rooms;
+  const buckets = bucketDestinations(source);
+  if (!source.quote || source.msg.role === 'user') return rooms.concat(buckets);
   const items = [{ label: '引用到输入框', key: 'quote' }];
   const memory = document.getElementById('memory-textarea');
   if (memory.getClientRects().length && !memory.disabled && !memory.readOnly) {
@@ -46,7 +77,7 @@ function destinations(source) {
     items.push({ label: (turn ? '本轮递纸条 · ' : '定向追问 · ') + agent.name + ' · @' + agent.id,
       key: 'agent:' + agent.id, agent, turnId: turn?.turnId });
   }
-  return items.concat(rooms);
+  return items.concat(rooms, buckets);
 }
 
 function deliver(source, item) {
@@ -54,6 +85,14 @@ function deliver(source, item) {
   const current = destinations(source).find(i => i.key === item.key);
   if (!current || current.turnId !== item.turnId) return toast('接收对象已变化，请重新选择');
   const { msg, selected, quote } = source;
+  if (item.bucket === 'brief') {
+    void appendPinnedBrief(selected || msg.content);
+    return;
+  }
+  if (item.bucket === 'memory') {
+    void quickSaveMemory(msg, selected);
+    return;
+  }
   if (item.room) {
     if (quote && !item.mail) return quoteInRoom(quote, item.workspaceId, item.room.id);
     return openMail({ to: item.room.id, original: msg, text: selected || msg.content });
@@ -72,7 +111,7 @@ function deliver(source, item) {
 function renderPicker() {
   list.replaceChildren();
   const source = picking;
-  const items = destinations(source);
+  const items = destinations(source).filter(i => !i.bucket);
   if (source.quote) {
     for (const item of items.filter(i => i.room && i.workspaceId === state.workspaceId)) {
       items.push({ ...item, mail: true, label: '信箱转发 · ' + item.room.label });
@@ -88,16 +127,31 @@ function renderPicker() {
     };
     list.append(button);
   }
-  if (source.quote && !state.strictBlind && !source.msg.meta?.quote?.origin &&
-      !source.msg.meta?.compactionOutput && source.msg.phase !== 'roundtable:aside' &&
-      '收藏为记忆'.includes(filter.value.trim())) {
-    const save = document.createElement('button');
-    save.textContent = '收藏为记忆';
-    save.onclick = () => {
+  const q = filter.value.trim();
+  if (canPinToBrief(source) && '钉入当前讨论背景'.includes(q)) {
+    const pin = document.createElement('button');
+    pin.textContent = '钉入当前讨论背景';
+    pin.onclick = () => {
+      picker.close();
+      if (source.valid()) void appendPinnedBrief(source.selected || source.msg.content);
+    };
+    list.append(pin);
+  }
+  if (canSaveAsMemory(source) && '收进项目记忆收藏为记忆'.includes(q)) {
+    const quick = document.createElement('button');
+    quick.textContent = '收进项目记忆（直接保存）';
+    quick.onclick = () => {
+      picker.close();
+      if (source.valid()) void quickSaveMemory(source.msg, source.selected);
+    };
+    list.append(quick);
+    const detailed = document.createElement('button');
+    detailed.textContent = '收藏为记忆（编辑详情…）';
+    detailed.onclick = () => {
       picker.close();
       if (source.valid()) editEntry('create', undefined, source.msg, source.selected);
     };
-    list.append(save);
+    list.append(detailed);
   }
   if (!list.children.length) list.textContent = '没有可用的接收对象';
 }
@@ -107,11 +161,12 @@ picker.onclose = () => { picking = null; };
 
 function finish() {
   if (!drag) return;
-  const { handle, pointer, ghost, rail } = drag;
+  const { handle, pointer, ghost, rail, buckets } = drag;
   drag = null;
   if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
   ghost?.remove();
   rail?.remove();
+  buckets?.remove();
   document.querySelectorAll('.pass-ready,.pass-over').forEach(n => n.classList.remove('pass-ready', 'pass-over'));
   document.body.classList.remove('passing');
 }
@@ -123,10 +178,11 @@ export function cancelPass() {
   if (conflict.open) conflict.close('cancel');
 }
 
-const selector = '.node-pill[data-agent-id],[data-pass-agent],[data-pass-room],#msg-input,#memory-textarea';
+const selector = '.node-pill[data-agent-id],[data-pass-agent],[data-pass-room],[data-pass-bucket],#msg-input,#memory-textarea';
 function match(node) {
   if (!node) return;
-  const key = node.dataset.passRoom ? 'room:' + scopeKey(node.dataset.passWorkspace, node.dataset.passRoom) :
+  const key = node.dataset.passBucket ? 'bucket:' + node.dataset.passBucket :
+    node.dataset.passRoom ? 'room:' + scopeKey(node.dataset.passWorkspace, node.dataset.passRoom) :
     node.id === 'msg-input' ? 'quote' : node.id === 'memory-textarea' ? 'memory' :
     'agent:' + (node.dataset.passAgent || node.dataset.agentId);
   const item = drag.items.get(key);
@@ -157,6 +213,35 @@ function start() {
     }
     document.body.append(rail);
     drag.rail = rail;
+  }
+  const hasBrief = items.has('bucket:brief');
+  const hasMemory = items.has('bucket:memory');
+  if (hasBrief || hasMemory) {
+    const buckets = document.createElement('div');
+    buckets.className = 'pass-buckets';
+    buckets.setAttribute('aria-label', '拖入右侧收纳桶');
+    if (hasBrief) {
+      const briefBucket = document.createElement('div');
+      briefBucket.className = 'pass-bucket pass-bucket-brief';
+      briefBucket.dataset.passBucket = 'brief';
+      briefBucket.innerHTML =
+        '<span class="pass-bucket-icon" aria-hidden="true"><svg class="icon"><use href="#i-pin"/></svg></span>' +
+        '<span class="pass-bucket-title">背景</span>' +
+        '<span class="pass-bucket-sub">拖入钉为本室背景</span>';
+      buckets.append(briefBucket);
+    }
+    if (hasMemory) {
+      const memBucket = document.createElement('div');
+      memBucket.className = 'pass-bucket pass-bucket-memory';
+      memBucket.dataset.passBucket = 'memory';
+      memBucket.innerHTML =
+        '<span class="pass-bucket-icon" aria-hidden="true"><svg class="icon"><use href="#i-doc"/></svg></span>' +
+        '<span class="pass-bucket-title">记忆</span>' +
+        '<span class="pass-bucket-sub">拖入直接存为记忆</span>';
+      buckets.append(memBucket);
+    }
+    document.body.append(buckets);
+    drag.buckets = buckets;
   }
   for (const node of document.querySelectorAll(selector)) {
     if (match(node)) node.classList.add('pass-ready');

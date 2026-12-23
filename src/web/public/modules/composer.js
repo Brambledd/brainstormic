@@ -4,6 +4,7 @@ import { crossRoomQuote, openMail, mailTargets } from './room-mail.js';
 import {
   apiFetch,
   COMMAND_ITEMS,
+  copyToClipboard,
   EFFORT_LABELS,
   effortOptions,
   renderCodexSpeed,
@@ -27,6 +28,7 @@ let hooks = {
   openNodeStudio: () => {},
   openRolePresets: () => {},
   openGitPanel: () => {},
+  openInspectorTab: () => {},
   renderContextRibbon: () => {},
   setTokenPopoverOpen: () => {},
   closeNodeStudio: () => {},
@@ -233,6 +235,7 @@ export function closeAllPopovers(restoreFocus = false) {
   el.permPopover.classList.add('hidden');
   el.verifyPopover?.classList.add('hidden');
   el.effortPopover?.classList.add('hidden');
+  el.healthPopover?.classList.add('hidden');
   el.briefPopover.classList.add('hidden');
   if (restoreFocus && prev === 'members') {
     el.btnOpenStudio?.focus();
@@ -240,6 +243,10 @@ export function closeAllPopovers(restoreFocus = false) {
   if (restoreFocus && prev === 'effort') {
     const id = el.effortPopover.dataset.agentId;
     el.nodePills.querySelector(`[data-agent-id="${CSS.escape(id)}"] .pill-effort`)?.focus({ preventScroll: true });
+  }
+  if (restoreFocus && prev === 'health') {
+    const id = el.healthPopover.dataset.agentId;
+    el.nodePills.querySelector(`[data-agent-id="${CSS.escape(id)}"] .pill-issue`)?.focus({ preventScroll: true });
   }
 }
 
@@ -509,6 +516,89 @@ export function openEffortPopover(agent) {
   el.effortPopover.querySelector('button:enabled')?.focus({ preventScroll: true });
 }
 
+export function openHealthPopover(agent, issue, callbacks = {}) {
+  if (!el.healthPopover || !issue) return;
+  closeAllPopovers();
+  state.activePopover = 'health';
+  el.healthPopover.dataset.agentId = agent.id;
+  el.healthPopover.innerHTML = '';
+
+  const head = document.createElement('div');
+  head.className = 'pop-head';
+  head.textContent = `${agent.name} · ${issue.severity === 'error' ? 'CLI 连接异常' : '步间能力待完善'}`;
+  el.healthPopover.appendChild(head);
+
+  const msg = document.createElement('div');
+  msg.className = 'health-pop-msg';
+  msg.textContent = issue.message;
+  el.healthPopover.appendChild(msg);
+
+  const actions = document.createElement('div');
+  actions.className = 'health-pop-actions';
+
+  const addBtn = (label, primary, handler) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = primary ? 'top-btn top-btn-accent' : 'top-btn';
+    btn.textContent = label;
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await handler();
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    actions.appendChild(btn);
+  };
+
+  if (issue.kind === 'cli-error') {
+    addBtn('配置路径 / 浏览 CLI', true, () => {
+      closeAllPopovers();
+      void hooks.openNodeStudio(agent.id);
+    });
+    addBtn('重新检测', false, async () => {
+      closeAllPopovers();
+      await callbacks.onRunDoctor?.();
+    });
+  } else if (issue.kind === 'hook-install') {
+    addBtn('一键配置 Hook', true, async () => {
+      await callbacks.onInstallHook?.();
+      closeAllPopovers();
+    });
+    addBtn('打开智能体配置', false, () => {
+      closeAllPopovers();
+      void hooks.openNodeStudio(agent.id);
+    });
+  } else if (issue.kind === 'codex-trust') {
+    addBtn('复制授权命令', true, async () => {
+      await copyToClipboard(
+        'codex exec --trust --skip-git-repo-check "ok"',
+        '已复制授权命令，请在当前工作区终端运行一次后点「重新检测」',
+      );
+    });
+    addBtn('重新检测', false, async () => {
+      closeAllPopovers();
+      await callbacks.onRunDoctor?.();
+    });
+  } else if (issue.kind === 'agy-enable') {
+    addBtn('复制启用命令', true, async () => {
+      await copyToClipboard(
+        'agy plugin enable brainstormic-inbox',
+        '已复制启用命令，请在终端运行后点「重新检测」',
+      );
+    });
+    addBtn('重新检测', false, async () => {
+      closeAllPopovers();
+      await callbacks.onRunDoctor?.();
+    });
+  }
+
+  el.healthPopover.appendChild(actions);
+  el.healthPopover.classList.remove('hidden');
+  el.healthPopover.querySelector('button:enabled')?.focus({ preventScroll: true });
+}
+
 async function applyMentionChoice(item) {
   if (item.id === '__edit_members__' || item.id === '__connect__') {
     if (state.mentionRange && !state.mentionRange.query) {
@@ -739,12 +829,258 @@ function openVerifyPopover() {
 
 const briefDrafts = new Map();
 
-function openBriefPopover() {
+function computeContextTrayMetrics() {
+  const latest = (state.messages || []).findLast(m => m.role === 'agent' && m.meta?.diagnostics?.promptSummary);
+  const summary = latest?.meta?.diagnostics?.promptSummary || null;
+  const sample = summary?.windowSample || null;
+  const ratio = sample && sample.windowTokens > 0 ? sample.usedTokens / sample.windowTokens : 0;
+  const dropped = summary?.droppedMessages || 0;
+  const roomAgents = getRoomAgents();
+  const boundThreads = roomAgents
+    .map(agent => {
+      const info = state.nativeSessions?.[agent.id];
+      if (!info?.bound) return null;
+      return {
+        agent,
+        tokens: info.cumulativeTokens || 0,
+        heavy: (info.cumulativeTokens || 0) >= 500_000,
+      };
+    })
+    .filter(Boolean);
+  const hasHeavyThread = boundThreads.some(t => t.heavy);
+  const needsAttention = ratio >= 0.78 || dropped >= 8 || hasHeavyThread;
+  return { latest, summary, sample, ratio, dropped, boundThreads, hasHeavyThread, needsAttention };
+}
+
+export function renderContextTray() {
+  const metrics = computeContextTrayMetrics();
+  const labelEl = document.getElementById('brief-trigger-label');
+  const dotEl = document.getElementById('brief-trigger-dot');
+  if (labelEl) {
+    if (metrics.ratio >= 0.78) {
+      labelEl.textContent = `视野 · ${Math.round(metrics.ratio * 100)}%`;
+    } else if (metrics.dropped >= 8 || metrics.hasHeavyThread) {
+      labelEl.textContent = '视野 · 偏重';
+    } else if (state.pinnedBrief) {
+      labelEl.textContent = '视野 · 背景';
+    } else {
+      labelEl.textContent = '视野';
+    }
+  }
+  if (dotEl) {
+    dotEl.classList.toggle('hidden', !metrics.needsAttention);
+  }
+  if (state.activePopover === 'brief') {
+    renderContextTraySections(metrics);
+  }
+}
+
+function renderContextTraySections(metrics = computeContextTrayMetrics()) {
+  const memSec = document.getElementById('tray-memory-sec');
+  const winSec = document.getElementById('tray-window-sec');
+  const thrSec = document.getElementById('tray-threads-sec');
+  if (!memSec || !winSec || !thrSec) return;
+
+  // Section 2: Project Memory & Handwritten Rules
+  const pm = state.projectMemory || { content: '', enabled: true };
+  const memEnabled = pm.enabled !== false;
+  const scopeText = state.executionRootId === 'primary' ? '主目录共享' : '仅当前工作树';
+  const hasRules = Boolean((pm.content || '').trim());
+  memSec.innerHTML = '';
+  const memHead = document.createElement('div');
+  memHead.className = 'tray-sec-head';
+  const memTitle = document.createElement('span');
+  memTitle.className = 'tray-sec-title';
+  memTitle.textContent = '2. 项目记忆与手写规范';
+  const memActions = document.createElement('div');
+  memActions.className = 'tray-sec-actions';
+  const memToggle = document.createElement('button');
+  memToggle.type = 'button';
+  memToggle.className = `tray-pill-btn ${memEnabled ? 'is-on' : ''}`;
+  memToggle.disabled = state.strictBlind;
+  memToggle.textContent = memEnabled ? '已开启' : '已关闭';
+  memToggle.addEventListener('click', async () => {
+    memToggle.disabled = true;
+    try {
+      await apiFetch('/api/memory/toggle', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: !memEnabled }),
+      });
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      memToggle.disabled = false;
+    }
+  });
+  const memManage = document.createElement('button');
+  memManage.type = 'button';
+  memManage.className = 'mini-link';
+  memManage.textContent = '管理记忆 →';
+  memManage.addEventListener('click', () => {
+    closeAllPopovers();
+    hooks.openInspectorTab('panel-memory');
+  });
+  memActions.append(memToggle, memManage);
+  memHead.append(memTitle, memActions);
+  const memMeta = document.createElement('div');
+  memMeta.className = 'tray-meta';
+  memMeta.textContent = `${scopeText} · ${hasRules ? '已加载手写规范' : '无手写规范'}${state.strictBlind ? ' · 严格盲发期暂停' : ''}`;
+  memSec.append(memHead, memMeta);
+
+  // Section 3: Session Context Window & Compact
+  winSec.innerHTML = '';
+  const winHead = document.createElement('div');
+  winHead.className = 'tray-sec-head';
+  const winTitle = document.createElement('span');
+  winTitle.className = 'tray-sec-title';
+  winTitle.textContent = '3. 会话历史窗口';
+  const btnCompact = document.createElement('button');
+  btnCompact.type = 'button';
+  btnCompact.className = 'tray-pill-btn';
+  btnCompact.textContent = '压缩全室历史';
+  btnCompact.disabled = state.isBusy || !(state.messages || []).length || state.strictBlind;
+  btnCompact.addEventListener('click', async () => {
+    btnCompact.disabled = true;
+    closeAllPopovers();
+    try {
+      await apiFetch('/api/compact', { method: 'POST', body: '{}' });
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  winHead.append(winTitle, btnCompact);
+  const winMeta = document.createElement('div');
+  winMeta.className = `tray-meta ${metrics.ratio >= 0.78 || metrics.dropped >= 8 ? 'is-warn' : ''}`;
+  const parts = [];
+  if (metrics.sample && metrics.sample.windowTokens > 0) {
+    parts.push(`窗口占用 ${Math.round(metrics.ratio * 100)}%（${formatTokenCount(metrics.sample.usedTokens)} / ${formatTokenCount(metrics.sample.windowTokens)}）`);
+  }
+  if (metrics.dropped > 0) {
+    parts.push(`上轮省略 ${metrics.dropped} 条`);
+  }
+  if (state.compaction?.upToSeq) {
+    parts.push(`已压缩至 #${state.compaction.upToSeq}`);
+  }
+  winMeta.textContent = parts.length ? parts.join(' · ') : `当前共 ${(state.messages || []).length} 条消息，上下文轻盈`;
+  winSec.append(winHead, winMeta);
+
+  // Section 4: Member Native Threads
+  thrSec.innerHTML = '';
+  const thrHead = document.createElement('div');
+  thrHead.className = 'tray-sec-head';
+  const thrTitle = document.createElement('span');
+  thrTitle.className = 'tray-sec-title';
+  thrTitle.textContent = '4. 成员原生线程';
+  thrHead.append(thrTitle);
+  thrSec.append(thrHead);
+
+  if (!metrics.boundThreads.length) {
+    const empty = document.createElement('div');
+    empty.className = 'tray-meta';
+    empty.textContent = '当前成员均为新线程，无需单独重置。';
+    thrSec.append(empty);
+  } else {
+    const list = document.createElement('div');
+    list.className = 'tray-thread-list';
+    for (const item of metrics.boundThreads) {
+      const visual = resolveAgentVisual(item.agent.id);
+      const row = document.createElement('div');
+      row.className = 'tray-thread-row';
+      const left = document.createElement('span');
+      left.className = 'tray-thread-name';
+      const dot = document.createElement('span');
+      dot.className = 'led';
+      dot.style.background = visual.color;
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = visual.name;
+      const tokSpan = document.createElement('span');
+      tokSpan.className = `tray-thread-tok ${item.heavy ? 'is-warn' : ''}`;
+      tokSpan.textContent = item.tokens > 0 ? `累计 ${formatTokenCount(item.tokens)}` : '已续聊';
+      left.append(dot, nameSpan, tokSpan);
+
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'mini-link';
+      resetBtn.textContent = '重开线程';
+      resetBtn.disabled = state.activeTurns.has(item.agent.id);
+      resetBtn.addEventListener('click', async () => {
+        resetBtn.disabled = true;
+        try {
+          await resetAgentNativeContext(item.agent.id, visual.name);
+          renderContextTray();
+        } catch (err) {
+          resetBtn.disabled = false;
+          toast(err.message, 'error');
+        }
+      });
+      row.append(left, resetBtn);
+      list.append(row);
+    }
+    thrSec.append(list);
+  }
+}
+
+export function openBriefPopover() {
   closeAllPopovers();
   state.activePopover = 'brief';
   el.briefInput.value = briefDrafts.get(scopeKey()) ?? state.pinnedBrief ?? '';
+  renderContextTraySections();
   el.briefPopover.classList.remove('hidden');
   requestAnimationFrame(() => el.briefInput.focus());
+}
+
+export async function appendPinnedBrief(rawText) {
+  if (state.strictBlind) return toast('严格盲发期间暂不可修改讨论背景', 'error');
+  const key = scopeKey();
+  if (!key) return;
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return;
+  const snippet = trimmed.length > 1600 ? trimmed.slice(0, 1599) + '…' : trimmed;
+  const previous = state.pinnedBrief || '';
+  if (previous.includes(snippet)) {
+    toast('讨论背景中已包含相同内容', 'info', {
+      actions: [{ label: '编辑背景', onClick: () => openBriefPopover() }],
+    });
+    return;
+  }
+  const next = previous.trim() ? previous.trim() + '\n\n' + snippet : snippet;
+  try {
+    await apiFetch('/api/config', {
+      method: 'PATCH',
+      body: JSON.stringify({ pinnedBrief: next }),
+    });
+    if (scopeKey() !== key) return;
+    briefDrafts.delete(key);
+    state.pinnedBrief = next;
+    el.briefStripText.textContent = next;
+    el.briefStrip.classList.toggle('hidden', !next || state.composerMode !== 'free');
+    toast('已钉入本讨论室背景', 'info', {
+      actions: [
+        { label: '编辑', onClick: () => { if (scopeKey() === key) openBriefPopover(); } },
+        {
+          label: '撤销',
+          onClick: async () => {
+            if (scopeKey() !== key) return;
+            try {
+              await apiFetch('/api/config', {
+                method: 'PATCH',
+                body: JSON.stringify({ pinnedBrief: previous }),
+              });
+              if (scopeKey() !== key) return;
+              state.pinnedBrief = previous;
+              el.briefStripText.textContent = previous;
+              el.briefStrip.classList.toggle('hidden', !previous || state.composerMode !== 'free');
+              toast('已撤销刚钉入的背景');
+            } catch (err) {
+              toast(err.message, 'error');
+            }
+          },
+        },
+      ],
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
 }
 
 export function setComposerMode(mode, focus = true) {

@@ -37,6 +37,26 @@ function pickCliFile(signal) {
   return pickDialog('pick-cli', 'cli-file', 'CLI file picker unavailable', signal);
 }
 
+function revealFile(filePath) {
+  return new Promise((accept, reject) => {
+    const id = randomUUID();
+    const timer = setTimeout(() => {
+      process.off('message', onReply);
+      reject(new Error('无法在目录中打开文件'));
+    }, 10_000);
+    const onReply = message => {
+      if (message.type === 'revealed' && message.id === id) {
+        clearTimeout(timer);
+        process.off('message', onReply);
+        if (message.failed) reject(new Error('无法在目录中打开文件'));
+        else accept();
+      }
+    };
+    process.on('message', onReply);
+    process.send({ type: 'reveal-file', id, path: filePath });
+  });
+}
+
 async function close() {
   if (closing) return;
   closing = true;
@@ -59,7 +79,7 @@ const { config, sourcePath, hasExplicitWorkspaceConcurrency } = loadConfig(cwd, 
 if (!sourcePath) detectLocalAgents(config);
 server = await startWebServer({
   cwd, config, configPath, desktopToken,
-  pickFolder, pickCliFile,
+  pickFolder, pickCliFile, revealFile,
   host: '127.0.0.1', port: 0,
   workspaceConcurrencyExplicit: hasExplicitWorkspaceConcurrency,
   workspaceRegistryDir: resolve(cwd, '..', 'workspaces'),

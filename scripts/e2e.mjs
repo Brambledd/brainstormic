@@ -160,7 +160,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await page.locator('#btn-toggle-right').click();
     await page.locator('#panel-rules').waitFor();
     assert.equal(await page.locator('#panel-rules #cfg-auto-start-goals').count(), 1);
-    assert.equal(await page.locator('#inspector-rail [role=tab]').count(), 0);
+    assert.equal(await page.locator('#inspector-tabs [role=tab]').count(), 4);
     await page.locator('[aria-controls="panel-memory"]').press('Enter');
     await page.locator('#btn-edit-memory').click();
     await page.locator('#memory-textarea').fill('未保存的约定');
@@ -914,7 +914,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     await recipient.locator('.msg-card.role-agent').first().waitFor();
     const to = await currentRoom(recipient);
     await page.locator('#timeline .role-user .pass-handle').first().click();
-    assert.equal(await page.locator('#pass-picker .pass-list button').filter({ hasNotText: /^(收藏为记忆$|(引用到|信箱转发) · )/ }).count(), 0);
+    assert.equal(await page.locator('#pass-picker .pass-list button').filter({ hasNotText: /^(钉入当前讨论背景$|收进项目记忆（直接保存）$|收藏为记忆（编辑详情…）$|(引用到|信箱转发) · )/ }).count(), 0);
     await page.locator('#pass-picker input').fill(to.slice(-6));
     await page.locator('#pass-picker .pass-list button').filter({ hasText: /^引用到 · / }).first().waitFor();
     await page.locator('#pass-picker .pass-list button').filter({ hasText: /^信箱转发/ }).first().click();

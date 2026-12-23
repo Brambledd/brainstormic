@@ -12,6 +12,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -20,15 +22,20 @@ import android.widget.*;
 import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     private static final int SCAN = 1, IMAGE = 2;
     private static final int INK = 0xff24272b, MUTED = 0xff61696e;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private FrameLayout root;
     private SharedPreferences prefs;
     private WebView room;
+    private RoomScreen nativeRoom;
     private int generation;
+    private LinearLayout tailnetCard;
+    private Runnable tailnetPoll;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -46,6 +53,12 @@ public final class MainActivity extends Activity {
             });
         }
         setContentView(root);
+        if (TailnetBridge.isAvailable() && TailnetBridge.hasSavedState(this)) {
+            worker.execute(() -> {
+                TailnetBridge.start(this);
+                runOnUiThread(this::refreshTailnetCard);
+            });
+        }
         home("");
     }
 
@@ -63,7 +76,7 @@ public final class MainActivity extends Activity {
         return t;
     }
 
-    private void button(LinearLayout box, String title, boolean primary, View.OnClickListener handler) {
+    private Button button(LinearLayout box, String title, boolean primary, View.OnClickListener handler) {
         Button b = new Button(this);
         b.setText(title);
         b.setTextSize(16);
@@ -76,19 +89,126 @@ public final class MainActivity extends Activity {
             android.content.res.ColorStateList.valueOf(0x33888888), shape, null));
         b.setOnClickListener(handler);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        b.setMinHeight(dp(54));
+        b.setMinHeight(dp(50));
         params.topMargin = dp(12);
         box.addView(b, params);
+        return b;
+    }
+
+    private void stopTailnetPolling() {
+        if (tailnetPoll != null) {
+            mainHandler.removeCallbacks(tailnetPoll);
+            tailnetPoll = null;
+        }
     }
 
     private void clear() {
         generation++;
+        stopTailnetPolling();
+        tailnetCard = null;
+        if (nativeRoom != null) { nativeRoom.close(); nativeRoom = null; }
         root.removeAllViews();
         if (room != null) {
             WebView old = room;
             room = null;
             old.stopLoading();
             old.destroy();
+        }
+    }
+
+    private void renderTailnetCard() {
+        if (tailnetCard == null || !TailnetBridge.isAvailable()) return;
+        tailnetCard.removeAllViews();
+        JSONObject st = TailnetBridge.status();
+        String state = st.optString("state", "stopped");
+        String ip = st.optString("ip", "");
+        String account = st.optString("account", "");
+        String loginUrl = st.optString("loginUrl", "");
+        String err = st.optString("error", "");
+
+        TextView head = label(tailnetCard, "跨网连接 · 内嵌 Tailscale", 14, INK, 0);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+
+        if ("running".equals(state)) {
+            String desc = "已就绪 · " + ip + (account.isEmpty() ? "" : " (" + account + ")");
+            label(tailnetCard, desc, 13, 0xff28634e, 6);
+            button(tailnetCard, "退出 Tailscale 账号", false, v -> {
+                worker.execute(() -> {
+                    TailnetBridge.logout();
+                    runOnUiThread(this::refreshTailnetCard);
+                });
+            });
+            stopTailnetPolling();
+        } else if ("needs_login".equals(state)) {
+            label(tailnetCard, loginUrl.isEmpty()
+                ? "正在获取登录链接…"
+                : "首次跨网需登录你的 Tailscale 账号（免安装官方 App），登录后自动返回即可。", 13, 0xff8a5a18, 6);
+            if (!loginUrl.isEmpty()) {
+                button(tailnetCard, "前往浏览器登录 Tailscale", true, v -> openExternalUrl(loginUrl));
+            }
+            scheduleTailnetPoll();
+        } else if ("starting".equals(state)) {
+            label(tailnetCard, "正在连接 Tailscale 协调网络…", 13, MUTED, 6);
+            scheduleTailnetPoll();
+        } else if ("error".equals(state)) {
+            label(tailnetCard, "连接异常：" + (err.isEmpty() ? "请检查网络后重试" : err), 13, 0xff993921, 6);
+            button(tailnetCard, "重试开启内嵌跨网", false, v -> startEmbeddedTailnet(true));
+            stopTailnetPolling();
+        } else {
+            label(tailnetCard, "出门用 4G/5G 连电脑时开启，无需在手机另外下载 Tailscale。", 13, MUTED, 6);
+            button(tailnetCard, "开启内嵌跨网连接", false, v -> startEmbeddedTailnet(true));
+            stopTailnetPolling();
+        }
+    }
+
+    private void scheduleTailnetPoll() {
+        stopTailnetPolling();
+        if (tailnetCard == null) return;
+        tailnetPoll = () -> {
+            tailnetPoll = null;
+            refreshTailnetCard();
+        };
+        mainHandler.postDelayed(tailnetPoll, 1500);
+    }
+
+    private void refreshTailnetCard() {
+        if (tailnetCard == null || isDestroyed()) return;
+        renderTailnetCard();
+    }
+
+    private void startEmbeddedTailnet(boolean autoOpenBrowser) {
+        if (!TailnetBridge.isAvailable()) return;
+        worker.execute(() -> {
+            TailnetBridge.start(this);
+            runOnUiThread(this::refreshTailnetCard);
+            if (!autoOpenBrowser) return;
+            for (int i = 0; i < 20 && !isDestroyed(); i++) {
+                JSONObject st = TailnetBridge.status();
+                String state = st.optString("state", "");
+                String url = st.optString("loginUrl", "");
+                if ("running".equals(state)) {
+                    runOnUiThread(this::refreshTailnetCard);
+                    return;
+                }
+                if ("needs_login".equals(state) && !url.isEmpty()) {
+                    runOnUiThread(() -> {
+                        refreshTailnetCard();
+                        openExternalUrl(url);
+                    });
+                    return;
+                }
+                try { Thread.sleep(400); } catch (InterruptedException ignored) { return; }
+            }
+            runOnUiThread(this::refreshTailnetCard);
+        });
+    }
+
+    private void openExternalUrl(String url) {
+        if (url == null || (!url.startsWith("https://") && !url.startsWith("http://"))) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Exception ignored) {
+            Toast.makeText(this, "无法打开浏览器，请手动访问：" + url, Toast.LENGTH_LONG).show();
         }
     }
 
@@ -99,34 +219,52 @@ public final class MainActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(28), dp(32), dp(28), dp(32));
+        box.setPadding(dp(28), dp(28), dp(28), dp(28));
         scroll.addView(box);
         root.addView(scroll);
         ImageView logo = new ImageView(this);
         logo.setImageResource(getApplicationInfo().icon);
-        box.addView(logo, dp(62), dp(62));
-        label(box, "Brainstormic", 18, INK, 14).setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(logo, dp(58), dp(58));
+        label(box, "Brainstormic", 18, INK, 12).setTypeface(Typeface.DEFAULT_BOLD);
         String address = prefs.getString("address", null);
-        label(box, address == null ? "连接你的电脑" : "回到讨论室", 30, INK, 30)
+        String tailnetAddress = prefs.getString("tailnetAddress", null);
+        label(box, address == null ? "连接你的电脑" : "回到讨论室", 28, INK, 22)
             .setTypeface(Typeface.DEFAULT_BOLD);
         if (address != null) {
-            label(box, "上次连接  ·  " + address, 15, MUTED, 10);
+            String summary = tailnetAddress != null && !tailnetAddress.equals(address)
+                ? address + "  /  " + tailnetAddress
+                : address;
+            label(box, "上次连接  ·  " + summary, 14, MUTED, 8);
             button(box, "重新连接", true, v -> open(address));
         } else {
-            label(box, "在电脑项目目录运行下方命令，再点击电脑上的「生成配对二维码」。", 15, MUTED, 12);
-            TextView command = label(box, "node start.mjs --phone", 16, INK, 12);
-            command.setTypeface(Typeface.MONOSPACE);
-            command.setTextIsSelectable(true);
+            label(box, "打开电脑上的讨论室，在「工作区」中选择「连接手机」，点击「生成二维码」。", 15, MUTED, 10);
         }
-        if (!message.isEmpty()) label(box, message, 15, 0xff993921, 16);
-        box.addView(new View(this), 1, dp(12));
+        if (!message.isEmpty()) label(box, message, 14, 0xff993921, 14);
+        box.addView(new View(this), 1, dp(8));
         button(box, "扫码连接电脑", address == null, v -> scan());
         button(box, "从图片识别二维码", false, v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("image/*");
             startActivityForResult(i, IMAGE);
         });
-        label(box, "请只连接自己的电脑。跨网使用时，两端需接入同一个 Tailscale 私有网络。", 14, MUTED, 20);
+
+        if (TailnetBridge.isAvailable()) {
+            tailnetCard = new LinearLayout(this);
+            tailnetCard.setOrientation(LinearLayout.VERTICAL);
+            tailnetCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+            GradientDrawable cardBg = new GradientDrawable();
+            cardBg.setColor(0xfff7f9fa);
+            cardBg.setStroke(dp(1), 0xffdce2e6);
+            cardBg.setCornerRadius(dp(14));
+            tailnetCard.setBackground(cardBg);
+            LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(-1, -2);
+            cardParams.topMargin = dp(18);
+            box.addView(tailnetCard, cardParams);
+            renderTailnetCard();
+        } else {
+            label(box, "请只连接自己的电脑。跨网使用时，两端需接入同一个 Tailscale 私有网络。", 14, MUTED, 18);
+        }
+
         if (address != null) button(box, "忘记这台电脑", false, v -> {
             prefs.edit().clear().apply();
             WebStorage.getInstance().deleteAllData();
@@ -177,8 +315,17 @@ public final class MainActivity extends Activity {
     private void confirm(String raw) {
         Pairing pairing = Pairing.parse(raw);
         if (pairing == null) { home("没有识别到 Brainstormic 配对码，请使用清晰的原图。"); return; }
+        StringBuilder desc = new StringBuilder();
+        if (pairing.lanAddress != null) desc.append("局域网：").append(pairing.lanAddress);
+        if (pairing.tailnetAddress != null) {
+            if (desc.length() > 0) desc.append("\n");
+            desc.append("跨网 Tailscale：").append(pairing.tailnetAddress);
+        }
+        desc.append(pairing.pin != null
+            ? "\n\n请核对电脑上显示的地址。应用将验证电脑证书，并通过加密连接进入当前讨论室。"
+            : "\n\n旧版 Web 配对使用明文 HTTP。请仅在可信局域网或 Tailscale 中使用。");
         new AlertDialog.Builder(this).setTitle("连接这台电脑？")
-            .setMessage(pairing.address + "\n\n请核对电脑显示的地址。仅在可信局域网或 Tailscale 中使用，普通 HTTP 不加密。")
+            .setMessage(desc.toString())
             .setNegativeButton("取消", null).setPositiveButton("连接", (d, w) -> connect(pairing)).show();
     }
 
@@ -191,6 +338,19 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (ticket != generation) return;
                     if (cookie == null) { home("二维码已失效，请在电脑重新生成。"); return; }
+                    if (pairing.pin != null) {
+                        SharedPreferences.Editor editor = prefs.edit()
+                            .putString("address", pairing.address)
+                            .putString("pin", pairing.pin)
+                            .putString("token", cookie);
+                        if (pairing.lanAddress != null) editor.putString("lanAddress", pairing.lanAddress);
+                        else editor.remove("lanAddress");
+                        if (pairing.tailnetAddress != null) editor.putString("tailnetAddress", pairing.tailnetAddress);
+                        else editor.remove("tailnetAddress");
+                        editor.apply();
+                        open(pairing.address);
+                        return;
+                    }
                     CookieManager jar = CookieManager.getInstance();
                     jar.removeAllCookies(removed -> {
                         if (ticket != generation) return;
@@ -198,11 +358,19 @@ public final class MainActivity extends Activity {
                             if (ticket != generation) return;
                             if (!saved) { home("保存登录状态失败，请重新配对。"); return; }
                             jar.flush();
-                            prefs.edit().putString("address", pairing.address).apply();
+                            prefs.edit().clear().putString("address", pairing.address).apply();
                             open(pairing.address);
                         });
                     });
                 });
+            } catch (RoomClient.Expired error) {
+                runOnUiThread(() -> { if (ticket == generation) home("二维码已失效，请重新生成。"); });
+            } catch (RoomClient.TailnetLoginRequired error) {
+                runOnUiThread(() -> {
+                    if (ticket == generation) home("局域网无法直连，请先在下方点击「开启内嵌跨网连接」登录 Tailscale 后再扫码。");
+                });
+            } catch (javax.net.ssl.SSLException error) {
+                runOnUiThread(() -> { if (ticket == generation) home("未能验证电脑证书，请核对电脑和手机时间后重新扫码。"); });
             } catch (IOException error) {
                 runOnUiThread(() -> { if (ticket == generation) home("连接失败，请检查电脑服务、网络和防火墙。"); });
             }
@@ -211,6 +379,19 @@ public final class MainActivity extends Activity {
 
     private void open(String address) {
         clear();
+        String pin = prefs.getString("pin", null);
+        if (pin != null) {
+            try {
+                String lan = prefs.getString("lanAddress", null);
+                String tailnet = prefs.getString("tailnetAddress", null);
+                if (lan == null && tailnet == null) lan = address;
+                RoomClient client = new RoomClient(lan, tailnet, pin, prefs.getString("token", ""));
+                nativeRoom = new RoomScreen(this, client, this::home);
+                root.addView(nativeRoom);
+                nativeRoom.resume();
+            } catch (IOException e) { home("无法建立加密连接，请重新扫码。"); }
+            return;
+        }
         room = new WebView(this);
         WebSettings settings = room.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -250,8 +431,18 @@ public final class MainActivity extends Activity {
         room.loadUrl(target.toString());
     }
 
+    @Override protected void onPause() {
+        stopTailnetPolling();
+        if (nativeRoom != null) nativeRoom.pause();
+        super.onPause();
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        if (nativeRoom != null) nativeRoom.resume();
+        if (tailnetCard != null) refreshTailnetCard();
+    }
     @Override public void onBackPressed() {
-        if (room == null) { super.onBackPressed(); return; }
+        if (room == null && nativeRoom == null) { super.onBackPressed(); return; }
         new AlertDialog.Builder(this).setTitle("返回连接页？")
             .setMessage("电脑上的任务会继续运行。").setNegativeButton("取消", null)
             .setPositiveButton("返回", (d, w) -> home("")).show();

@@ -32,6 +32,7 @@ import {
   type WorkspacePreviewResult,
 } from './workspace-registry.js';
 import { RequestError, WorkspaceRuntime, type RuntimeWireEvent } from './workspace-runtime.js';
+import type { PhoneLinkSummary } from './room-phone.js';
 
 function parseAgentSettings(raw: Record<string, unknown>, adapter: AdapterKind, model?: string) {
   const settings: Pick<AgentConfig, 'reasoningEffort' | 'codexServiceTier'> = {};
@@ -129,7 +130,12 @@ export class WorkspaceHub {
   private readonly createSessionReceipts = new Map<string, { readonly workspaceId: string; readonly sessionId: string }>();
   private readonly startupRootPath: string;
   private readonly worktreeRegistryDir?: string;
+  private phoneLinkProvider?: (workspaceId: string, sessionId: string) => PhoneLinkSummary | null;
   private disposed = false;
+
+  setPhoneLinkProvider(provider: (workspaceId: string, sessionId: string) => PhoneLinkSummary | null): void {
+    this.phoneLinkProvider = provider;
+  }
   private workspaceListScheduled = false;
 
   constructor(options: WorkspaceHubOptions) {
@@ -360,6 +366,7 @@ export class WorkspaceHub {
       workspacesEnabled: !this.isRemote,
       registryRevision: listPayload.registryRevision,
       workspaces: listPayload.workspaces,
+      phoneLink: !this.isRemote ? (this.phoneLinkProvider?.(runtime.id, room.sessionId) ?? null) : null,
     });
   }
 

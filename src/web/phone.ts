@@ -11,10 +11,15 @@ export function privateAddress(ip: string): boolean {
     (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127));
 }
 
-export function phoneHost(requested?: string, interfaces = networkInterfaces()): string {
-  const candidates = Object.entries(interfaces).flatMap(([name, items]) =>
+export function phoneAddresses(interfaces = networkInterfaces()) {
+  return Object.entries(interfaces).flatMap(([name, items]) =>
     (items ?? []).filter(item => !item.internal && privateAddress(item.address))
-      .map(item => ({ name, ip: item.address })));
+      .map(item => ({ name, ip: item.address })))
+    .sort((a, b) => Number(/tailscale/i.test(b.name)) - Number(/tailscale/i.test(a.name)));
+}
+
+export function phoneHost(requested?: string, interfaces = networkInterfaces()): string {
+  const candidates = phoneAddresses(interfaces);
   if (requested && candidates.some(item => item.ip === requested)) return requested;
   const preferred = candidates.find(item => /tailscale/i.test(item.name) && item.ip.startsWith('100.'));
   if (!requested && preferred) return preferred.ip;

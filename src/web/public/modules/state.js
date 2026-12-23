@@ -111,6 +111,7 @@ export const state = {
   workspacesEnabled: false,
   worktreesEnabled: false,
   localCliToolsEnabled: false,
+  phoneLink: null,
   registryRevision: 0,
   workspaces: [],
   executionRootId: 'primary',
@@ -261,6 +262,8 @@ export const el = {
   btnTimelineSearch: document.getElementById('btn-timeline-search'),
   btnSessionTitle: document.getElementById('btn-session-title'),
   btnCopySessionId: document.getElementById('btn-copy-session-id'),
+  btnEnvPill: document.getElementById('btn-env-pill'),
+  btnPhonePill: document.getElementById('btn-phone-pill'),
   sseLed: document.getElementById('sse-led'),
   stateLabel: document.getElementById('state-label'),
   btnTokenBreakdown: document.getElementById('btn-token-breakdown'),
@@ -323,6 +326,7 @@ export const el = {
   permPopover: document.getElementById('perm-popover'),
   verifyPopover: document.getElementById('verify-popover'),
   effortPopover: document.getElementById('effort-popover'),
+  healthPopover: document.getElementById('health-popover'),
   briefPopover: document.getElementById('brief-popover'),
   briefInput: document.getElementById('brief-input'),
   btnSaveBrief: document.getElementById('btn-save-brief'),
@@ -459,12 +463,35 @@ export function escapeAttr(str) {
   return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
 }
 
-export function toast(text, level = 'info') {
+export function toast(text, level = 'info', options = null) {
   const node = document.createElement('div');
   node.className = `toast ${level === 'error' ? 'error' : ''}`;
-  node.textContent = text;
+  const actions = Array.isArray(options?.actions) ? options.actions : [];
+  if (actions.length > 0) {
+    node.classList.add('toast-interactive');
+    const msg = document.createElement('span');
+    msg.className = 'toast-text';
+    msg.textContent = text;
+    const bar = document.createElement('span');
+    bar.className = 'toast-actions';
+    for (const act of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action-btn';
+      btn.textContent = act.label;
+      btn.addEventListener('click', () => {
+        node.remove();
+        void act.onClick?.();
+      });
+      bar.appendChild(btn);
+    }
+    node.append(msg, bar);
+  } else {
+    node.textContent = text;
+  }
   el.toastStack.appendChild(node);
-  setTimeout(() => node.remove(), 4200);
+  const ttl = options?.durationMs ?? (actions.length > 0 ? 6800 : 4200);
+  setTimeout(() => node.remove(), ttl);
 }
 
 export async function copyToClipboard(text, successMsg) {

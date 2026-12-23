@@ -1,4 +1,4 @@
-import { apiFetch, distro, el, escapeAttr, state, storagePrefix, toast, wslId } from './state.js';
+import { apiFetch, copyToClipboard, distro, el, escapeAttr, state, storagePrefix, toast, wslId } from './state.js';
 
 let hooks = {
   renderSessionList: () => {},
@@ -594,6 +594,210 @@ async function showDistributions(environment) {
   }
 }
 
+async function openPhone() {
+  el.wsDialogTitle.textContent = '连接 Android 手机';
+  el.wsDialogContext.textContent = '仅共享当前讨论室 · ' + state.sessionTitle;
+  el.wsDialogBody.innerHTML = `
+    <div class="ws-phone">
+      <label>局域网 / 本机网络地址<select aria-label="电脑网络地址"></select></label>
+      <label><input type="checkbox"> 允许发送消息和停止任务</label>
+      <div class="ws-phone-tailnet" id="ws-phone-tailnet"></div>
+      <p>默认仅查看。允许发送后，手机可按当前讨论室权限指挥智能体。开启内嵌跨网后，二维码会同时携带局域网与 Tailscale 地址，手机自动优选连接。</p>
+      <div class="ws-phone-code"></div>
+      <output role="status"></output>
+    </div>`;
+  el.wsDialogFoot.innerHTML = `
+    <button type="button" class="top-btn">返回</button>
+    <button type="button" class="top-btn hidden">撤销授权</button>
+    <button type="button" class="btn-primary-act" disabled>生成二维码</button>`;
+  const [back, revoke, pair] = el.wsDialogFoot.querySelectorAll('button');
+  const form = el.wsDialogBody.firstElementChild;
+  const select = form.querySelector('select');
+  const control = form.querySelector('input');
+  const tailnetBox = form.querySelector('#ws-phone-tailnet');
+  const status = form.querySelector('output');
+  const qr = form.querySelector('.ws-phone-code');
+  back.onclick = openWorkspaceList;
+  back.focus();
+  const target = state.sessionId;
+  const epoch = state.epoch;
+  let working = false;
+  let deadline = 0;
+  let lastTailnet = null;
+  let includeTailnet = true;
+  const visible = () => form.isConnected && el.wsDialog.open;
+
+  function renderTailnetPanel(tailnet, link) {
+    lastTailnet = tailnet || { available: false, state: 'unavailable' };
+    tailnetBox.replaceChildren();
+    const head = document.createElement('div');
+    head.className = 'ws-phone-tailnet-head';
+    const title = document.createElement('span');
+    title.textContent = '跨网连接 · 内嵌 Tailscale';
+    const badge = document.createElement('span');
+    badge.className = 'ws-phone-tailnet-badge';
+    head.append(title, badge);
+    tailnetBox.append(head);
+
+    const desc = document.createElement('p');
+    const actions = document.createElement('div');
+    actions.className = 'ws-phone-tailnet-actions';
+
+    if (!lastTailnet.available || lastTailnet.state === 'unavailable') {
+      badge.textContent = '未内置';
+      desc.textContent = '当前构建未包含内嵌 Tailscale 组件，可直接使用局域网或系统已安装的 Tailscale 网卡。';
+      tailnetBox.append(desc);
+      return;
+    }
+
+    if (lastTailnet.state === 'running') {
+      badge.textContent = '已就绪 · ' + (lastTailnet.ip || '');
+      badge.classList.add('ok');
+      desc.textContent = (lastTailnet.account ? `账号：${lastTailnet.account} · ` : '') +
+        (includeTailnet ? '生成二维码时将自动包含跨网地址（局域网优先，切 5G 自动走跨网）。' : '当前仅使用上方所选局域网地址。');
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'top-btn';
+      toggleBtn.disabled = Boolean(link);
+      toggleBtn.textContent = includeTailnet ? '二维码包含跨网：开' : '二维码包含跨网：关';
+      toggleBtn.onclick = () => {
+        includeTailnet = !includeTailnet;
+        renderTailnetPanel(lastTailnet, link);
+        pair.disabled = !select.value && !(includeTailnet && lastTailnet.state === 'running');
+      };
+      const logoutBtn = document.createElement('button');
+      logoutBtn.type = 'button';
+      logoutBtn.className = 'top-btn';
+      logoutBtn.disabled = Boolean(link);
+      logoutBtn.textContent = '退出账号';
+      logoutBtn.onclick = () => void update('tailnet_logout');
+      actions.append(toggleBtn, logoutBtn);
+      tailnetBox.append(desc, actions);
+      return;
+    }
+
+    if (lastTailnet.state === 'needs_login') {
+      badge.textContent = '待登录';
+      badge.classList.add('warn');
+      desc.textContent = lastTailnet.loginUrl
+        ? '首次跨网请在浏览器登录你的免费 Tailscale 账号（免安装客户端），完成后此处会自动就绪。'
+        : '正在获取 Tailscale 登录链接…';
+      if (lastTailnet.loginUrl) {
+        const openLink = document.createElement('a');
+        openLink.className = 'top-btn';
+        openLink.href = lastTailnet.loginUrl;
+        openLink.target = '_blank';
+        openLink.rel = 'noopener noreferrer';
+        openLink.textContent = '去浏览器登录 Tailscale';
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'top-btn';
+        copyBtn.textContent = '复制登录链接';
+        copyBtn.onclick = () => void copyToClipboard(lastTailnet.loginUrl, '已复制 Tailscale 登录链接');
+        actions.append(openLink, copyBtn);
+      }
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'top-btn';
+      stopBtn.textContent = '暂不启用';
+      stopBtn.onclick = () => void update('tailnet_stop');
+      actions.append(stopBtn);
+      tailnetBox.append(desc, actions);
+      return;
+    }
+
+    if (lastTailnet.state === 'starting') {
+      badge.textContent = '连接中…';
+      badge.classList.add('warn');
+      desc.textContent = '正在启动内嵌 Tailscale 节点并连接协调网络…';
+      tailnetBox.append(desc);
+      return;
+    }
+
+    if (lastTailnet.state === 'error') {
+      badge.textContent = '异常';
+      badge.classList.add('warn');
+      desc.textContent = '内嵌 Tailscale 启动失败：' + (lastTailnet.error || '请检查网络后重试');
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'top-btn';
+      retryBtn.textContent = '重试开启跨网';
+      retryBtn.onclick = () => void update('tailnet_start');
+      actions.append(retryBtn);
+      tailnetBox.append(desc, actions);
+      return;
+    }
+
+    badge.textContent = '未开启';
+    desc.textContent = '开启后电脑和手机均无需另装 Tailscale App，出门用 4G/5G 也能直连本讨论室。';
+    const startBtn = document.createElement('button');
+    startBtn.type = 'button';
+    startBtn.className = 'top-btn';
+    startBtn.disabled = Boolean(link);
+    startBtn.textContent = '开启内嵌跨网连接';
+    startBtn.onclick = () => void update('tailnet_start');
+    actions.append(startBtn);
+    tailnetBox.append(desc, actions);
+  }
+
+  async function update(action) {
+    if (!visible() || working) return;
+    if (target !== state.sessionId || epoch !== state.epoch) {
+      openWorkspaceList();
+      return;
+    }
+    working = true;
+    try {
+      const useTailnet = action === 'pair' && includeTailnet && lastTailnet?.state === 'running';
+      const { addresses, link, payload, tailnet } = await apiFetch('/api/phone/room', {
+        method: 'POST',
+        body: JSON.stringify({ action, ip: select.value, control: control.checked, useTailnet }),
+      });
+      if (!visible()) return;
+      if (!select.length || (action === 'status' && !link && !addresses.some(a => a.ip === select.value))) {
+        select.replaceChildren(...addresses.map(({ name, ip }) => new Option(name + ' · ' + ip, ip)));
+      }
+      renderTailnetPanel(tailnet, link);
+      if (link) {
+        control.checked = link.control;
+        if (link.lanAddress) select.value = link.lanAddress.split(':')[0];
+        if (link.tailnetAddress) includeTailnet = true;
+      } else if (select.disabled) {
+        control.checked = false;
+      }
+      if (payload) {
+        const { renderSVG } = await import('../vendor/uqr/uqr-0.1.2.js');
+        deadline = link.expires;
+        qr.innerHTML = renderSVG(payload, { border: 4 });
+      }
+      if (!link || link.paired || deadline !== link.expires) qr.replaceChildren();
+      select.disabled = control.disabled = Boolean(link);
+      pair.classList.toggle('hidden', Boolean(link));
+      const tailnetReady = includeTailnet && tailnet?.state === 'running';
+      pair.disabled = !select.value && !tailnetReady;
+      revoke.classList.toggle('hidden', !link);
+      revoke.textContent = link?.paired ? '撤销授权' : '取消配对';
+      const addrSummary = [link?.lanAddress, link?.tailnetAddress].filter(Boolean).join(' / ') || link?.address || '';
+      status.textContent = link?.paired
+        ? '已配对 · ' + link.title + (link.control ? ' · 可操作' : ' · 仅查看') + '。切换讨论室、刷新或更改权限后需重新配对。'
+        : link ? (qr.firstChild ? addrSummary + ' · 请在 5 分钟内扫码，勿分享二维码。' : '已有待扫描的二维码，可取消后重新生成。')
+          : (select.value || tailnetReady) ? '请使用新版 Android 应用扫码。' : '没有可用私网地址，请先连接 Wi-Fi 或开启内嵌跨网连接。';
+    } catch (error) {
+      status.textContent = error.message;
+      if (action !== 'status') toast(error.message, 'error');
+    } finally {
+      working = false;
+    }
+  }
+  pair.onclick = () => update('pair');
+  revoke.onclick = () => update('revoke');
+  await update('status');
+  const timer = setInterval(() => {
+    if (!visible()) clearInterval(timer);
+    else void update('status');
+  }, 2000);
+}
+
 function openWorkspaceList() {
   if (!state.workspacesEnabled || picking) return;
   el.wsDialogTitle.textContent = distro ? '工作区 · WSL · ' + distro : '工作区';
@@ -623,6 +827,15 @@ function openWorkspaceList() {
       <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加工作区
     </button>`;
   const add = el.wsDialogFoot.querySelector('#btn-add-workspace');
+  if (!distro) {
+    const phone = document.createElement('button');
+    phone.id = 'btn-connect-phone';
+    phone.type = 'button';
+    phone.className = 'top-btn';
+    phone.textContent = '连接手机…';
+    phone.onclick = openPhone;
+    el.wsDialogFoot.prepend(phone);
+  }
   function offerEnvironment(environment) {
     if (!environment || !add.isConnected) return;
     const switcher = document.createElement('button');
@@ -643,8 +856,50 @@ function openWorkspaceList() {
   el.wsDialogBody.querySelector('[aria-current]')?.focus();
 }
 
+export function openPhoneDialog() {
+  if (!state.workspacesEnabled || distro) return;
+  if (!el.wsDialog.open) el.wsDialog.showModal();
+  void openPhone();
+}
+
+export function renderTopbarEnvPills() {
+  if (el.btnEnvPill) {
+    if (distro) {
+      el.btnEnvPill.classList.remove('hidden');
+      el.btnEnvPill.classList.add('is-wsl');
+      el.btnEnvPill.innerHTML = `<span class="led led-amber"></span><span>WSL · ${escapeAttr(distro)}</span>`;
+      el.btnEnvPill.title = '当前运行在 WSL 发行版中，点击管理工作区或返回 Windows';
+    } else if (state.workspacesEnabled && state.workspaceName) {
+      const wtTag = state.worktree?.branch ? ` · ${state.worktree.branch}` : '';
+      el.btnEnvPill.classList.remove('hidden');
+      el.btnEnvPill.classList.remove('is-wsl');
+      el.btnEnvPill.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>${escapeAttr(state.workspaceName + wtTag)}</span>`;
+      el.btnEnvPill.title = `当前工作区：${state.workspaceDisplayPath || state.workspaceName}（点击切换工作区、WSL 或连接手机）`;
+    } else {
+      el.btnEnvPill.classList.add('hidden');
+    }
+  }
+  if (el.btnPhonePill) {
+    const link = !distro ? state.phoneLink : null;
+    if (link) {
+      el.btnPhonePill.classList.remove('hidden');
+      el.btnPhonePill.classList.toggle('is-paired', Boolean(link.paired));
+      const ledCls = link.paired ? 'led-green' : 'led-amber led-pulse';
+      const label = link.paired
+        ? `手机已连 · ${link.control ? '可操作' : '只读'}`
+        : '手机待扫码';
+      el.btnPhonePill.innerHTML = `<span class="led ${ledCls}"></span><span>${label}</span>`;
+      el.btnPhonePill.title = `${link.address || ''} · 点击查看或撤销手机授权`;
+    } else {
+      el.btnPhonePill.classList.add('hidden');
+    }
+  }
+}
+
 export function bindWorkspaceEvents() {
   el.btnWorkspaces.addEventListener('click', openWorkspaceList);
+  el.btnEnvPill?.addEventListener('click', openWorkspaceList);
+  el.btnPhonePill?.addEventListener('click', openPhoneDialog);
   el.btnWsDialogClose?.addEventListener('click', closeWsDialog);
   el.wsDialog?.addEventListener('click', (e) => {
     if (e.target === el.wsDialog) closeWsDialog();

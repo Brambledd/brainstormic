@@ -61,6 +61,14 @@ try {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] });
   }, project);
   await page.locator('#btn-workspaces').click();
+  const phoneStatus = page.waitForResponse(res => res.url() === url + '/api/phone/room');
+  await page.locator('#btn-connect-phone').click();
+  const response = await phoneStatus;
+  assert.equal(response.status(), 200);
+  assert.equal((await response.json()).link, undefined);
+  assert.equal(await page.locator('.ws-phone input').isChecked(), false);
+  await page.locator('#ws-dialog-foot').getByText('返回', { exact: true }).click();
+  console.log('PASS desktop phone controls, sharing off by default');
   await page.locator('#btn-add-workspace').click();
   await page.locator('.ws-group.is-current .ws-name-text').filter({ hasText: '项目 A' }).waitFor();
   await page.locator('#msg-input').fill('hello');

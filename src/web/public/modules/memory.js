@@ -25,11 +25,55 @@ function button(parent, text, fn) {
 }
 
 async function mutate(action, item, data = {}, requestId = crypto.randomUUID?.() ?? String(Date.now()) + Math.random().toString(16).slice(2)) {
-  await apiFetch(endpoint, { method: 'POST', body: JSON.stringify({
+  const res = await apiFetch(endpoint, { method: 'POST', body: JSON.stringify({
     action, id: item?.id, revision: item?.revision, requestId, ...data,
     workspaceId: state.workspaceId, sessionId: state.sessionId, root: state.executionRootId,
   }) });
   refreshMemories(true);
+  return res;
+}
+
+export async function quickSaveMemory(message, selected) {
+  if (state.strictBlind) return toast('严格盲发期间暂停记忆管理', 'error');
+  const initial = identity();
+  const raw = String(selected || message?.content || '').trim();
+  if (!raw) return;
+  const content = raw.length > 1200 ? raw.slice(0, 1199) + '…' : raw;
+  try {
+    const res = await mutate('create', undefined, {
+      type: 'decision',
+      content,
+      reason: '',
+      topics: [],
+      files: [],
+      pinned: false,
+      messageId: message?.id,
+    });
+    if (identity() !== initial) return;
+    const saved = res?.entry;
+    const actions = [];
+    if (saved) {
+      actions.push({
+        label: '编辑',
+        onClick: () => { if (identity() === initial) editEntry('edit', saved); },
+      });
+      actions.push({
+        label: '撤回',
+        onClick: async () => {
+          if (identity() !== initial) return;
+          try {
+            await mutate('retire', saved);
+            toast('已撤回刚存入的记忆');
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        },
+      });
+    }
+    toast('已收进项目记忆（决策）', 'info', { actions });
+  } catch (err) {
+    if (identity() === initial) toast(err.message, 'error');
+  }
 }
 
 export function editEntry(action, item, message, selected) {
@@ -51,6 +95,10 @@ export function editEntry(action, item, message, selected) {
   fields.pinned.checked = !!item?.pinned;
   fields.kind.onchange = () => { fields.pinned.parentElement.hidden = fields.kind.value !== 'constraint'; };
   fields.kind.onchange();
+  const more = document.getElementById('memory-more');
+  if (more) {
+    more.open = Boolean(item?.reason || item?.topics?.length || item?.files?.length);
+  }
   error.textContent = '';
   submit.disabled = false;
   let requestId;

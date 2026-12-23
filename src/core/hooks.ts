@@ -233,6 +233,9 @@ export function detectAgyHookReadiness(
   env: NodeJS.ProcessEnv = process.env,
 ): AgyHookReadiness {
   // 1. Workspace .agents/hooks.json (and Antigravity alternative dot-dirs)
+  // Keep incomplete or unrelated workspace hooks as a fallback so they do not
+  // shadow a complete global plugin or global hooks.json.
+  let workspaceFallback: AgyHookReadiness | null = null;
   for (const dirName of AGY_WORKSPACE_DIRS) {
     const candidate = join(cwd, dirName, 'hooks.json');
     if (existsSync(candidate)) {
@@ -243,7 +246,7 @@ export function detectAgyHookReadiness(
         raw = '';
       }
       const inspected = inspectJsonStringForBrainstormicHook(raw);
-      return {
+      const readiness: AgyHookReadiness = {
         hookStatus: 'configured',
         hookSource: 'workspace',
         hookPath: candidate,
@@ -256,6 +259,12 @@ export function detectAgyHookReadiness(
             : '工作区 Hook 已配置（缺少 PreToolUse 紧急拦截）'
           : '检测到工作区 .agents/hooks.json（未包含 Brainstormic 信箱脚本）',
       };
+      if (inspected.valid && inspected.hasBrainstormicHook && inspected.hasPreToolUse) {
+        return readiness;
+      }
+      if (!workspaceFallback) {
+        workspaceFallback = readiness;
+      }
     }
   }
 
@@ -264,6 +273,9 @@ export function detectAgyHookReadiness(
   if (existsSync(paths.hooksPath)) {
     const disabled = isAgyPluginDisabledInConfig(paths.configJsonPath);
     if (disabled) {
+      if (workspaceFallback?.hasBrainstormicHook) {
+        return workspaceFallback;
+      }
       return {
         hookStatus: 'disabled',
         hookSource: 'global-plugin',
@@ -282,17 +294,19 @@ export function detectAgyHookReadiness(
     }
     const inspected = inspectJsonStringForBrainstormicHook(raw);
     if (inspected.valid && inspected.hasBrainstormicHook) {
-      return {
-        hookStatus: 'configured',
-        hookSource: 'global-plugin',
-        hookPath: paths.hooksPath,
-        hasBrainstormicHook: true,
-        hasPreToolUse: inspected.hasPreToolUse,
-        hookUsable: true,
-        inboxModeLabel: inspected.hasPreToolUse
-          ? '全局插件已就绪（零仓库侵入 · 含紧急拦截）'
-          : '全局插件已就绪（缺少 PreToolUse 紧急拦截）',
-      };
+      if (inspected.hasPreToolUse || !workspaceFallback?.hasBrainstormicHook) {
+        return {
+          hookStatus: 'configured',
+          hookSource: 'global-plugin',
+          hookPath: paths.hooksPath,
+          hasBrainstormicHook: true,
+          hasPreToolUse: inspected.hasPreToolUse,
+          hookUsable: true,
+          inboxModeLabel: inspected.hasPreToolUse
+            ? '全局插件已就绪（零仓库侵入 · 含紧急拦截）'
+            : '全局插件已就绪（缺少 PreToolUse 紧急拦截）',
+        };
+      }
     }
   }
 
@@ -301,19 +315,25 @@ export function detectAgyHookReadiness(
     try {
       const inspected = inspectJsonStringForBrainstormicHook(readFileSync(paths.globalHooksPath, 'utf-8'));
       if (inspected.valid && inspected.hasBrainstormicHook) {
-        return {
-          hookStatus: 'configured',
-          hookSource: 'global',
-          hookPath: paths.globalHooksPath,
-          hasBrainstormicHook: true,
-          hasPreToolUse: inspected.hasPreToolUse,
-          hookUsable: true,
-          inboxModeLabel: '全局 hooks.json 已配置',
-        };
+        if (inspected.hasPreToolUse || !workspaceFallback?.hasBrainstormicHook) {
+          return {
+            hookStatus: 'configured',
+            hookSource: 'global',
+            hookPath: paths.globalHooksPath,
+            hasBrainstormicHook: true,
+            hasPreToolUse: inspected.hasPreToolUse,
+            hookUsable: true,
+            inboxModeLabel: '全局 hooks.json 已配置',
+          };
+        }
       }
     } catch {
       // ignore unreadable global hooks
     }
+  }
+
+  if (workspaceFallback) {
+    return workspaceFallback;
   }
 
   return {
@@ -492,6 +512,40 @@ function writeMergedAgyWorkspaceHooks(hooksPath: string, hookScriptPath: string)
   writeFileSync(hooksPath, `${JSON.stringify(base, null, 2)}\n`, 'utf-8');
 }
 
+function upgradeLegacyAgyWorkspaceHooks(
+  cwd: string,
+  hookScriptPath: string,
+): { readonly updatedPaths: readonly string[]; readonly warning?: string } {
+  const updatedPaths: string[] = [];
+  const warnings: string[] = [];
+  for (const dirName of AGY_WORKSPACE_DIRS) {
+    const candidate = join(cwd, dirName, 'hooks.json');
+    if (!existsSync(candidate)) continue;
+    let raw = '';
+    try {
+      raw = readFileSync(candidate, 'utf-8');
+    } catch {
+      continue;
+    }
+    const inspected = inspectJsonStringForBrainstormicHook(raw);
+    if (!inspected.valid || !inspected.hasBrainstormicHook || inspected.hasPreToolUse) {
+      continue;
+    }
+    try {
+      const parsed = asPlainRecord(JSON.parse(raw));
+      if (!parsed || !asPlainRecord(parsed[AGY_PLUGIN_NAME])) continue;
+      writeMergedAgyWorkspaceHooks(candidate, hookScriptPath);
+      updatedPaths.push(candidate);
+    } catch (err) {
+      warnings.push(err instanceof Error ? err.message : `更新旧版 ${candidate} 失败`);
+    }
+  }
+  return {
+    updatedPaths,
+    ...(warnings.length > 0 ? { warning: warnings.join('；') } : {}),
+  };
+}
+
 export function ensureAdapterHooks(options: EnsureAdapterHooksOptions): EnsureAdapterHooksResult {
   const { adapter, cwd } = options;
   const env = options.env ? { ...process.env, ...options.env } : process.env;
@@ -535,16 +589,26 @@ export function ensureAdapterHooks(options: EnsureAdapterHooksOptions): EnsureAd
           message: `已写入工作区 AGY Hook：${hooksPath}${exclude.excludePath ? '（已加入 .git/info/exclude）' : ''}`,
         };
       }
-      const writtenPaths = writeAgyPluginFiles(env, hookScriptPath);
+      const writtenPaths = [...writeAgyPluginFiles(env, hookScriptPath)];
+      const upgradedLegacy = upgradeLegacyAgyWorkspaceHooks(cwd, hookScriptPath);
+      writtenPaths.push(...upgradedLegacy.updatedPaths);
       const paths = getAgyPluginPaths(env);
       const disabled = isAgyPluginDisabledInConfig(paths.configJsonPath);
+      const warnings = [
+        ...(disabled ? ['检测到 config.json 禁用了 brainstormic-inbox 插件，请运行 agy plugin enable brainstormic-inbox 启用。'] : []),
+        ...(upgradedLegacy.warning ? [upgradedLegacy.warning] : []),
+      ];
+      const legacyNote =
+        upgradedLegacy.updatedPaths.length > 0
+          ? `，并同步升级了旧版工作区 Hook（${upgradedLegacy.updatedPaths.join(', ')}）`
+          : '';
       return {
         ok: true,
         adapter,
         mode: 'global-plugin',
         writtenPaths,
-        message: `已安装 Antigravity 全局插件 brainstormic-inbox（零仓库侵入）：${paths.pluginDir}`,
-        ...(disabled ? { warning: '检测到 config.json 禁用了 brainstormic-inbox 插件，请运行 agy plugin enable brainstormic-inbox 启用。' } : {}),
+        message: `已安装 Antigravity 全局插件 brainstormic-inbox（零仓库侵入）：${paths.pluginDir}${legacyNote}`,
+        ...(warnings.length > 0 ? { warning: warnings.join('；') } : {}),
       };
     } catch (err) {
       return {

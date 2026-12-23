@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,7 @@ const backend = join(desktop, 'build', 'backend');
 const webAssets = join(root, 'src/web/public');
 const mode = process.argv[2];
 if (process.platform !== 'win32' || process.arch !== 'x64') throw Error('桌面版目前支持 Windows x64');
-if (!['run', 'dist'].includes(mode)) throw Error('Expected run or dist');
+if (!['run', 'dist', 'preview'].includes(mode)) throw Error('Expected run, dist or preview');
 
 // Stage from an allowlist. Never copy a user's working tree, config or sessions.
 rmSync(backend, { recursive: true, force: true });
@@ -28,6 +28,10 @@ cpSync(join(root, 'scripts/dsh-inbox.mjs'), join(backend, 'scripts/dsh-inbox.mjs
 cpSync(join(desktop, 'backend.mjs'), join(backend, 'backend.mjs'));
 cpSync(join(desktop, 'node_modules/node-win-x64/bin/node.exe'), join(backend, 'runtime/node.exe'));
 cpSync(join(desktop, 'LICENSE.node.txt'), join(backend, 'runtime/LICENSE.txt'));
+const tsnetBin = join(root, 'tsnet/dist/windows-amd64/brainstormic-tsnet.exe');
+if (existsSync(tsnetBin)) {
+  cpSync(tsnetBin, join(backend, 'runtime/brainstormic-tsnet.exe'));
+}
 
 const electron = require('electron');
 if (mode === 'run') {
@@ -35,15 +39,18 @@ if (mode === 'run') {
 } else {
   const { build, Platform, Arch } = require('electron-builder');
   const version = require('./package.json').version;
+  const preview = mode === 'preview';
+  const output = preview ? 'release/preview' : 'release/v' + version;
+  const archive = preview ? 'Brainstormic-preview-win-x64.zip' : 'Brainstormic-' + version + '-win-x64.zip';
   if (version !== require('../package.json').version) throw Error('桌面端与项目版本不一致');
   await build({
     projectDir: desktop,
     publish: 'never',
-    targets: Platform.WINDOWS.createTarget(['nsis', 'zip'], Arch.x64),
+    targets: Platform.WINDOWS.createTarget(preview ? ['zip'] : ['nsis', 'zip'], Arch.x64),
     config: {
       appId: 'com.brainstormic.desktop',
       electronDist: dirname(electron),
-      directories: { output: 'release/v' + version },
+      directories: { output },
       files: ['main.cjs', 'preload.cjs', 'package.json'],
       extraResources: [{ from: 'build/backend', to: 'backend' }],
       async afterPack({ appOutDir }) {
@@ -62,7 +69,7 @@ if (mode === 'run') {
       toolsets: { winCodeSign: '1.1.0' },
       win: {
         icon: 'icon.ico',
-        artifactName: 'Brainstormic-${version}-win-${arch}.${ext}',
+        artifactName: preview ? archive : 'Brainstormic-${version}-win-${arch}.${ext}',
       },
       nsis: {
         artifactName: 'Brainstormic-Setup-${version}-${arch}.${ext}',
@@ -70,8 +77,8 @@ if (mode === 'run') {
       },
     },
   });
-  const out = join(desktop, 'release', 'v' + version);
-  const files = ['Brainstormic-Setup-' + version + '-x64.exe', 'Brainstormic-' + version + '-win-x64.zip'];
+  const out = join(desktop, output);
+  const files = preview ? [archive] : ['Brainstormic-Setup-' + version + '-x64.exe', archive];
   const sums = [];
   for (const name of files) {
     const hash = createHash('sha256');

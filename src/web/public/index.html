@@ -61,6 +61,8 @@
             新讨论室
           </button>
           <button id="btn-copy-session-id" class="session-id-pill hidden" type="button" title="点击复制完整 Session ID"></button>
+          <button id="btn-env-pill" class="topbar-env-pill hidden" type="button" title="当前工作区与运行环境，点击切换"></button>
+          <button id="btn-phone-pill" class="topbar-phone-pill hidden" type="button" title="当前讨论室手机连接状态，点击管理或撤销"></button>
         </div>
 
         <div class="topbar-right">
@@ -219,21 +221,30 @@
               <div class="popover popover-compact hidden" id="perm-popover"></div>
               <div class="popover popover-compact hidden" id="verify-popover"></div>
               <div class="popover popover-compact hidden" id="effort-popover"></div>
-              <div class="popover popover-brief hidden" id="brief-popover">
+              <div class="popover popover-compact hidden" id="health-popover"></div>
+              <div class="popover popover-brief popover-tray hidden" id="brief-popover">
                 <div class="brief-pop-head">
-                  <span>钉住的讨论背景 / 硬约束（每轮置顶注入，永不截断）</span>
+                  <span>AI 本轮视野 · 讨论背景与上下文</span>
                   <button type="button" class="mini-link" data-close-popovers>ESC</button>
                 </div>
-                <textarea
-                  id="brief-input"
-                  class="brief-textarea"
-                  rows="3"
-                  placeholder="例：技术栈限定单包 TypeScript；零外部数据库；优先考虑本地 CLI 可靠性..."
-                ></textarea>
-                <div class="brief-pop-foot">
-                  <button type="button" id="btn-clear-brief" class="mini-link">清空</button>
-                  <button type="button" id="btn-save-brief" class="top-btn top-btn-accent">保存约束</button>
+                <div class="tray-section">
+                  <div class="tray-sec-head">
+                    <span class="tray-sec-title">1. 讨论背景 / 硬约束（每轮置顶注入，永不截断）</span>
+                  </div>
+                  <textarea
+                    id="brief-input"
+                    class="brief-textarea"
+                    rows="3"
+                    placeholder="例：技术栈限定单包 TypeScript；零外部数据库；优先考虑本地 CLI 可靠性..."
+                  ></textarea>
+                  <div class="brief-pop-foot">
+                    <button type="button" id="btn-clear-brief" class="mini-link">清空</button>
+                    <button type="button" id="btn-save-brief" class="top-btn top-btn-accent">保存约束</button>
+                  </div>
                 </div>
+                <div class="tray-section" id="tray-memory-sec"></div>
+                <div class="tray-section" id="tray-window-sec"></div>
+                <div class="tray-section" id="tray-threads-sec"></div>
               </div>
 
               <!-- Pinned Brief Active Strip (only visible when non-empty in Free mode) -->
@@ -327,8 +338,8 @@
                   <button type="button" id="btn-perm-trigger" class="foot-btn" title="切换执行权限档位">
                     <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span id="perm-trigger-label"> 只读</span>
                   </button>
-                  <button type="button" id="btn-brief-trigger" class="foot-btn" title="钉住讨论背景或硬约束">
-                    <svg class="icon" aria-hidden="true"><use href="#i-pin"/></svg>背景
+                  <button type="button" id="btn-brief-trigger" class="foot-btn" title="查看与管理 AI 本轮视野（讨论背景、项目记忆、上下文窗口与成员线程）">
+                    <svg class="icon" aria-hidden="true"><use href="#i-pin"/></svg><span id="brief-trigger-label">视野</span><span class="tray-dot hidden" id="brief-trigger-dot"></span>
                   </button>
                 </div>
 
@@ -358,9 +369,15 @@
               <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
             </button>
           </div>
+          <div class="inspector-tabs" id="inspector-tabs" role="tablist" aria-label="讨论面板快捷切换">
+            <button type="button" role="tab" data-insp-tab="panel-rules" aria-selected="true">总览</button>
+            <button type="button" role="tab" data-insp-tab="panel-memory" aria-selected="false">结论·记忆</button>
+            <button type="button" role="tab" data-insp-tab="panel-files" aria-selected="false">文件<span class="insp-tab-badge hidden" id="tab-files-count"></span></button>
+            <button type="button" role="tab" data-insp-tab="panel-checks" aria-selected="false">检查<span class="insp-tab-dot hidden" id="tab-checks-dot"></span></button>
+          </div>
           <div class="insp-pane" id="panel-rules">
             <section class="panel-group">
-              <h3>当前会话</h3>
+              <h3>桌边材料</h3>
               <button type="button" class="panel-row" aria-controls="panel-memory">
                 <svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg>结论与记忆
                 <span id="memory-summary"></span>
@@ -369,9 +386,13 @@
                 <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>回复中的文件
                 <span id="files-summary">0 个</span>
               </button>
+              <button type="button" class="panel-row" aria-controls="panel-checks">
+                <svg class="icon" aria-hidden="true"><use href="#i-tools"/></svg>运行检查
+                <span id="checks-summary"></span>
+              </button>
             </section>
             <section class="panel-group">
-              <h3>本工作区的所有会话</h3>
+              <h3>房间规则与协作</h3>
               <label class="panel-row">默认回复者
                 <select id="cfg-fallback" title="没有 @ 成员时，由谁回复？">
                   <option value="last-responder">最近回复的成员</option>
@@ -391,20 +412,11 @@
                 <input id="cfg-auto-start-goals" type="checkbox" role="switch" aria-describedby="auto-start-goals-help" />
               </label>
               <p class="insp-help" id="auto-start-goals-help">默认关闭。开启后，可写房间可能自动改文件。只读提案仍可直启，不提升房间权限。</p>
-            </section>
-            <section class="panel-group">
-              <h3>当前工作区</h3>
               <button type="button" class="panel-row" aria-controls="panel-concurrency">同目录写入
                 <span id="concurrency-summary"></span>
               </button>
               <p class="insp-help" id="concurrency-risk" hidden>并行写入可能互相覆盖文件，重叠回合无法单独回滚。</p>
             </section>
-            <div class="panel-group">
-              <button type="button" class="panel-row" aria-controls="panel-checks">
-                <svg class="icon" aria-hidden="true"><use href="#i-tools"/></svg>运行检查
-                <span id="checks-summary"></span>
-              </button>
-            </div>
           </div>
           <div class="insp-pane" id="panel-concurrency" aria-label="同目录写入" hidden>
             <section class="insp-sec">
@@ -427,8 +439,11 @@
             <section id="file-reader" hidden>
               <div class="file-toolbar">
                 <button type="button" id="file-back">返回文件列表</button>
-                <button type="button" id="file-render" aria-haspopup="dialog" aria-controls="html-preview" hidden>交互预览</button>
-                <a id="file-download" hidden>下载</a>
+                <span class="file-toolbar-actions">
+                  <button type="button" id="file-render" aria-haspopup="dialog" aria-controls="html-preview" hidden>交互预览</button>
+                  <button type="button" id="file-reveal" title="在系统文件管理器中定位该文件" hidden>在目录中打开</button>
+                  <a id="file-download" hidden>下载</a>
+                </span>
               </div>
               <h3 id="file-path"></h3>
               <p id="file-status" role="status" class="insp-help"></p>
@@ -610,12 +625,15 @@
         <div class="git-dialog-head"><h2 id="memory-heading">新增记忆</h2></div>
         <div class="git-dialog-body">
           <p id="memory-context"></p>
+          <label>正文<textarea name="content" rows="4" maxlength="1200" required placeholder="写下一条可复用的架构决策、硬约束或踩坑经验…"></textarea></label>
           <label>类型<select name="kind"><option value="decision">决策</option><option value="constraint">约束</option><option value="lesson">经验</option></select></label>
-          <label>内容<textarea name="content" rows="4" maxlength="1200" required></textarea></label>
-          <label>原因<input name="reason" maxlength="500"></label>
-          <label>主题（逗号分隔）<input name="topics"></label>
-          <label>相关文件（每行一个）<textarea name="files" rows="2"></textarea></label>
           <label><input name="pinned" type="checkbox"> 常驻约束（总计最多 1500 字符）</label>
+          <details id="memory-more" class="memory-more">
+            <summary>补充原因、主题与相关文件（可选）</summary>
+            <label>原因<input name="reason" maxlength="500"></label>
+            <label>主题（逗号分隔）<input name="topics"></label>
+            <label>相关文件（每行一个）<textarea name="files" rows="2"></textarea></label>
+          </details>
           <p role="alert"></p>
         </div>
         <div class="git-dialog-foot"><button type="button" class="top-btn">取消</button><button type="submit" class="btn-primary-act">确认保存</button></div>
@@ -735,25 +753,6 @@
             <button id="wf-branches" hidden></button>
             <label>执行成员<select id="wf-member"></select></label>
             <label>本步任务<textarea id="wf-task" maxlength="4000" rows="4" placeholder="本步需要完成什么？"></textarea></label>
-            <div id="wf-delivery">
-              <label>输出格式<select id="wf-format">
-                <option value="text">自由文本</option>
-                <option value="json">JSON 对象</option>
-                <option value="decision">评审决策 · 通过或修改</option>
-                <option value="route">智能路由 · 选择一位专家</option>
-                <option value="assign">主从调度 · 分派子任务</option>
-                <option value="handoff">专家交接 · 作答或转交</option>
-                <option value="swarm">自由协作 · 作答或传球</option>
-              </select></label>
-              <label id="wf-retry-label" hidden>评审要求修改时<select id="wf-retry">
-                <option value="0">按下游连线分流</option>
-                <option value="1">上游返工，最多 1 次</option>
-                <option value="2">上游返工，最多 2 次</option>
-                <option value="3">上游返工，最多 3 次</option>
-              </select></label>
-              <div id="wf-format-note" class="wf-info" hidden></div>
-              <label id="wf-approval-label"><input type="checkbox" id="wf-approval" />交付前需要人工审批</label>
-            </div>
             <label id="wf-parent-label">上游节点<select id="wf-parent"></select></label>
             <div id="wf-parents"></div>
             <label id="wf-join-label" hidden>汇聚条件
@@ -765,9 +764,31 @@
               </select>
             </label>
             <label id="wf-min-label" hidden>至少成功数<select id="wf-min"></select></label>
-            <label id="wf-context-label">传递内容<select id="wf-context"><option value="both">用户原题和上游回答</option><option value="previous">仅上游回答</option></select></label>
             <div id="wf-input-note">首步接收用户原题</div>
             <button id="wf-insert">在此节点后插入并连线</button>
+            <details id="wf-node-advanced" class="wf-node-advanced">
+              <summary id="wf-adv-summary">高级编排 · 自由文本</summary>
+              <div id="wf-delivery">
+                <label>输出格式<select id="wf-format">
+                  <option value="text">自由文本</option>
+                  <option value="json">JSON 对象</option>
+                  <option value="decision">评审决策 · 通过或修改</option>
+                  <option value="route">智能路由 · 选择一位专家</option>
+                  <option value="assign">主从调度 · 分派子任务</option>
+                  <option value="handoff">专家交接 · 作答或转交</option>
+                  <option value="swarm">自由协作 · 作答或传球</option>
+                </select></label>
+                <label id="wf-retry-label" hidden>评审要求修改时<select id="wf-retry">
+                  <option value="0">按下游连线分流</option>
+                  <option value="1">上游返工，最多 1 次</option>
+                  <option value="2">上游返工，最多 2 次</option>
+                  <option value="3">上游返工，最多 3 次</option>
+                </select></label>
+                <div id="wf-format-note" class="wf-info" hidden></div>
+                <label id="wf-approval-label"><input type="checkbox" id="wf-approval" />交付前需要人工审批</label>
+              </div>
+              <label id="wf-context-label">传递内容<select id="wf-context"><option value="both">用户原题和上游回答</option><option value="previous">仅上游回答</option></select></label>
+            </details>
           </section>
           <div class="wf-info">每步独立只读，只接收指定输入。不同成员最多 4 路并发，同一成员排队执行。满足汇聚条件后会停止不再需要的分支。</div>
         </aside>

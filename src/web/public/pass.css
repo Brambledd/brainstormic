@@ -26,6 +26,77 @@
 .pass-ghost, .pass-rail { position: fixed; z-index: 2000; }
 .pass-ghost { pointer-events: none; padding: 8px 12px; max-width: min(330px, 80vw); }
 .pass-rail { left: 8px; top: 10vh; width: min(260px, 48vw); max-height: 78vh; overflow: auto; }
+.pass-buckets {
+  position: fixed;
+  right: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2000;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: pass-buckets-in 0.14s ease-out;
+}
+@keyframes pass-buckets-in {
+  from { opacity: 0; transform: translate(16px, -50%); }
+  to { opacity: 1; transform: translate(0, -50%); }
+}
+.pass-bucket {
+  width: 128px;
+  min-height: 112px;
+  padding: 14px 12px;
+  border-radius: 16px;
+  border: 1.5px dashed var(--border-bright);
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 12px 32px rgba(35, 38, 43, 0.14);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-align: center;
+  transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
+}
+.pass-bucket-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-input);
+  color: var(--accent-ink);
+}
+.pass-bucket-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.pass-bucket-sub {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+.pass-bucket.pass-over {
+  outline: none !important;
+  border-style: solid;
+  border-color: var(--accent-ink);
+  background: #f0f4f8 !important;
+  transform: scale(1.05);
+  box-shadow: 0 16px 36px rgba(35, 38, 43, 0.2);
+}
+.pass-bucket-brief.pass-over .pass-bucket-icon {
+  background: var(--accent-ink);
+  color: #fff;
+}
+.pass-bucket-memory.pass-over .pass-bucket-icon {
+  background: #3d6b57;
+  color: #fff;
+}
+.pass-bucket-memory.pass-over {
+  border-color: #3d6b57;
+  background: #eef6f2 !important;
+}
 #pass-picker, #pass-conflict { width: min(390px, 92vw); max-height: 78dvh; margin: auto; }
 #pass-picker::backdrop, #pass-conflict::backdrop { background: #23262b30; }
 #pass-picker header { display: flex; justify-content: space-between; align-items: center; }

@@ -8,6 +8,7 @@ import {
   chooseWorkspace,
   getRememberedMembersForWorkspace,
   initWorkspaces,
+  renderTopbarEnvPills,
   renderWorkspaceGroupedList,
   saveRememberedMembersForWorkspace,
   selectWorkspace,
@@ -18,6 +19,7 @@ import { openMail } from './room-mail.js';
 let hooks = {
   openNodeStudio: () => {},
   openEffortPopover: () => {},
+  openHealthPopover: () => {},
   insertIntoComposer: () => {},
   onRightModeChange: () => {},
 };
@@ -249,6 +251,7 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
 
 export function renderSessionList() {
   el.btnWorkspaces.classList.toggle('hidden', !state.workspacesEnabled);
+  renderTopbarEnvPills();
 
   if (state.workspacesEnabled && Array.isArray(state.workspaces) && state.workspaces.length > 0) {
     renderWorkspaceGroupedList({ renderSessionCard: buildSessionCard });
@@ -333,6 +336,89 @@ function updateMemberEdges() {
   list.classList.toggle('more-right', list.scrollLeft + list.clientWidth < list.scrollWidth - 1);
 }
 
+function getAgentQuickIssue(agent, doctor) {
+  if (!doctor) return null;
+  if (!doctor.ok) {
+    return {
+      severity: 'error',
+      badge: '异常',
+      kind: 'cli-error',
+      title: `CLI 连接异常：${doctor.error || '未检测到可用命令'}（点击排查修复）`,
+      message: doctor.error || doctor.detail || '未检测到可用 CLI，可点击下方按钮重新检测或直接浏览选择可执行文件。',
+    };
+  }
+  const codexCaps = doctor.codexCapabilities;
+  const agyCaps = doctor.agyCapabilities;
+  if (
+    agent.adapter === 'codex' &&
+    codexCaps?.cliAvailable &&
+    (codexCaps.hookStatus === 'not-configured' ||
+      (codexCaps.hookStatus === 'configured' && codexCaps.hasBrainstormicHook === false))
+  ) {
+    return {
+      severity: 'warn',
+      badge: 'Hook',
+      kind: 'hook-install',
+      title: 'Codex 步间实时插话 Hook 未配置，点击一键配置',
+      message: codexCaps.hookStatus === 'not-configured'
+        ? '当前工作区未配置 .codex/hooks.json，步间插话会退化为回合结束接力。'
+        : '现有 .codex/hooks.json 未包含 Brainstormic 信箱脚本。',
+    };
+  }
+  if (
+    agent.adapter === 'agy' &&
+    agyCaps?.cliAvailable &&
+    (agyCaps.hookStatus === 'not-configured' ||
+      (agyCaps.hookStatus === 'configured' && (!agyCaps.hasBrainstormicHook || !agyCaps.hasPreToolUse)))
+  ) {
+    return {
+      severity: 'warn',
+      badge: 'Hook',
+      kind: 'hook-install',
+      title: 'AGY 步间实时插话 Hook 待配置，点击一键安装',
+      message: agyCaps.hookStatus === 'not-configured'
+        ? '尚未安装 AGY 步间实时插话插件，可一键安装到用户全局插件目录（零仓库侵入）。'
+        : 'AGY 步间插件需更新以支持 PreToolUse 紧急拦截。',
+    };
+  }
+  if (agent.adapter === 'agy' && agyCaps?.hookStatus === 'disabled') {
+    return {
+      severity: 'warn',
+      badge: '插件禁用',
+      kind: 'agy-enable',
+      title: 'AGY 插件 brainstormic-inbox 已被禁用，点击查看启用命令',
+      message: '全局插件 brainstormic-inbox 当前处于禁用状态，启用后即可支持步间实时插话。',
+    };
+  }
+  if (codexCaps?.hookStatus === 'untrusted' && codexCaps?.projectTrustState !== 'untrusted') {
+    return {
+      severity: 'warn',
+      badge: '未信任',
+      kind: 'codex-trust',
+      title: '当前目录尚未被 Codex 信任，步间 Hook 暂未生效',
+      message: 'Codex 尚未信任当前工作区，步间插话已回退为回合结束接力。在当前目录终端运行一次信任命令即可启用。',
+    };
+  }
+  return null;
+}
+
+async function installHookForAgent(agent) {
+  const data = await apiFetch('/api/hooks/install', {
+    method: 'POST',
+    body: JSON.stringify({ agentId: agent.id }),
+  });
+  if (Array.isArray(data.reports)) {
+    for (const r of data.reports) {
+      if (r?.agent?.id && r?.health) state.doctorById.set(r.agent.id, r.health);
+    }
+    renderNodesAndInspector();
+  } else {
+    void runDoctorCheck(true);
+  }
+  if (data.result?.warning) toast(data.result.warning, 'info');
+  else toast(data.result?.message || '已配置步间实时插话 Hook');
+}
+
 export function renderNodesAndInspector() {
   if (!state.config) return;
   const allAgents = state.config.agents || [];
@@ -349,6 +435,13 @@ export function renderNodesAndInspector() {
   const checks = document.getElementById('checks-summary');
   const reports = agents.map(agent => state.doctorById.get(agent.id)).filter(Boolean);
   const failed = reports.filter(report => !report.ok).length;
+  const issues = agents.map(agent => getAgentQuickIssue(agent, state.doctorById.get(agent.id))).filter(Boolean);
+  const hasErrorIssue = issues.some(i => i.severity === 'error');
+  const checksDot = document.getElementById('tab-checks-dot');
+  if (checksDot) {
+    checksDot.classList.toggle('hidden', issues.length === 0);
+    checksDot.classList.toggle('is-error', hasErrorIssue);
+  }
   checks.classList.toggle('error', failed > 0);
   checks.textContent = !agents.length ? '暂无成员'
     : failed ? failed + ' 位成员异常'
@@ -364,15 +457,18 @@ export function renderNodesAndInspector() {
     const color = visual.color;
     const activeTurn = state.activeTurns.get(agent.id);
     const doctor = state.doctorById.get(agent.id);
+    const issue = getAgentQuickIssue(agent, doctor);
 
     const ledClass = activeTurn
       ? 'led-amber led-pulse'
       : doctor && !doctor.ok
         ? 'led-red'
-        : 'led-green';
+        : issue?.severity === 'warn'
+          ? 'led-amber'
+          : 'led-green';
 
     const pill = document.createElement('div');
-    pill.className = `node-pill ${activeTurn ? 'running' : ''}`;
+    pill.className = `node-pill ${activeTurn ? 'running' : ''} ${issue ? `has-issue has-${issue.severity}` : ''}`.trim();
     pill.dataset.agentId = agent.id;
     pill.style.setProperty('--node-color', color);
     const docTag = doctor ? (doctor.ok ? `(${doctor.version || 'ready'})` : '(离线)') : '';
@@ -387,9 +483,20 @@ export function renderNodesAndInspector() {
     const effortHtml = showEffortBadge
       ? `<button type="button" class="pill-effort ${effort === 'auto' && !fast ? 'is-auto' : ''}" title="${tuning} · ${escapeAttr(effort)}">${fast ? 'Fast ' : ''}${effort === 'auto' ? '<svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>' : escapeAttr(effort)}</button>`
       : '';
-    pill.innerHTML = `<button type="button" class="node-toggle"><span class="led ${ledClass}"></span><span>${escapeAttr(agent.name)}</span></button>${effortHtml}`;
+    const issueHtml = issue
+      ? `<button type="button" class="pill-issue pill-issue-${issue.severity}" title="${escapeAttr(issue.title)}">${escapeAttr(issue.badge)}</button>`
+      : '';
+    pill.innerHTML = `<button type="button" class="node-toggle"><span class="led ${ledClass}"></span><span>${escapeAttr(agent.name)}</span></button>${issueHtml}${effortHtml}`;
 
     pill.addEventListener('click', (e) => {
+      if (e.target.closest('.pill-issue')) {
+        e.stopPropagation();
+        hooks.openHealthPopover(agent, issue, {
+          onRunDoctor: () => runDoctorCheck(true),
+          onInstallHook: () => installHookForAgent(agent),
+        });
+        return;
+      }
       if (e.target.closest('.pill-effort')) {
         e.stopPropagation();
         hooks.openEffortPopover(agent);
@@ -635,6 +742,18 @@ export async function runDoctorCheck(silent = false) {
   }
 }
 
+function syncInspectorTabs(activePaneId) {
+  const mapped = activePaneId === 'panel-concurrency' ? 'panel-rules' : activePaneId;
+  for (const tab of document.querySelectorAll('#inspector-tabs [data-insp-tab]')) {
+    tab.setAttribute('aria-selected', String(tab.dataset.inspTab === mapped));
+  }
+}
+
+export function openInspectorTab(paneId = 'panel-rules') {
+  setRightPanelMode('inspector');
+  showInspectorPage(paneId, false);
+}
+
 function showInspectorPage(id = 'panel-rules', focus = true) {
   const home = document.getElementById('panel-rules');
   const back = document.getElementById('inspector-back');
@@ -648,6 +767,7 @@ function showInspectorPage(id = 'panel-rules', focus = true) {
   }
   back.hidden = next === home;
   document.getElementById('inspector-title').textContent = next.getAttribute('aria-label') || '讨论面板';
+  syncInspectorTabs(next.id);
   if (focus) (next === home ? trigger || home.querySelector('button') : back).focus();
 }
 
@@ -655,6 +775,15 @@ function bindInspectorNavigation() {
   const back = document.getElementById('inspector-back');
   for (const row of document.querySelectorAll('#panel-rules [aria-controls]')) {
     row.addEventListener('click', () => showInspectorPage(row.getAttribute('aria-controls')));
+  }
+  for (const tab of document.querySelectorAll('#inspector-tabs [data-insp-tab]')) {
+    tab.addEventListener('click', () => {
+      const targetId = tab.dataset.inspTab;
+      if (targetId !== 'panel-files' && !document.getElementById('panel-files').hidden && !document.getElementById('file-reader').hidden) {
+        document.getElementById('file-back').click();
+      }
+      showInspectorPage(targetId, false);
+    });
   }
   back.addEventListener('click', () => {
     if (!document.getElementById('panel-files').hidden && !document.getElementById('file-reader').hidden) {

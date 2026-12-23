@@ -1,6 +1,7 @@
+import { execFile, spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveSafeWorktreePath } from '../core/git/status.js';
 import { RequestError } from './workspace-runtime.js';
@@ -33,6 +34,119 @@ function workspacePath(root: string, reference: string): string {
   const safe = resolveSafeWorktreePath(root, rel);
   if (!safe.ok || safe.isSymlink) throw new RequestError(403, '不能预览工作区外的文件或符号链接。');
   return safe.absPath;
+}
+
+/** Validate and return the real absolute path of a previewable regular file inside the workspace. */
+export async function resolvePreviewFilePath(root: string, reference: string): Promise<string> {
+  const path = workspacePath(root, reference);
+  try {
+    const stat = await lstat(path, { bigint: true });
+    if (!stat.isFile()) throw new RequestError(400, '请选择普通文件。');
+    const [realRoot, realFile] = await Promise.all([realpath(root), realpath(path)]);
+    const rel = relative(realRoot, realFile).replace(/\\/g, '/');
+    if (!rel || isAbsolute(rel) || rel.startsWith('..') || restricted.test(rel)) {
+      throw new RequestError(403, '该路径不在可打开范围内。');
+    }
+    return realFile;
+  } catch (err) {
+    if (err instanceof RequestError) throw err;
+    throw new RequestError(404, '文件不存在、已移动或无法访问。');
+  }
+}
+
+// Fixed PowerShell helper calling Win32 SHOpenFolderAndSelectItems (same API as
+// Electron's shell.showItemInFolder). The target path arrives via UTF-8 stdin so
+// spaces, commas, quotes and Unicode paths never face shell/argument escaping issues.
+const WINDOWS_REVEAL_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+$target = [Console]::In.ReadToEnd().Trim()
+if (-not $target) { exit 1 }
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WinShellReveal {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
+    [DllImport("shell32.dll")]
+    static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr apidl, uint dwFlags);
+    [DllImport("shell32.dll")]
+    static extern void ILFree(IntPtr pidl);
+    public static int Reveal(string path) {
+        IntPtr pidl;
+        uint attr;
+        int hr = SHParseDisplayName(path, IntPtr.Zero, out pidl, 0, out attr);
+        if (hr != 0 || pidl == IntPtr.Zero) return hr != 0 ? hr : -1;
+        try {
+            return SHOpenFolderAndSelectItems(pidl, 0, IntPtr.Zero, 0);
+        } finally {
+            ILFree(pidl);
+        }
+    }
+}
+'@
+$hr = [WinShellReveal]::Reveal($target)
+if ($hr -ne 0) { exit 2 }
+`;
+
+function revealOnWindowsViaShellApi(filePath: string): Promise<void> {
+  const ps = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const encoded = Buffer.from(WINDOWS_REVEAL_SCRIPT, 'utf16le').toString('base64');
+  return new Promise<void>((resolveDone, rejectDone) => {
+    const child = execFile(
+      ps,
+      ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', encoded],
+      { windowsHide: true, timeout: 10_000, maxBuffer: 64 * 1024 },
+      (err) => {
+        if (err) rejectDone(err);
+        else resolveDone();
+      },
+    );
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(filePath, 'utf8');
+  });
+}
+
+/** Reveal a verified local workspace file in the host operating system's file manager. */
+export async function revealFileInFolder(filePath: string): Promise<void> {
+  if (/[\x00-\x1f]/.test(filePath)) {
+    throw new RequestError(400, '文件路径包含无法在资源管理器中打开的字符。');
+  }
+  const launch = (cmd: string, args: string[], opts: { verbatim?: boolean; hide?: boolean } = {}) =>
+    new Promise<void>((resolveDone, rejectDone) => {
+      const child = spawn(cmd, args, {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: opts.hide ?? false,
+        ...(opts.verbatim ? { windowsVerbatimArguments: true } : {}),
+      });
+      child.once('error', (err) => rejectDone(err));
+      child.once('spawn', () => {
+        child.unref();
+        resolveDone();
+      });
+    });
+
+  try {
+    if (process.platform === 'win32') {
+      const winPath = resolve(filePath).replace(/\//g, '\\');
+      try {
+        await revealOnWindowsViaShellApi(winPath);
+        return;
+      } catch {
+        // Fallback to explorer.exe with visible window if PowerShell is restricted.
+        if (winPath.includes('"')) throw new Error('quoted path');
+        const explorer = join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe');
+        await launch(explorer, [`/select,"${winPath}"`], { verbatim: true, hide: false });
+      }
+    } else if (process.platform === 'darwin') {
+      await launch('open', ['-R', filePath]);
+    } else {
+      await launch('xdg-open', [dirname(filePath)]);
+    }
+  } catch {
+    throw new RequestError(500, '无法调用系统文件管理器在目录中打开。');
+  }
 }
 
 /** Read only a bounded regular file. Never serve workspace files as web assets. */

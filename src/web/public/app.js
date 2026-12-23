@@ -3,7 +3,9 @@ import {
   closeAllPopovers,
   initComposer,
   insertIntoComposer,
+  openBriefPopover,
   openEffortPopover,
+  openHealthPopover,
   openMembersPopover,
   setComposerMode,
   setComposerQuote,
@@ -20,6 +22,7 @@ import {
 import {
   bindInspectorEvents,
   initInspector,
+  openInspectorTab,
   renderNodesAndInspector,
   restoreLayout,
   runDoctorCheck,
@@ -74,6 +77,7 @@ initTimeline({
   insertIntoComposer,
   setComposerQuote,
   openMembersPopover,
+  openBriefPopover,
   openNodeStudio,
   ensureAgentInRoom,
   openTurnSnapshot,
@@ -83,6 +87,7 @@ initTimeline({
 initInspector({
   openNodeStudio,
   openEffortPopover,
+  openHealthPopover,
   insertIntoComposer,
   onRightModeChange: (next, prev) => {
     if (prev === 'git' && next !== 'git') void reportGitPresence(false);
@@ -94,6 +99,7 @@ initComposer({
   openNodeStudio,
   openRolePresets,
   openGitPanel: () => openGitPanel('repo'),
+  openInspectorTab,
   renderContextRibbon,
   setTokenPopoverOpen,
   closeNodeStudio,

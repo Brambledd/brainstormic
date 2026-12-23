@@ -26,13 +26,15 @@ import type {
   WorkspaceConcurrencyMode,
 } from '../core/types.js';
 import { handleGitRoute } from './git.js';
-import { readPreviewFile } from './file-preview.js';
+import { readPreviewFile, resolvePreviewFilePath, revealFileInFolder } from './file-preview.js';
 import { validateCliCommandInput } from '../adapters/process.js';
 import { createFolderPicker, pickCliExecutable } from './folder-picker.js';
 import { WorkspaceHub } from './workspace-hub.js';
 import { RequestError } from './workspace-runtime.js';
 import { WslSession, type WslLauncher } from './wsl-session.js';
 import { PhoneAccess, phoneHost } from './phone.js';
+import { PhoneTailnet, type PhoneTailnetController } from './phone-tailnet.js';
+import { RoomPhone } from './room-phone.js';
 
 export interface WebServerOptions {
   readonly config: BrainstormConfig;
@@ -61,8 +63,12 @@ export interface WebServerOptions {
   readonly workspaceRegistryDir?: string;
   /** Desktop integration. Tests supply an isolated picker. */
   readonly pickFolder?: (signal: AbortSignal) => Promise<string | null>;
+  /** Reveal a workspace file in the local OS file manager. Tests may override. */
+  readonly revealFile?: (filePath: string) => Promise<void>;
   /** Desktop integration for selecting a local CLI executable. Tests supply an isolated picker. */
   readonly pickCliFile?: (signal: AbortSignal) => Promise<string | null>;
+  /** Optional embedded Tailscale controller for cross-network phone pairing (tests may inject a mock). */
+  readonly phoneTailnet?: PhoneTailnetController;
   /** Per-process secret injected by the desktop main process, never by the page. */
   readonly desktopToken?: string;
   /** Allow an isolated distribution launcher in integration tests. */
@@ -296,6 +302,20 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     isRemote: remote,
     workspaceRegistryDir: options.workspaceRegistryDir,
   });
+  const phoneTailnet = remote
+    ? undefined
+    : (options.phoneTailnet ??
+      new PhoneTailnet({
+        stateDir: options.configPath ? join(dirname(options.configPath), 'tsnet') : undefined,
+      }));
+  const roomPhone = remote
+    ? undefined
+    : new RoomPhone(hub, readJsonBody, sendJson, phoneTailnet, () => {
+        hub.broadcastStateSync();
+      });
+  if (roomPhone) {
+    hub.setPhoneLinkProvider((wsId, sessionId) => roomPhone.getLinkSummary(wsId, sessionId));
+  }
   // Bound replay state to this server, workspace, and session. Never cache message plaintext.
   const admissions = new Map<string, { digest: string; receipt: object }>();
 
@@ -628,6 +648,18 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/phone/room') {
+        if (!roomPhone || !view || !headerWorkspace || !expected || headerEpoch === undefined ||
+            req.headers.origin !== 'http://' + req.headers.host) {
+          throw new RequestError(403, '请在本机讨论室管理手机连接。');
+        }
+        const scope = hub.resolveScope({ view, workspaceId: headerWorkspace, sessionId: expected, epoch: headerEpoch });
+        const body = await readJsonBody(req, 2048);
+        hub.assertScopeMatches(scope);
+        sendJson(res, 200, await roomPhone.manage(scope, body));
+        return;
+      }
+
       // ── Scoped Workspace & Room Resolution ────────────────────────────────
       const capturedScope = hub.resolveScope({
         view,
@@ -665,6 +697,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const isSafePost =
           pathname === '/api/stop' ||
           gitRead ||
+          pathname === '/api/files/preview' ||
+          pathname === '/api/files/reveal' ||
           pathname === '/api/agents/test' ||
           pathname === '/api/agents/discover-cli';
         checkRoom(!isSafePost);
@@ -687,6 +721,24 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           'Cache-Control': 'no-store',
         });
         res.end(data);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/files/reveal') {
+        if (remote) {
+          throw new RequestError(403, '远程访问模式下不支持打开本机目录。');
+        }
+        const { messageId, reference } = await readBody(false);
+        const message = room.getMessages().find(m => m.id === messageId && m.role === 'agent');
+        if (!message || typeof reference !== 'string' || !reference || reference.length > 4096 ||
+            (!message.content.includes(reference) && !message.content.includes(JSON.stringify(reference)))) {
+          throw new RequestError(403, '请从当前讨论室的智能体回复中选择文件。');
+        }
+        const targetRoot = runtime.getRoomExecutionRootState(room, true);
+        const absPath = await resolvePreviewFilePath(targetRoot.cwd, reference);
+        checkRoom(false);
+        await (options.revealFile ?? revealFileInFolder)(absPath);
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -869,8 +921,16 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
               msg.meta?.compactionOutput || body.action !== 'create')) throw new RequestError(409, '消息不可用');
           const changed = changeMemory(runtime.cwd, root, body as unknown as MemoryInput,
             msg ? evidence(room.sessionId, msg) : undefined);
+          let entry;
+          if (changed && body.action === 'create') {
+            const latest = readMemories(runtime.cwd)
+              .list(root)
+              .filter(e => e.status === 'active')
+              .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+            if (latest) entry = latest;
+          }
           if (changed) hub.broadcastStateSync(runtime);
-          sendJson(res, 200, { changed });
+          sendJson(res, 200, entry ? { changed, entry } : { changed });
           return;
         }
         const store = readMemories(runtime.cwd);
@@ -1962,6 +2022,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     async close() {
       clearInterval(heartbeatTimer);
       phone?.close();
+      roomPhone?.close();
+      phoneTailnet?.dispose();
       wsl?.dispose();
       picker?.abort();
       await hub.dispose();

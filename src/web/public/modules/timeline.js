@@ -22,7 +22,6 @@ import {
   getRoomAgents,
   isAgentInRoom,
   PERM_META,
-  resetAgentNativeContext,
   state,
   toast,
 } from './state.js';
@@ -940,7 +939,12 @@ function appendMessageCard(msg, scroll = true, retained) {
     ${processHtml}
     <div class="md-body">${msg.meta?.evaluation && msg.meta?.runId && turnStatus !== 'failed' && turnStatus !== 'canceled'
       ? '<details><summary>查看评审原文</summary><pre>' + escapeAttr(msg.content) + '</pre></details>'
-      : renderMarkdown(msg.content, { files: msg.role === 'agent' })}</div>
+      : renderMarkdown(
+          msg.role === 'agent'
+            ? msg.content.replace(/(?:\r?\n)+(?: {0,3}(?:`{3,}|~{3,})[ \t]*(?:json|xml)?[ \t]*\r?\n)? {0,3}<commit-notes>[\s\S]{0,16384}?<\/commit-notes>(?:\r?\n {0,3}(?:`{3,}|~{3,})[ \t]*)?\s*$/i, '')
+            : msg.content,
+          { files: msg.role === 'agent' },
+        )}</div>
     ${deltaCardHtml}
     ${isLongCard ? '<button type="button" class="msg-expand-footer hidden">展开完整内容 ▾</button>' : ''}
     ${hoverBarHtml}
@@ -1641,6 +1645,16 @@ export function renderLiveBay() {
 
 const dismissedRounds = new Map();
 
+function pickDefaultVerifier() {
+  const list = state.verifiers || [];
+  if (!list.length) return null;
+  return (
+    list.find(v => v.autoInRoundtable) ||
+    list.find(v => /typecheck|test/i.test(`${v.id} ${v.name}`)) ||
+    list[0]
+  );
+}
+
 export function renderContextRibbon() {
   const bar = el.contextRibbon;
   const hide = () => {
@@ -1657,8 +1671,12 @@ export function renderContextRibbon() {
   if (dismissedRounds.get(scope) === round) return hide();
 
   const pending = computePendingAgents();
-  let label, action, endpoint;
   const targets = document.createElement('select');
+  let label = '';
+  let primaryAction = null; // { text, run }
+  let secondaryAction = null; // { text, run }
+  let hintTag = '';
+
   if (pending.length && user) {
     const names = pending.map(a => resolveAgentDisplayName(a.id, a.name));
     label = pending.length === 1 ? names[0] + ' 尚未完成回答' : pending.length + ' 位成员未完成回答';
@@ -1667,40 +1685,172 @@ export function renderContextRibbon() {
       targets.add(new Option('全部未完成成员', ''));
       pending.forEach((a, i) => targets.add(new Option(names[i], a.id)));
     }
-    action = '继续补答';
-    endpoint = '/api/continue';
+    hintTag = 'continue:' + pending.map(a => a.id).join(',');
+    primaryAction = {
+      text: '继续补答',
+      run: async () => {
+        await apiFetch('/api/continue', {
+          method: 'POST',
+          body: JSON.stringify({
+            replyToSeq: user.seq,
+            agentIds: targets.value ? [targets.value] : pending.map(a => a.id),
+          }),
+        });
+      },
+    };
   } else if (state.pingPongHit) {
     label = '检测到连续交锋';
-    action = '总结分歧';
-    endpoint = '/api/summarize';
+    hintTag = 'pingpong';
+    primaryAction = {
+      text: '总结分歧',
+      run: async () => {
+        await apiFetch('/api/summarize', { method: 'POST', body: '{}' });
+      },
+    };
   } else {
-    const latest = state.messages.findLast(m => m.role === 'agent' && m.meta?.diagnostics?.promptSummary);
-    const dropped = latest?.meta.diagnostics.promptSummary.droppedMessages || 0;
-    if (dropped < 8 || latest.seq <= (state.compaction?.upToSeq || 0) ||
-        latest.seq < (user?.seq || 0) || state.messages.some(m => m.phase === 'session:compaction' && m.seq > latest.seq)) return hide();
-    label = '本次上下文已省略 ' + dropped + ' 条消息';
-    label += '，可用 /recall 按序号补读';
-    action = '压缩全室历史';
-    endpoint = '/api/compact';
+    // Priority 3: Post-edit verify -> Git review closeout flow
+    const latestEdit = state.messages.findLast(
+      m => m.role === 'agent' && m.seq > (user?.seq || 0) && Number(m.meta?.workspaceChanges?.changedFiles || 0) > 0,
+    );
+    const changedCount = Number(latestEdit?.meta?.workspaceChanges?.changedFiles || 0);
+    const latestVerify = latestEdit
+      ? state.messages.findLast(m => m.phase === 'verify:report' && m.meta?.verification && m.seq > latestEdit.seq)
+      : null;
+
+    if (latestEdit && changedCount > 0) {
+      const report = latestVerify?.meta?.verification;
+      if (!report) {
+        const verifier = state.executionAvailable ? pickDefaultVerifier() : null;
+        if (verifier) {
+          label = `本轮改动了 ${changedCount} 个文件，建议先运行验证再提交`;
+          hintTag = `post-edit-verify:${latestEdit.seq}:${verifier.id}`;
+          primaryAction = {
+            text: `运行 ${verifier.name}`,
+            run: async () => {
+              await apiFetch('/api/verify', {
+                method: 'POST',
+                body: JSON.stringify({ verifierId: verifier.id }),
+              });
+            },
+          };
+          if (state.git?.supported) {
+            secondaryAction = {
+              text: '查看改动 / Git',
+              run: () => { hooks.openGitPanel(); },
+            };
+          }
+        } else if (state.git?.supported) {
+          label = `本轮改动了 ${changedCount} 个文件，可审查改动并提交`;
+          hintTag = `post-edit-git:${latestEdit.seq}`;
+          primaryAction = {
+            text: '打开 Git 审查',
+            run: () => { hooks.openGitPanel(); },
+          };
+        }
+      } else if (!report.ok) {
+        const agent = (state.config?.agents || []).find(a => a.id === latestEdit.senderId);
+        const displayName = resolveAgentDisplayName(latestEdit.senderId, latestEdit.senderName);
+        const handle = agent?.aliases?.[0] || `@${latestEdit.senderId}`;
+        label = `验证未通过（${report.name || '检查'}），可交给 ${displayName} 定位修复`;
+        hintTag = `post-verify-fail:${latestVerify.seq}`;
+        primaryAction = {
+          text: `发给 ${displayName} 修复`,
+          run: () => {
+            hooks.insertIntoComposer(`${handle} 验证（${report.name || '检查'}）未通过，请结合最新验证报错定位并修复。`);
+          },
+        };
+        if (state.git?.supported) {
+          secondaryAction = {
+            text: '查看改动 / Git',
+            run: () => { hooks.openGitPanel(); },
+          };
+        }
+      } else if (state.git?.supported) {
+        label = `验证已通过（${report.name || '检查'}），可审查 ${changedCount} 个改动文件并提交`;
+        hintTag = `post-verify-ok:${latestVerify.seq}`;
+        primaryAction = {
+          text: '打开 Git 审查',
+          run: () => { hooks.openGitPanel(); },
+        };
+      }
+    }
+
+    // Priority 4: Context compaction (dropped messages or high window usage)
+    if (!primaryAction) {
+      const latest = state.messages.findLast(m => m.role === 'agent' && m.meta?.diagnostics?.promptSummary);
+      const summary = latest?.meta?.diagnostics?.promptSummary;
+      const dropped = summary?.droppedMessages || 0;
+      const sample = summary?.windowSample;
+      const ratio = sample && sample.windowTokens > 0 ? sample.usedTokens / sample.windowTokens : 0;
+      const alreadyCompacted =
+        !latest ||
+        latest.seq <= (state.compaction?.upToSeq || 0) ||
+        latest.seq < (user?.seq || 0) ||
+        state.messages.some(m => m.phase === 'session:compaction' && m.seq > latest.seq);
+      if (!alreadyCompacted && (dropped >= 8 || ratio >= 0.78)) {
+        label = dropped >= 8
+          ? `本次上下文已省略 ${dropped} 条消息，可用 /recall 按序号补读`
+          : `当前上下文窗口已占用 ${Math.round(ratio * 100)}%，建议压缩整理历史`;
+        hintTag = `compact:${latest.seq}:${dropped}:${Math.round(ratio * 100)}`;
+        primaryAction = {
+          text: '压缩全室历史',
+          run: async () => {
+            await apiFetch('/api/compact', { method: 'POST', body: '{}' });
+          },
+        };
+      }
+    }
+
+    // Priority 5: Structured decision ledger ready to tidy to desk edge
+    if (!primaryAction && !state.strictBlind && state.decisionLedger && !state.pinnedBrief) {
+      const ledger = state.decisionLedger;
+      const count = (ledger.consensus?.length || 0) + (ledger.actionItems?.length || 0);
+      if (count > 0) {
+        label = `本轮已沉淀 ${count} 条讨论结论，可顺手收纳到桌边`;
+        hintTag = `ledger:${ledger.updatedAt || count}`;
+        primaryAction = {
+          text: '钉入背景',
+          run: async () => {
+            await apiFetch('/api/ledger/pin', { method: 'POST', body: '{}' });
+            toast('已将讨论结论钉入讨论背景');
+          },
+        };
+        if (state.projectMemory?.enabled !== false) {
+          secondaryAction = {
+            text: '提取候选记忆',
+            run: async () => {
+              const res = await apiFetch('/api/memory/promote', { method: 'POST', body: '{}' });
+              toast(
+                res.addedCount > 0
+                  ? `新增 ${res.addedCount} 条待确认记忆`
+                  : '没有新增候选，请检查记忆开关与已有条目',
+              );
+            },
+          };
+        }
+      }
+    }
   }
-  const key = JSON.stringify([scope, round, endpoint, label, pending.map(a => a.id)]);
+
+  if (!primaryAction) return hide();
+
+  const key = JSON.stringify([scope, round, hintTag, label]);
   if (bar.dataset.hint === key) return;
   bar.dataset.hint = key;
   bar.innerHTML = '<span class="ribbon-label"></span><div class="ribbon-actions">' +
     '<button type="button" class="ribbon-btn"></button>' +
     '<button type="button" class="mini-link" aria-label="本轮忽略建议">本轮忽略</button></div>';
   bar.querySelector('.ribbon-label').textContent = label;
+  const actionsWrap = bar.querySelector('.ribbon-actions');
   const button = bar.querySelector('.ribbon-btn');
+  const ignoreBtn = bar.querySelector('.mini-link');
   if (targets.length) button.before(targets);
-  button.textContent = action;
+  button.textContent = primaryAction.text;
   button.onclick = async () => {
     if (scope !== scopeKey() || button.disabled) return;
-    const payload = endpoint === '/api/continue' ? {
-      replyToSeq: user.seq, agentIds: targets.value ? [targets.value] : pending.map(a => a.id),
-    } : {};
     button.disabled = true;
     try {
-      await apiFetch(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+      await primaryAction.run();
       if (bar.dataset.hint === key) hide();
     } catch (err) {
       if (scope === scopeKey()) toast(err.message, 'error');
@@ -1708,7 +1858,25 @@ export function renderContextRibbon() {
       button.disabled = false;
     }
   };
-  bar.querySelector('.mini-link').onclick = () => {
+  if (secondaryAction) {
+    const secBtn = document.createElement('button');
+    secBtn.type = 'button';
+    secBtn.className = 'ribbon-btn ribbon-btn-secondary';
+    secBtn.textContent = secondaryAction.text;
+    secBtn.onclick = async () => {
+      if (scope !== scopeKey() || secBtn.disabled) return;
+      secBtn.disabled = true;
+      try {
+        await secondaryAction.run();
+      } catch (err) {
+        if (scope === scopeKey()) toast(err.message, 'error');
+      } finally {
+        secBtn.disabled = false;
+      }
+    };
+    actionsWrap.insertBefore(secBtn, ignoreBtn);
+  }
+  ignoreBtn.onclick = () => {
     dismissedRounds.set(scope, round);
     hide();
   };
@@ -1835,9 +2003,6 @@ export function renderTokenPopover() {
       }
       const durText = r.durationMs > 0 ? `${(r.durationMs / 1000).toFixed(1)}s` : '';
       const ttftText = typeof r.avgTtftMs === 'number' ? `首段思考或正文 ${(r.avgTtftMs / 1000).toFixed(2)}s` : '';
-      const nativeInfo = state.nativeSessions?.[r.senderId];
-      const canResetNative = Boolean(nativeInfo?.bound) && !state.activeTurns.has(r.senderId);
-      const isHeavyNative = (nativeInfo?.cumulativeTokens || 0) >= 500_000;
       const cacheRate = formatCacheHitRate(r);
       const cacheTip = cacheRate ? ` / ${cacheRate}` : '';
 
@@ -1854,11 +2019,7 @@ export function renderTokenPopover() {
           <div class="tok-row-sub">
             <span>${escapeAttr(subParts.join(' · '))}</span>
             ${cacheRate ? `<span>${cacheRate}</span>` : ''}
-            <span>${r.turns} 轮${ttftText ? ` · ${ttftText}` : ''}${durText ? ` · ${durText}` : ''}${
-              canResetNative
-                ? ` · <button type="button" class="mini-link tok-reset-btn" data-reset-agent="${escapeAttr(r.senderId)}" data-reset-name="${escapeAttr(visual.name)}" title="清空该成员原生 CLI 线程绑定，下轮轻装开启新线程（保留本讨论室消息）">${isHeavyNative ? '线程较重·重置' : '重置线程'}</button>`
-                : ''
-            }</span>
+            <span>${r.turns} 轮${ttftText ? ` · ${ttftText}` : ''}${durText ? ` · ${durText}` : ''}</span>
           </div>
         </div>
       `;
@@ -1871,23 +2032,15 @@ export function renderTokenPopover() {
       <span class="tok-head-total">${escapeAttr(formatTokenCount(total))} TOK · ${totalTurns} 轮</span>
     </div>
     <div class="tok-list">${rowsHtml}</div>
-    <div class="tok-foot">按当前会话每轮真实增量累计；长线程可点「重置线程」开启新会话而不丢失记录。</div>
+    <div class="tok-foot">
+      <span>按当前会话每轮真实增量累计</span>
+      <button type="button" class="mini-link tok-context-link" data-open-context-tray="1">管理视野与线程 →</button>
+    </div>
   `;
-  el.tokenPopover.querySelectorAll('.tok-reset-btn').forEach((btn) => {
-    btn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      const agentId = btn.dataset.resetAgent;
-      const name = btn.dataset.resetName || agentId;
-      if (!agentId) return;
-      btn.disabled = true;
-      try {
-        await resetAgentNativeContext(agentId, name);
-        renderTokenPopover();
-      } catch (err) {
-        btn.disabled = false;
-        toast(err.message, 'error');
-      }
-    });
+  el.tokenPopover.querySelector('[data-open-context-tray]')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setTokenPopoverOpen(false);
+    hooks.openBriefPopover?.();
   });
 }
 

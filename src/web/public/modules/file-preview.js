@@ -1,5 +1,5 @@
 import { renderMarkdown } from '../markdown.js';
-import { apiFetch, clipUtf16Safe, copyToClipboard, el, state } from './state.js';
+import { apiFetch, clipUtf16Safe, copyToClipboard, el, state, toast } from './state.js';
 import { csvOrder, decodePreviewText, parseCsv } from './csv.js';
 
 const byId = id => document.getElementById(id);
@@ -44,6 +44,11 @@ export function registerFileReferences(card, messageId) {
     item.append(name, dir);
     entries.set(path, item);
     byId('files-summary').textContent = entries.size + ' 个';
+    const tabCount = byId('tab-files-count');
+    if (tabCount) {
+      tabCount.textContent = String(entries.size);
+      tabCount.classList.toggle('hidden', entries.size === 0);
+    }
     byId('file-list').prepend(item);
     byId('files-empty').hidden = true;
   }
@@ -54,6 +59,12 @@ function clearReader() {
   pending?.abort();
   byId('file-render').hidden = true;
   byId('file-render').onclick = null;
+  const revealBtn = byId('file-reveal');
+  if (revealBtn) {
+    revealBtn.hidden = true;
+    revealBtn.disabled = false;
+    revealBtn.onclick = null;
+  }
   byId('file-view-tools').hidden = true;
   if (objectUrl) URL.revokeObjectURL(objectUrl);
   objectUrl = null;
@@ -72,6 +83,11 @@ export function resetFilePreview() {
   clearReader();
   entries.clear();
   byId('files-summary').textContent = '0 个';
+  const tabCount = byId('tab-files-count');
+  if (tabCount) {
+    tabCount.textContent = '';
+    tabCount.classList.add('hidden');
+  }
   selected = null;
   byId('file-list').replaceChildren();
   byId('files-empty').hidden = false;
@@ -328,8 +344,39 @@ async function openHtmlPreview(ref, blob) {
   }
 }
 
+function bindRevealButton(snapshotRef) {
+  const revealBtn = byId('file-reveal');
+  if (!revealBtn || !state.workspacesEnabled) return;
+  revealBtn.hidden = false;
+  revealBtn.disabled = false;
+  revealBtn.onclick = async () => {
+    revealBtn.disabled = true;
+    try {
+      await apiFetch('/api/files/reveal', {
+        method: 'POST',
+        body: JSON.stringify({ messageId: snapshotRef.messageId, reference: snapshotRef.fileRef }),
+      });
+    } catch (err) {
+      toast(
+        err.status === 405
+          ? '当前服务尚未支持在目录中打开，请重启 Web 服务后重试。'
+          : (err.message || '无法在目录中打开'),
+        'error',
+      );
+    } finally {
+      if (revealBtn.isConnected) revealBtn.disabled = false;
+    }
+  };
+}
+
 async function preview(ref) {
-  const { fileRef, line, end } = ref;
+  const snapshotRef = {
+    messageId: ref.messageId,
+    fileRef: ref.fileRef,
+    line: ref.line,
+    end: ref.end,
+  };
+  const { fileRef, line, end } = snapshotRef;
   clearReader();
   pending = new AbortController();
   const { signal } = pending;
@@ -344,8 +391,9 @@ async function preview(ref) {
   content.scrollTop = 0;
   content.scrollLeft = 0;
   try {
-    const blob = await readFile(ref, signal);
+    const blob = await readFile(snapshotRef, signal);
     if (signal.aborted) return;
+    bindRevealButton(snapshotRef);
     const download = byId('file-download');
     objectUrl = URL.createObjectURL(blob);
     download.href = objectUrl;
@@ -396,6 +444,10 @@ async function preview(ref) {
   } catch (error) {
     if (signal.aborted) return;
     status.textContent = previewError(error);
+    if (error.status === 413) {
+      // File exists locally but exceeds 8 MiB preview limit: still let user open its folder directly.
+      bindRevealButton(snapshotRef);
+    }
     if (error.status === 404) {
       const matches = [...entries].filter(([other]) => other.endsWith('/' + path));
       if (matches.length) status.textContent += ' 本次讨论还提到以下同名文件。';

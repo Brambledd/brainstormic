@@ -51,6 +51,9 @@ export async function verifyWorkflow(page, shotsDir) {
   await page.locator('.wf-in').last().click();
   await page.locator('.wf-card').last().click();
   await page.locator('#wf-arrange').click();
+  if (!await page.locator('#wf-node-advanced').evaluate(el => el.open)) {
+    await page.locator('#wf-adv-summary').click();
+  }
   await page.locator('#wf-context').selectOption('previous');
   // Adding while a connection is armed must neither complete it nor renumber the existing chain.
   await page.locator('.wf-out').last().click();
@@ -146,6 +149,9 @@ export async function verifyReviewWorkflow(page, shotsDir) {
   await page.locator('#wf-name').fill('评审与签核');
   await add('alpha', '起草说明');
   await add('beta', '复核说明', '#wf-insert');
+  if (!await page.locator('#wf-node-advanced').evaluate(el => el.open)) {
+    await page.locator('#wf-adv-summary').click();
+  }
   await page.locator('#wf-format').selectOption('decision');
   await page.locator('#wf-retry').selectOption('1');
   await page.locator('#wf-approval').check();

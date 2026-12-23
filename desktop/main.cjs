@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, session, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, session, ipcMain, shell } = require('electron');
 const { pathToFileURL } = require('node:url');
 const { fork } = require('node:child_process');
 const { mkdirSync } = require('node:fs');
@@ -57,7 +57,15 @@ function createWindow(url, token, distro) {
     },
   });
   win.removeMenu();
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.protocol === 'https:' && (parsed.hostname === 'login.tailscale.com' || parsed.hostname.endsWith('.tailscale.com'))) {
+        void shell.openExternal(targetUrl);
+      }
+    } catch { /* ignore */ }
+    return { action: 'deny' };
+  });
   win.webContents.on('will-navigate', event => event.preventDefault());
   win.webContents.on('will-attach-webview', event => event.preventDefault());
   if (distro) {
@@ -208,6 +216,13 @@ async function start() {
         if (backend.connected) backend.send({ type: 'cli-file', id: message.id, path: result.filePaths[0] ?? null });
       } catch {
         if (backend.connected) backend.send({ type: 'cli-file', id: message.id, failed: true });
+      }
+    } else if (message.type === 'reveal-file' && !closing && typeof message.path === 'string') {
+      try {
+        shell.showItemInFolder(message.path);
+        if (backend.connected) backend.send({ type: 'revealed', id: message.id });
+      } catch {
+        if (backend.connected) backend.send({ type: 'revealed', id: message.id, failed: true });
       }
     }
   });

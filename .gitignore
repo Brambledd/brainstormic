@@ -6,6 +6,7 @@ desktop/release/
 /android/release/
 /android/*.keystore
 /android/*.jks
+/tsnet/dist/
 .brainstormic/
 .agents/
 .codex/

@@ -1,4 +1,4 @@
-import { closeAllPopovers, renderMembersPopover, restoreSessionDraft, saveSessionDraft, updatePrimaryButton } from './composer.js';
+import { closeAllPopovers, renderContextTray, renderMembersPopover, restoreSessionDraft, saveSessionDraft, updatePrimaryButton } from './composer.js';
 import { syncMail } from './room-mail.js';
 import {
   clearTelemetry,
@@ -71,6 +71,9 @@ export function applyStateSync(snapshot, patch = false) {
     snapshot.capabilities?.localCliTools !== undefined
       ? Boolean(snapshot.capabilities.localCliTools)
       : Boolean(snapshot.capabilities?.workspaces);
+  if ('phoneLink' in snapshot) {
+    state.phoneLink = snapshot.phoneLink || null;
+  }
   if (typeof snapshot.registryRevision === 'number') state.registryRevision = snapshot.registryRevision;
   if (Array.isArray(snapshot.workspaces)) state.workspaces = snapshot.workspaces;
   state.executionRootId = snapshot.executionRootId || 'primary';
@@ -181,6 +184,7 @@ export function applyStateSync(snapshot, patch = false) {
   renderDecisionLedger();
   renderProjectMemory();
   renderVerifiers();
+  renderContextTray();
   if (scopeChanged) restoreSessionDraft(nextScope);
   renderLiveBay();
   renderContextRibbon();
@@ -379,6 +383,7 @@ export function handleWireEvent(ev) {
       renderHeaderAndConsole();
       renderNodesAndInspector();
       renderVerifiers();
+      renderContextTray();
       renderLiveBay();
       renderContextRibbon();
       break;
@@ -428,6 +433,7 @@ export function handleWireEvent(ev) {
       renderHeaderAndConsole();
       renderNodesAndInspector();
       renderVerifiers();
+      renderContextTray();
       renderLiveBay();
       renderContextRibbon();
       break;
@@ -477,6 +483,7 @@ export function handleWireEvent(ev) {
       renderHeaderAndConsole();
       renderNodesAndInspector();
       renderVerifiers();
+      renderContextTray();
       renderLiveBay();
       updatePrimaryButton();
       break;

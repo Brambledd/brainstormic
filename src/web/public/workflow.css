@@ -118,6 +118,24 @@
 #wf-properties { border-block: 1px solid var(--border-dim); margin: 12px 0; padding: 12px 0; }
 #wf-properties .wf-row { margin-bottom: 10px; }
 #wf-insert { width: 100%; margin-top: 8px; }
+.wf-node-advanced {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-dim);
+  border-radius: 10px;
+  background: #fafbfc;
+}
+.wf-node-advanced summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+}
+.wf-node-advanced[open] summary {
+  margin-bottom: 10px;
+  color: var(--text-primary);
+}
 #workflow-dialog footer { border-top: 1px solid var(--border-dim); padding: 11px 18px 15px; }
 .wf-feedback { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
 #wf-status { flex: 1; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }

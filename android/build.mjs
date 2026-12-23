@@ -1,7 +1,7 @@
 // Small standalone preview build. No Gradle daemon or dependency on the Web build.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +28,11 @@ const classes = join(dir, 'classes');
 mkdirSync(classes);
 const unsigned = join(dir, 'unsigned.apk');
 const aligned = join(dir, 'aligned.apk');
-const output = 'release/Brainstormic-Android-preview.apk';
+const requestedAbis = (process.env.BRAINSTORMIC_ANDROID_ABIS || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+const output = process.env.BRAINSTORMIC_APK_OUT || 'release/Brainstormic-Android-preview.apk';
 android('aapt2', 'compile', '--dir', 'res', '-o', join(dir, 'res.zip'));
 android('aapt2', 'link', '-I', platform, '--manifest', 'AndroidManifest.xml', '-o', unsigned, join(dir, 'res.zip'));
 java('javac', '-encoding', 'UTF-8', '-source', '8', '-target', '8', '-bootclasspath', join(tools, 'core-lambda-stubs.jar') + delimiter + platform,
@@ -36,7 +40,28 @@ java('javac', '-encoding', 'UTF-8', '-source', '8', '-target', '8', '-bootclassp
 java('jar', 'cf', join(dir, 'app.jar'), '-C', classes, '.');
 java('java', '-cp', join(tools, 'lib/d8.jar'), 'com.android.tools.r8.D8', '--min-api', '26',
   '--lib', platform, '--output', dir, join(dir, 'app.jar'), lib);
-java('jar', 'uf', unsigned, '-C', dir, 'classes.dex', '-C', '.', 'NOTICE.txt');
+const jniSource = 'build/jniLibs';
+const nativeArgs = [];
+if (existsSync(jniSource)) {
+  const abis = readdirSync(jniSource, { withFileTypes: true })
+    .filter(d => d.isDirectory())
+    .map(d => d.name)
+    .filter(abi => requestedAbis.length === 0 || requestedAbis.includes(abi));
+  const stagedLib = join(dir, 'lib');
+  let added = 0;
+  for (const abi of abis) {
+    const soSrc = join(jniSource, abi, 'libbrainstormic_tsnet.so');
+    if (!existsSync(soSrc)) continue;
+    mkdirSync(join(stagedLib, abi), { recursive: true });
+    cpSync(soSrc, join(stagedLib, abi, 'libbrainstormic_tsnet.so'));
+    added += 1;
+  }
+  if (added > 0) {
+    nativeArgs.push('-C', dir, 'lib');
+    console.log('Bundling native tsnet ABIs:', abis.join(', '));
+  }
+}
+java('jar', 'uf', unsigned, '-C', dir, 'classes.dex', '-C', '.', 'NOTICE.txt', ...nativeArgs);
 android('zipalign', '-p', '4', unsigned, aligned);
 const keyDir = join(homedir(), '.android');
 mkdirSync(keyDir, { recursive: true });

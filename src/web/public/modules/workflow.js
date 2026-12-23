@@ -356,11 +356,16 @@ function options(select, pairs) {
   select.replaceChildren(...pairs.map(([id, text]) => new Option(text, id)));
 }
 
+let lastAdvNodeId = null;
+
 function render() {
   drawCards();
   refreshStatus();
   field('properties').hidden = !selected;
-  if (!selected) return;
+  if (!selected) {
+    lastAdvNodeId = null;
+    return;
+  }
   const sorted = order();
   field('step').textContent = '节点 ' + (sorted.indexOf(selected) + 1);
   options(field('member'), [['', '请选择执行成员'], ...members.map(a => [a.id, a.name])]);
@@ -407,6 +412,39 @@ function render() {
   field('input-note').textContent = collector ? '直接列出成功回答，不调用模型。'
     : isolated(selected) ? '无上游、无下游。拖动底部圆点到目标节点即可连线。' : '首步接收用户原题';
   field('context').value = inputs[0]?.includeTopic ? 'both' : 'previous';
+
+  const adv = field('node-advanced');
+  if (adv) {
+    adv.hidden = collector;
+    if (!collector) {
+      const fmtLabels = {
+        text: '自由文本',
+        json: 'JSON',
+        decision: '评审决策',
+        route: '智能路由',
+        assign: '主从调度',
+        handoff: '专家交接',
+        swarm: '自由协作',
+      };
+      const summaryParts = [fmtLabels[selected.output || 'text'] || selected.output];
+      if (selected.output === 'decision' && selected.revisions) summaryParts.push('返工 ≤ ' + selected.revisions);
+      if (selected.approval) summaryParts.push('人工审批');
+      if (inputs.length > 0 && !inputs[0]?.includeTopic) summaryParts.push('仅上游');
+      const hasAdvanced = Boolean(
+        (selected.output && selected.output !== 'text') ||
+        selected.approval ||
+        selected.revisions ||
+        (inputs.length > 0 && !inputs[0]?.includeTopic),
+      );
+      field('adv-summary').textContent = '高级编排 · ' + summaryParts.join(' · ');
+      if (lastAdvNodeId !== selected.id) {
+        adv.open = hasAdvanced;
+        lastAdvNodeId = selected.id;
+      } else if (hasAdvanced && !adv.open) {
+        adv.open = true;
+      }
+    }
+  }
 }
 
 function load(item, modified = false, fromPreset = false, local = false) {
