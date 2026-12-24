@@ -50,6 +50,11 @@
   line-height: 1;
 }
 
+.lineage-map-btn.hidden,
+.lineage-map-count.hidden {
+  display: none;
+}
+
 /* ── Full-Canvas Lineage Map Modal ───────────────────────────────────────── */
 .lineage-backdrop {
   position: fixed;
@@ -715,5 +720,20 @@
   }
   .lineage-btn-send {
     width: 100%;
+  }
+}
+
+@media (max-width: 960px) {
+  .lineage-map-btn {
+    padding: 0 7px;
+  }
+  .lineage-map-btn > span:not(.lineage-map-count) {
+    display: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .lineage-map-btn {
+    display: none;
   }
 }

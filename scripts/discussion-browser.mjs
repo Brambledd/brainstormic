@@ -15,8 +15,8 @@ await withFixture('discussion', async ({ dir, shotsDir }) => {
       async function send(text, count) {
         await input.fill(text);
         await input.press('Enter');
-        await loc('.role-agent').nth(count - 1).waitFor();
-        await loc('#live-bay').waitFor({ state: 'hidden' });
+        await loc('.role-agent').nth(count - 1).waitFor({ timeout: 20000 });
+        await loc('#live-bay').waitFor({ state: 'hidden', timeout: 20000 });
       }
       await send('@alpha @beta 分别提出方案', 2);
       const original = await state();
