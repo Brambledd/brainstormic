@@ -19,5 +19,5 @@
 1. 编译内嵌 `tsnet` 原生组件（需要 Go 1.24+ 与 Android NDK r27+，或设置 `GO_BIN` / `ANDROID_NDK_HOME`）：
    - `node tsnet/build.mjs all`（编译 Windows `tsnet/dist/windows-amd64/stormic-tsnet.exe` 与 Android `arm64-v8a` JNI `.so`）
    - 如需在 x86_64 模拟器测试，额外执行 `node tsnet/build.mjs android-x86_64`
-2. 构建 APK：在仓库根目录执行 `node android/build.mjs`。需要 JDK 17、curl、Android SDK Platform 35 和 Build Tools 35.0.0，设置 `ANDROID_HOME` 指向 SDK。会自动打入已编译的 `android/build/jniLibs/*/libbrainstormic_tsnet.so`。首次构建从 Maven Central 下载 ZXing Core 3.5.3 并核对 SHA-256。预览签名保存在用户目录的 `.android/brainstormic-preview.jks`，仅供本地测试，请勿用于正式分发。
+2. 在仓库根目录执行 `node android/build.mjs` 构建 APK。需要 JDK 17、curl、Android SDK Platform 35 和 Build Tools 35.0.0，设置 `ANDROID_HOME` 指向 SDK。构建脚本会自动打包 `android/build/jniLibs/` 下已编译的 `tsnet` 原生库。首次构建从 Maven Central 下载 ZXing Core 3.5.3 并核对 SHA-256。预览签名密钥保存在用户目录的 `.android/` 下，仅供本地测试，请勿用于正式分发。
 3. 构建 Windows 桌面预览版：安装项目依赖并执行 `npm run desktop:setup` 后，用 `node desktop/build.mjs preview` 生成（自动内置 `stormic-tsnet.exe`），输出在 `desktop/release/preview/`。
