@@ -51,8 +51,9 @@ export function evidenceCollector(cwd: string) {
     const lines = (pending + text).split('\n');
     pending = lines.pop()!.slice(0, LIMIT + PREFIX.length + 2);
     for (const line of lines) {
-      if (!line.startsWith(PREFIX)) continue;
-      const json = line.slice(PREFIX.length).replace(/\r$/, '');
+      const prefix = line.startsWith(PREFIX) ? PREFIX : 'STORMIC_EVIDENCE_JSON:';
+      if (!line.startsWith(prefix)) continue;
+      const json = line.slice(prefix.length).replace(/\r$/, '');
       if (Buffer.byteLength(json) > LIMIT) continue;
       try { latest = sanitizeEvidence(JSON.parse(json), cwd) ?? latest; } catch { /* ordinary output */ }
     }

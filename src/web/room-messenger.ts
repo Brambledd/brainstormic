@@ -1,3 +1,4 @@
+import { dataDirName } from '../core/brand.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -41,7 +42,7 @@ export class RoomMessenger {
 
   constructor(runtime: WorkspaceRuntime) {
     this.runtime = runtime;
-    this.file = join(runtime.cwd, '.brainstormic', 'room-messages.json');
+    this.file = join(runtime.cwd, dataDirName(runtime.cwd), 'room-messages.json');
     if (!existsSync(this.file)) return;
     try {
       const rows: Letter[] = JSON.parse(readFileSync(this.file, 'utf8'));

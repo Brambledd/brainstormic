@@ -1,3 +1,4 @@
+import { dataDirName } from './brand.js';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
@@ -104,7 +105,7 @@ export function parseAttachments(input: unknown): UploadedAttachment[] {
 
 function checkDirectory(root: string, create: boolean): void {
   let dir = root;
-  for (const seg of ['.brainstormic', 'attachments']) {
+  for (const seg of [dataDirName(root), 'attachments']) {
     dir = join(dir, seg);
     if (create && !existsSync(dir)) mkdirSync(dir, { mode: 0o700 });
     if (!lstatSync(dir).isDirectory()) throw new Error('附件目录不可用。');
@@ -116,7 +117,7 @@ export function attachmentPath(root: string, file: MessageAttachment): string {
     throw new Error('附件引用无效。');
   }
   const ext = file.ext && /^\.[a-z0-9]{1,10}$/.test(file.ext) ? file.ext : safeStorageExt(file.name);
-  return join(root, '.brainstormic', 'attachments', `${file.hash}${ext}`);
+  return join(root, dataDirName(root), 'attachments', `${file.hash}${ext}`);
 }
 
 export function readAttachment(root: string, file: MessageAttachment): ResolvedAttachment {

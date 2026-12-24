@@ -284,7 +284,7 @@ function renderCliAssist() {
     }
     const tip = document.createElement('div');
     tip.textContent = state.localCliToolsEnabled
-      ? '若刚安装 CLI 或修改过系统 PATH，可点击「重新检测」、重启 Brainstormic，或直接点击上方「浏览…」指向可执行文件（.exe / .cmd / .bat）。'
+      ? '若刚安装 CLI 或修改过系统 PATH，可点击「重新检测」、重启 Stormic，或直接点击上方「浏览…」指向可执行文件（.exe / .cmd / .bat）。'
       : '请填写服务端本机可用的 CLI 命令名或绝对路径。';
     guide.appendChild(tip);
     box.appendChild(guide);
@@ -511,7 +511,7 @@ function syncHookSetupBox(adapterKind) {
     if (adapterKind === 'agy') {
       el.fHookNote.textContent = alreadyConfigured
         ? '已检测到 AGY 步间 Hook（包含 PreToolUse 紧急拦截）。'
-        : '将安装独立全局插件 ~/.gemini/config/plugins/brainstormic-inbox/（零仓库侵入，所有项目通用）。';
+        : '将安装全局插件 stormic-inbox，已有旧版插件会原位更新。';
     } else {
       const doctor = state.studioEditingId ? state.doctorById.get(state.studioEditingId) : null;
       const trustHint =

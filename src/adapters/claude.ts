@@ -1,3 +1,4 @@
+import { dataDirName } from '../core/brand.js';
 import { createHash } from 'node:crypto';
 import { anthropicContent } from './image-content.js';
 import { homedir } from 'node:os';
@@ -214,7 +215,7 @@ export function buildClaudeEnv(req: AdapterInvokeRequest): NodeJS.ProcessEnv | u
   const scope = createHash('sha256').update(JSON.stringify([agent.id, agent.apiBaseUrl, agent.model])).digest('hex');
   return {
     ...env, ...inbox?.env,
-    CLAUDE_CONFIG_DIR: join(homedir(), '.brainstormic', 'claude', scope),
+    CLAUDE_CONFIG_DIR: join(homedir(), dataDirName(homedir()), 'claude', scope),
     ...(agent.apiBaseUrl
       ? { ANTHROPIC_BASE_URL: agent.apiBaseUrl.replace(/\/+$/, ''), ANTHROPIC_AUTH_TOKEN: key }
       : { ANTHROPIC_API_KEY: key }),

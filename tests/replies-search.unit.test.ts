@@ -122,6 +122,6 @@ it('searches only visible journals, exact AND terms, active root memories and in
   expect(result.memories.map(m=>m.content)).toEqual([content]);
   expect((await store.searchWorkspace('中')).messages).toEqual([]);
   const other = temp();
-  symlinkSync(join(cwd,'.brainstormic'), join(other,'.brainstormic'), process.platform === 'win32' ? 'junction' : 'dir');
+  symlinkSync(join(cwd,'.stormic'), join(other,'.stormic'), process.platform === 'win32' ? 'junction' : 'dir');
   expect((await new SessionStore(other).searchWorkspace('中文')).messages).toEqual([]);
 });

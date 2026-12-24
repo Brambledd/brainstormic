@@ -1,3 +1,4 @@
+import { dataDirName, isDataPath, brandEnv } from '../core/brand.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -157,8 +158,8 @@ const STATE_VERSION = 1;
 function resolveWorktreeBaseDir(customRegistryDir?: string): string {
   return (
     customRegistryDir?.trim() ||
-    process.env.BRAINSTORMIC_WORKSPACES_DIR?.trim() ||
-    join(homedir(), '.brainstormic', 'workspaces')
+    brandEnv('WORKSPACES_DIR') ||
+    join(homedir(), dataDirName(homedir()), 'workspaces')
   );
 }
 
@@ -185,12 +186,12 @@ function parsePorcelainZStatus(stdout: Buffer): {
     const pathPart = item.slice(3);
     if (!pathPart) continue;
     if (xy === '!!') {
-      if (!pathPart.startsWith('.brainstormic/') && pathPart !== '.brainstormic') {
+      if (!isDataPath(pathPart)) {
         ignoredPaths.push(pathPart);
       }
       continue;
     }
-    if (xy === '??' && (pathPart.startsWith('.brainstormic/') || pathPart === '.brainstormic')) {
+    if (xy === '??' && isDataPath(pathPart)) {
       continue;
     }
     dirtyPaths.push(pathPart);
@@ -622,7 +623,7 @@ export class WorktreeManager {
     let targetPath = '';
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const candidateId = `wt-${randomBytes(4).toString('hex')}`;
-      const candidateBranch = `brainstormic/${candidateId}`;
+      const candidateBranch = `stormic/${candidateId}`;
       const candidatePath = resolve(this.treesParentDir, candidateId);
       const refCheck = await this.gitDriver.run({
         cwd: this.primaryRoot,

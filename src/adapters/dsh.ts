@@ -1,3 +1,4 @@
+import { dataDirName, brandEnv } from '../core/brand.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -38,7 +39,7 @@ export function buildDshPatch(req: AdapterInvokeRequest) {
   if (agent.apiBaseUrl) {
     rows.push({ id: 'llm-pi-ai', config: { providers: { [provider]: {
       api: 'openai-completions', baseURL: agent.apiBaseUrl.replace(/\/+$/, ''),
-      apiKeyEnv: 'BRAINSTORMIC_DSH_KEY', models: [{ id: model, name: model }],
+      apiKeyEnv: 'STORMIC_DSH_KEY', models: [{ id: model, name: model }],
     } } } });
   }
   if (inbox?.dialect === 'dsh') {
@@ -127,12 +128,12 @@ export class DshAdapter implements AgentAdapter {
     const key = connection(agent);
     const patch = buildDshPatch(req);
     const scope = createHash('sha256').update(JSON.stringify([cwd, agent.id, agent.apiBaseUrl, agent.model, permissionMode])).digest('hex');
-    const home = join(process.env.BRAINSTORMIC_DSH_DIR || join(homedir(), '.brainstormic', 'dsh'), scope);
+    const home = join(brandEnv('DSH_DIR') || join(homedir(), dataDirName(homedir()), 'dsh'), scope);
     await mkdir(home, { recursive: true, mode: 0o700 });
     const file = join(home, randomUUID() + '.yml');
     const env = { ...cliProviderEnv(agent), ...inbox?.env,
       DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1', DSH_PERMISSION_MODE: modes[permissionMode],
-      ...(agent.apiBaseUrl ? { BRAINSTORMIC_DSH_KEY: key || 'local' } : { DEEPSEEK_API_KEY: key }),
+      ...(agent.apiBaseUrl ? { STORMIC_DSH_KEY: key || 'local', BRAINSTORMIC_DSH_KEY: key || 'local' } : { DEEPSEEK_API_KEY: key }),
     };
     const args = ['headless', '--patch', file, '--json', ...(sessionId ? ['--session-id', sessionId] : []), '-'];
     const command = agent.command || 'dsh';

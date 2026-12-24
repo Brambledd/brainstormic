@@ -94,14 +94,15 @@ export function isProtectedPath(relPath: string): boolean {
   const segments = norm.split('/').filter(Boolean);
   if (segments.length === 0) return true;
 
-  if (segments.includes('.git') || segments.includes('.brainstormic')) {
+  if (segments.includes('.git') || segments.includes('.brainstormic') || segments.includes('.stormic')) {
     return true;
   }
 
   const base = segments[segments.length - 1] ?? '';
-  if (segments.length === 1 && /^brainstormic\.config(?:\.[^/]+)?\.json$/i.test(base)) {
+  if (segments.length === 1 && /^(?:brain)?stormic\.config(?:\.[^/]+)?\.json$/i.test(base)) {
     return true;
   }
+  if (/^\.(?:brain)?stormic-.*\.tmp$/.test(base)) return true;
   if ((base === '.env' || base.startsWith('.env.')) && !SAFE_ENV_TEMPLATE_RE.test(base)) {
     return true;
   }
@@ -285,7 +286,7 @@ export async function probeRepository(driver: GitDriver, cwd: string): Promise<G
     return {
       availability: 'subdir',
       repoRoot: resolve(toplevelRaw),
-      reason: `当前工作区位于仓库子目录，请从仓库根目录 (${toplevelRaw}) 启动 Brainstormic`,
+      reason: `当前工作区位于仓库子目录，请从仓库根目录 (${toplevelRaw}) 启动 Stormic`,
       operation: null,
     };
   }

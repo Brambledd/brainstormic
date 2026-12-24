@@ -20,7 +20,7 @@ export async function startRepl(room: BrainstormRoom, cwd: string): Promise<void
 
   console.log(`
 ${ansi.bold(ansi.cyan('╭──────────────────────────────────────────────────────╮'))}
-${ansi.bold(ansi.cyan('│'))}  ${ansi.bold('Brainstormic')} ${ansi.dim('— 轻量级多 Agent CLI 协同脑暴讨论室')}  ${ansi.bold(ansi.cyan('│'))}
+${ansi.bold(ansi.cyan('│'))}  ${ansi.bold('Stormic')} ${ansi.dim('— 轻量级多 Agent CLI 协同脑暴讨论室')}  ${ansi.bold(ansi.cyan('│'))}
 ${ansi.bold(ansi.cyan('╰──────────────────────────────────────────────────────╯'))}
   Session : ${ansi.dim(room.sessionId)}
   工作目录: ${ansi.dim(cwd)}

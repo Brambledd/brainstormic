@@ -125,7 +125,7 @@ func (m *Manager) Start(stateDir, hostname, controlURL string, onStatus func(Sta
 		return err
 	}
 	if strings.TrimSpace(hostname) == "" {
-		hostname = "brainstormic"
+		hostname = "stormic"
 	}
 	controlURL = strings.TrimSpace(controlURL)
 	m.starting = true

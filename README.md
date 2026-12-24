@@ -1,4 +1,4 @@
-# Brainstormic
+# Stormic
 
 把多个 AI 放进同一个讨论室，一起看代码、评审方案、投票做决定。一个智能体也能开始。
 
@@ -6,18 +6,18 @@
 
 ### 方式一 · 桌面版（Windows x64）
 
-打开 [最新版本](https://github.com/Brambledd/brainstormic/releases/latest)，在 **Assets** 中任选一种下载。桌面版已内置 Node.js 与内嵌 Tailscale 跨网组件。
+打开 [最新版本](https://github.com/Brambledd/stormic/releases/latest)，在 **Assets** 中任选一种下载。桌面版已内置 Node.js 与内嵌 Tailscale 跨网组件。
 
-- **安装版** 下载并运行 `Brainstormic-Setup-<版本>-x64.exe`，从开始菜单打开。
-- **免安装版** 下载 `Brainstormic-<版本>-win-x64.zip`，完整解压后双击 `Brainstormic.exe`。
+- **安装版** 下载并运行 `Stormic-Setup-<版本>-x64.exe`，从开始菜单打开。
+- **免安装版** 下载 `Stormic-<版本>-win-x64.zip`，完整解压后双击 `Stormic.exe`。
 
 ### 方式二 · Web 版（Windows、macOS、Linux）
 
 安装 [Git](https://git-scm.com/downloads) 和 [Node.js 24 或更高版本](https://nodejs.org/)，在终端运行以下命令。无需安装项目依赖。
 
 ```bash
-git clone https://github.com/Brambledd/brainstormic.git
-cd brainstormic
+git clone https://github.com/Brambledd/stormic.git
+cd stormic
 node start.mjs
 ```
 
@@ -25,7 +25,16 @@ node start.mjs
 
 ### 搭配 Android 手机跨网使用
 
-从 [最新版本](https://github.com/Brambledd/brainstormic/releases/latest) 下载 `Brainstormic-Android-<版本>.apk` 安装（详见 [Android 说明](android/README.md)）。在电脑端点击「工作区 → 连接手机 → 生成二维码」，手机扫码即可接入；开启内嵌跨网后，电脑与手机**无需另装 Tailscale App** 也能在 4G/5G 下安全直连。
+从 [最新版本](https://github.com/Brambledd/stormic/releases/latest) 下载 `Stormic-Android-<版本>.apk` 安装（详见 [Android 说明](android/README.md)）。在电脑端点击「工作区 → 连接手机 → 生成二维码」，手机扫码即可接入；开启内嵌跨网后，电脑与手机**无需另装 Tailscale App** 也能在 4G/5G 下安全直连。
+
+### 从 Brainstormic 升级
+
+Stormic 从 v0.2.1 起使用新名称。下载旧版本时，文件名和应用名仍为 `Brainstormic`。旧仓库可执行 `git remote set-url origin https://github.com/Brambledd/stormic.git` 更新远程地址，无需重新克隆。
+
+- 新工作区使用 `.stormic/`。已有 `.brainstormic/` 的工作区继续在原目录读写会话、附件和记忆。两者并存时优先沿用旧目录，不自动合并或搬迁。请将两种数据目录和本地配置都加入项目的 Git 忽略规则。
+- 显式指定的配置优先。默认依次查找 `stormic.config.json`、`.stormic/config.json`、`brainstormic.config.json`、`.brainstormic/config.json`，保存时沿用找到的文件。
+- CLI 同时提供 `stormic` 和旧命令 `brainstormic`。环境变量优先使用 `STORMIC_*`，兼容旧前缀 `BRAINSTORMIC_*`。已安装的 AGY 插件原地更新。如果移动了程序目录，运行 `stormic hooks install` 修复 Hook 脚本路径。
+- Windows 桌面版沿用已有用户目录，Android 保留原应用包名。升级前请先关闭旧版。
 
 ## 基础用法
 

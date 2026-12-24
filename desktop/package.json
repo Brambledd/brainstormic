@@ -1,9 +1,9 @@
 {
-  "name": "brainstormic-desktop",
-  "productName": "Brainstormic",
-  "description": "Brainstormic 多模型讨论室",
-  "author": "Brainstormic",
-  "version": "0.2.0",
+  "name": "stormic-desktop",
+  "productName": "Stormic",
+  "description": "Stormic 多模型讨论室",
+  "author": "Stormic",
+  "version": "0.2.1",
   "private": true,
   "main": "main.cjs",
   "devDependencies": {

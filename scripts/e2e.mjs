@@ -756,7 +756,7 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
       ...source, id: 'fixture-delta', seq: voted.messages.at(-1).seq + 1,
       meta: { turnId: 'fixture-turn', workspaceChanges: { changedFiles: 1, added: ['example.ts'] } },
     };
-    await appendFile(join(cwd, '.brainstormic', 'sessions', initial.sessionId + '.jsonl'),
+    await appendFile(join(cwd, '.stormic', 'sessions', initial.sessionId + '.jsonl'),
       JSON.stringify({ type: 'message', message }) + '\n');
     await parent.click();
     await parent.and(page.locator('.active')).waitFor();

@@ -156,7 +156,7 @@ describe('通用文件附件存储与安全校验', () => {
       expect(userMsgId).toBeTruthy();
       expect(seenImageCounts[0]).toBe(1);
       expect(seenPrompts[0]).toContain('metrics.csv');
-      expect(seenPrompts[0]).toContain('.brainstormic');
+      expect(seenPrompts[0]).toContain('.stormic');
 
       // Verify safe download endpoint
       const dlRes = await fetch(`${base}/api/attachments/${encodeURIComponent(userMsgId)}/0`);

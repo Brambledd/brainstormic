@@ -32,7 +32,7 @@ type event struct {
 
 func main() {
 	stateDir := flag.String("state-dir", "", "Tailscale state directory")
-	hostname := flag.String("hostname", "brainstormic-pc", "Tailscale node hostname")
+	hostname := flag.String("hostname", "stormic-pc", "Tailscale node hostname")
 	controlURL := flag.String("control-url", "", "Optional custom control server URL")
 	flag.Parse()
 

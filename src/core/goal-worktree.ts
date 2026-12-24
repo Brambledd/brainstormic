@@ -34,7 +34,7 @@ export interface PromoteExperimentResult {
   readonly reason?: string;
 }
 
-const COMMIT_AUTHOR_ARGS = ['-c', 'user.name=Brainstormic', '-c', 'user.email=brainstormic@local'];
+const COMMIT_AUTHOR_ARGS = ['-c', 'user.name=Stormic', '-c', 'user.email=stormic@local'];
 
 function safeSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 48) || 'exp';
@@ -50,7 +50,7 @@ function isUserDirtyStatus(porcelainOutput: string): boolean {
     if (!rawLine.trim()) continue;
     // Porcelain format: XY <path> (or XY <orig> -> <dest>)
     const pathPart = rawLine.slice(3).trim().replace(/^"/, '');
-    if (pathPart === '.brainstormic' || pathPart.startsWith('.brainstormic/')) continue;
+    if (/^\.(?:brain)?stormic(?:\/|$)/i.test(pathPart)) continue;
     return true;
   }
   return false;
@@ -132,7 +132,7 @@ export async function finalizeExperimentWorktree(params: {
   if (dirty) {
     const addRes = await driver.run({
       cwd: params.worktreePath,
-      args: ['add', '-A', '--', '.', ':!.brainstormic'],
+      args: ['add', '-A', '--', '.', ':!.brainstormic', ':!.stormic', ':!brainstormic.config*.json', ':!stormic.config*.json', ':!.stormic-*.tmp', ':!.brainstormic-*.tmp'],
       isWrite: true,
     });
     if (addRes.exitCode !== 0) {

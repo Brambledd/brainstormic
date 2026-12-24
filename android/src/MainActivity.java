@@ -277,7 +277,7 @@ public final class MainActivity extends Activity {
         ImageView logo = new ImageView(this);
         logo.setImageResource(getApplicationInfo().icon);
         box.addView(logo, dp(58), dp(58));
-        label(box, "Brainstormic", 18, INK, 12).setTypeface(Typeface.DEFAULT_BOLD);
+        label(box, "Stormic", 18, INK, 12).setTypeface(Typeface.DEFAULT_BOLD);
         String address = prefs.getString("address", null);
         String tailnetAddress = prefs.getString("tailnetAddress", null);
         label(box, address == null ? "连接你的电脑" : "回到讨论室", 28, INK, 22)
@@ -366,7 +366,7 @@ public final class MainActivity extends Activity {
 
     private void confirm(String raw) {
         Pairing pairing = Pairing.parse(raw);
-        if (pairing == null) { home("没有识别到 Brainstormic 配对码，请使用清晰的原图。"); return; }
+        if (pairing == null) { home("没有识别到 Stormic 配对码，请使用清晰的原图。"); return; }
         StringBuilder desc = new StringBuilder();
         if (pairing.lanAddress != null) desc.append("局域网：").append(pairing.lanAddress);
         if (pairing.tailnetAddress != null) {

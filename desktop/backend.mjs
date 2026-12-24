@@ -1,11 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
+import { defaultConfigPath } from './dist/core/brand.js';
 import { loadConfig } from './dist/core/config.js';
 import { detectLocalAgents } from './dist/adapters/registry.js';
 import { startWebServer } from './dist/web/server.js';
 
 const cwd = process.cwd();
-const configPath = resolve(cwd, '..', 'brainstormic.config.json');
+const configPath = defaultConfigPath(resolve(cwd, '..'));
 const desktopToken = randomBytes(32).toString('hex');
 let server;
 let closing = false;

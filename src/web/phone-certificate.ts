@@ -21,7 +21,7 @@ export function phoneCertificate(hosts: string | readonly string[]) {
   if (list.length === 0) throw Error('手机连接证书缺少有效地址');
   const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const signatureAlgorithm = seq(hex('06082a8648ce3d040302')); // ecdsa-with-SHA256
-  const name = seq(der(0x31, seq(hex('0603550403'), der(0x0c, Buffer.from('Brainstormic')))));
+  const name = seq(der(0x31, seq(hex('0603550403'), der(0x0c, Buffer.from('Stormic')))));
   const ips = list.map(host => der(0x87, Buffer.from(host.split('.').map(Number))));
   const altName = seq(hex('0603551d11'), der(0x04, seq(...ips)));
   const now = Date.now();

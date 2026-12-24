@@ -7,7 +7,7 @@ import { resolveSafeWorktreePath } from '../core/git/status.js';
 import { RequestError } from './workspace-runtime.js';
 
 const MAX_BYTES = 8 * 1024 * 1024;
-const restricted = /(^|\/)(?:\.git|\.ssh|\.env(?:\.[^/]*)?|\.npmrc|\.netrc|brainstormic\.config\.json|\.brainstormic\/(?:sessions|runtime|checkpoints))(?:\/|$)|\.(?:pem|key|pfx)$/i;
+const restricted = /(^|\/)(?:\.git|\.ssh|\.env(?:\.[^/]*)?|\.npmrc|\.netrc|(?:brain)?stormic\.config(?:\.[^/]+)?\.json|\.(?:brain)?stormic-.*\.tmp|\.(?:brain)?stormic\/(?:sessions|runtime|checkpoints|config\.json|tsnet))(?:\/|$)|\.(?:pem|key|pfx)$/i;
 
 function workspacePath(root: string, reference: string): string {
   let path: string;

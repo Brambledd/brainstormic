@@ -110,7 +110,7 @@ await withFixture('goal', async ({ dir, shotsDir, gates, release, waitForSignal 
 
       // 6. Release worker -> round 1 finishes and hits 2/2 turn budget -> auto-pauses with prefilled +8 turns
       await release('worker-step');
-      await bar.getByText('已暂停').waitFor();
+      await bar.getByText('回合已用完', { exact: true }).waitFor();
       const addTurnsInput = bar.locator('[data-goal-add-turns]');
       assert.equal(await addTurnsInput.inputValue(), '8');
       await page.screenshot({ path: join(shotsDir, 'goal-paused-extend.png') });

@@ -567,8 +567,8 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
   it('rejects session ids that try to escape the sessions directory', async () => {
     const cwd = newDir();
     const { url } = await open(cwd, testConfig(), testAdapters());
-    const outside = join(cwd, '.brainstormic', 'outside.jsonl');
-    mkdirSync(join(cwd, '.brainstormic'), { recursive: true });
+    const outside = join(cwd, '.stormic', 'outside.jsonl');
+    mkdirSync(join(cwd, '.stormic'), { recursive: true });
     writeFileSync(
       outside,
       `${JSON.stringify({ type: 'meta', meta: { id: 'outside', createdAt: 1, updatedAt: 1, cwd } })}\n`,
@@ -626,7 +626,7 @@ describe('Web hardening: config boundary, request guard, room switching', () => 
     const claude = new HangingAdapter('claude', 80);
     const { url } = await open(cwd, testConfig(), testAdapters(claude));
     const { sessionId } = (await (await fetch(`${url}/api/state`)).json()) as { sessionId: string };
-    const journal = join(cwd, '.brainstormic', 'sessions', `${sessionId}.jsonl`);
+    const journal = join(cwd, '.stormic', 'sessions', `${sessionId}.jsonl`);
 
     await json(`${url}/api/message`, 'POST', { text: '@claude 慢任务' });
     for (let i = 0; i < 300 && !claude.started; i += 1) await sleep(10);

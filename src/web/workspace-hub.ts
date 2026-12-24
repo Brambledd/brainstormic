@@ -1,3 +1,4 @@
+import { dataDirName } from '../core/brand.js';
 import { randomUUID } from 'node:crypto';
 import { discoverLocalCliCandidates, getCliGuidance } from '../adapters/cli-discovery.js';
 import { validateCliProvider } from '../adapters/cli-provider.js';
@@ -1052,7 +1053,7 @@ export class WorkspaceHub {
       };
     }
     // Lightweight read-only session listing without creating runtime/dirs
-    const sessionsDir = join(rec.rootPath, '.brainstormic', 'sessions');
+    const sessionsDir = join(rec.rootPath, dataDirName(rec.rootPath), 'sessions');
     const summaries =
       idCheck.ok && existsSync(sessionsDir)
         ? (() => {

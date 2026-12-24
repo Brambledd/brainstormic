@@ -10,7 +10,7 @@ await withFixture('worktrees', async ({ dir, shotsDir }) => {
   runGit(cwd, ['config', 'user.name', 'E2E']);
   runGit(cwd, ['config', 'user.email', 'e2e@example.com']);
   await writeFile(join(cwd, 'README.md'), '# worktree e2e\n');
-  await writeFile(join(cwd, '.gitignore'), 'brainstormic.config*.json\n');
+  await writeFile(join(cwd, '.gitignore'), 'stormic.config*.json\n');
   runGit(cwd, ['add', 'README.md', '.gitignore']);
   runGit(cwd, ['commit', '-m', 'init']);
   // Leave dirty file on primary to prove isolation
@@ -49,7 +49,7 @@ await withFixture('worktrees', async ({ dir, shotsDir }) => {
     await page.locator('#btn-new-session').click();
     await page.locator('#new-session-popover').waitFor({ state: 'visible' });
     await page.locator('[data-dir-mode="worktree"]').click();
-    await page.locator('#new-room-wt-preview').getByText('brainstormic/wt-').waitFor();
+    await page.locator('#new-room-wt-preview').getByText('stormic/wt-').waitFor();
     await page.locator('#new-room-wt-preview').getByText('未提交改动').waitFor();
 
     await page.screenshot({ path: join(shotsDir, 'worktree-create.png') });

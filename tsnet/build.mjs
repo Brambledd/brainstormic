@@ -49,7 +49,7 @@ function runGo(args, env = {}) {
 function buildWindowsSidecar() {
   const outDir = join(root, 'dist', 'windows-amd64');
   mkdirSync(outDir, { recursive: true });
-  const out = join(outDir, 'brainstormic-tsnet.exe');
+  const out = join(outDir, 'stormic-tsnet.exe');
   console.log('Building Windows tsnet sidecar ->', out);
   runGo(
     ['build', '-trimpath', '-ldflags=-s -w', '-o', out, './cmd/brainstormic-tsnet'],

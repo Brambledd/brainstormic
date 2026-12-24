@@ -1,8 +1,17 @@
 const { app, BrowserWindow, dialog, session, ipcMain, shell } = require('electron');
 const { pathToFileURL } = require('node:url');
 const { fork } = require('node:child_process');
-const { mkdirSync } = require('node:fs');
-const { join } = require('node:path');
+const { existsSync, mkdirSync } = require('node:fs');
+const { dirname, join } = require('node:path');
+
+// Electron derives userData from productName. Keep the previous profile on upgrade.
+if (!app.commandLine.hasSwitch('user-data-dir')) {
+  const previousProfile = join(dirname(app.getPath('userData')), 'Brainstormic');
+  if (existsSync(previousProfile)) {
+    app.setPath('userData', previousProfile);
+    app.setPath('sessionData', previousProfile);
+  }
+}
 
 let window;
 let backend;
@@ -17,7 +26,7 @@ function finish(error) {
   exiting = true;
   if (backend?.connected) backend.disconnect();
   linuxService?.stop();
-  if (error) dialog.showErrorBox('Brainstormic 无法运行', error);
+  if (error) dialog.showErrorBox('Stormic 无法运行', error);
   app.exit(error ? 1 : 0);
 }
 
@@ -48,7 +57,7 @@ function createWindow(url, token, distro) {
   const win = new BrowserWindow({
     ...(distro && { parent: window, modal: true }),
     width: 1400, height: 920, minWidth: 760, minHeight: 560,
-    title: 'Brainstormic', backgroundColor: '#fafaf9', show: false,
+    title: 'Stormic', backgroundColor: '#fafaf9', show: false,
     webPreferences: {
       session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false,
       preload: join(__dirname, 'preload.cjs'),
@@ -70,7 +79,7 @@ function createWindow(url, token, distro) {
   win.webContents.on('will-attach-webview', event => event.preventDefault());
   if (distro) {
     win.on('page-title-updated', event => event.preventDefault());
-    win.setTitle('Brainstormic · WSL · ' + distro);
+    win.setTitle('Stormic · WSL · ' + distro);
   } else {
     win.on('close', requestClose);
   }
@@ -189,7 +198,7 @@ async function start() {
       closing = false;
       await dialog.showMessageBox(window, {
         type: 'info', buttons: ['返回讨论室'], title: '仍有任务在运行',
-        message: '请先停止讨论或等待文件操作完成，再退出 Brainstormic。',
+        message: '请先停止讨论或等待文件操作完成，再退出 Stormic。',
       });
     } else if (message.type === 'pick' && !closing) {
       try {

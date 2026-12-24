@@ -186,7 +186,7 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
     </div>
     <div class="session-item-meta">
       ${activity ? `<span class="session-activity ${label ? (needsDecision(attention) ? 'goal-action' : attention.status === 'running' ? 'running' : '') : escapeAttr(s.activity)}" title="${escapeAttr(attention?.reason || '')}">${escapeAttr(activity)}</span>` : `<span class="session-dots">${dotsHtml}</span>`}
-      ${s.executionRootId && s.executionRootId !== 'primary' ? `<span class="session-wt-badge${s.worktreeAvailable === false ? ' removed' : ''}" title="${escapeAttr(s.worktreeBranch || s.executionRootId)}">${escapeAttr((s.worktreeBranch || s.executionRootId).replace(/^brainstormic\//, ''))}${s.worktreeAvailable === false ? '·已移除' : ''}</span>` : ''}
+      ${s.executionRootId && s.executionRootId !== 'primary' ? `<span class="session-wt-badge${s.worktreeAvailable === false ? ' removed' : ''}" title="${escapeAttr(s.worktreeBranch || s.executionRootId)}">${escapeAttr((s.worktreeBranch || s.executionRootId).replace(/^(?:brain)?stormic\//, ''))}${s.worktreeAvailable === false ? '·已移除' : ''}</span>` : ''}
       <span>${s.forkedFrom ? `⑂ #${String(s.forkedFrom.seq).padStart(3, '0')} · ` : ''}${s.messageCount || 0}条 · ${formatCompactSessionTime(s.updatedAt)}</span>
     </div>
   `;
@@ -384,6 +384,11 @@ function updateMemberEdges() {
   list.classList.toggle('more-right', list.scrollLeft + list.clientWidth < list.scrollWidth - 1);
 }
 
+function agyEnableCommand(caps) {
+  return caps?.hookPath?.includes('stormic-inbox') && !caps.hookPath.includes('brainstormic-inbox')
+    ? 'agy plugin enable stormic-inbox' : 'agy plugin enable brainstormic-inbox';
+}
+
 function getAgentQuickIssue(agent, doctor) {
   if (!doctor) return null;
   if (!doctor.ok) {
@@ -410,7 +415,7 @@ function getAgentQuickIssue(agent, doctor) {
       title: 'Codex 步间实时插话 Hook 未配置，点击一键配置',
       message: codexCaps.hookStatus === 'not-configured'
         ? '当前工作区未配置 .codex/hooks.json，步间插话会退化为回合结束接力。'
-        : '现有 .codex/hooks.json 未包含 Brainstormic 信箱脚本。',
+        : '现有 .codex/hooks.json 未包含 Stormic 信箱脚本。',
     };
   }
   if (
@@ -434,8 +439,9 @@ function getAgentQuickIssue(agent, doctor) {
       severity: 'warn',
       badge: '插件禁用',
       kind: 'agy-enable',
-      title: 'AGY 插件 brainstormic-inbox 已被禁用，点击查看启用命令',
-      message: '全局插件 brainstormic-inbox 当前处于禁用状态，启用后即可支持步间实时插话。',
+      command: agyEnableCommand(agyCaps),
+      title: 'AGY 插话插件已被禁用，点击查看启用命令',
+      message: '全局插话插件当前处于禁用状态，启用后即可支持步间实时插话。',
     };
   }
   if (codexCaps?.hookStatus === 'untrusted' && codexCaps?.projectTrustState !== 'untrusted') {
@@ -598,11 +604,11 @@ function appendDoctorRow(agent, doctor) {
 
   let hookHintHtml = '';
   if (needCodexHookInstall) {
-    hookHintHtml = `<div class="insp-trust-hint"><span>${codexCaps.hookStatus === 'not-configured' ? '未配置步间 Hook · 收尾接力' : '未包含 Brainstormic 信箱脚本'}</span><button type="button" class="insp-trust-btn insp-hook-install-btn">一键配置 Hook</button></div>`;
+    hookHintHtml = `<div class="insp-trust-hint"><span>${codexCaps.hookStatus === 'not-configured' ? '未配置步间 Hook · 收尾接力' : '未包含 Stormic 信箱脚本'}</span><button type="button" class="insp-trust-btn insp-hook-install-btn">一键配置 Hook</button></div>`;
   } else if (needAgyHookInstall) {
     hookHintHtml = `<div class="insp-trust-hint"><span>${agyCaps.hookStatus === 'not-configured' ? '未配置步间 Hook · 收尾接力' : 'AGY Hook 需更新以启用紧急拦截'}</span><button type="button" class="insp-trust-btn insp-hook-install-btn">一键配置 Hook</button></div>`;
   } else if (showAgyDisabledHint) {
-    hookHintHtml = `<div class="insp-trust-hint"><span>全局插件 brainstormic-inbox 已禁用</span><button type="button" class="insp-trust-btn insp-agy-enable-btn" title="复制启用命令到剪贴板">复制启用命令</button></div>`;
+    hookHintHtml = `<div class="insp-trust-hint"><span>全局插话插件已禁用</span><button type="button" class="insp-trust-btn insp-agy-enable-btn" title="复制启用命令到剪贴板">复制启用命令</button></div>`;
   } else if (showTrustGuide) {
     hookHintHtml = `<div class="insp-trust-hint"><span>已改为回合结束后接力</span><button type="button" class="insp-trust-btn insp-codex-trust-btn" title="复制一次性授权命令到剪贴板">复制授权命令</button></div>`;
   }
@@ -617,7 +623,7 @@ function appendDoctorRow(agent, doctor) {
   });
   check.querySelector('.insp-agy-enable-btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    void copyToClipboard('agy plugin enable brainstormic-inbox', '已复制启用命令，请在终端运行后点「重新检查」刷新');
+    void copyToClipboard(agyEnableCommand(agyCaps), '已复制启用命令，请在终端运行后点「重新检查」刷新');
   });
   check.querySelector('.insp-hook-install-btn')?.addEventListener('click', async (e) => {
     e.stopPropagation();
@@ -1432,7 +1438,7 @@ export function bindInspectorEvents() {
       memoryDrafts.delete(id);
       if (state.workspaceId !== id) return;
       state.projectMemory = { ...state.projectMemory, ...memory };
-      toast('已保存项目级长期记忆 (.brainstormic/memory.md)');
+      toast('已保存项目级长期记忆');
     } catch (err) {
       if (state.workspaceId !== id) return;
       toast(err.message, 'error');

@@ -598,7 +598,7 @@ export function openHealthPopover(agent, issue, callbacks = {}) {
   } else if (issue.kind === 'agy-enable') {
     addBtn('复制启用命令', true, async () => {
       await copyToClipboard(
-        'agy plugin enable brainstormic-inbox',
+        issue.command,
         '已复制启用命令，请在终端运行后点「重新检测」',
       );
     });

@@ -15,7 +15,7 @@ await withFixture('git', async ({ dir, shotsDir }) => {
   gitSync(['config', 'user.email', 'e2e@example.com']);
   const nestedRel = 'src/very/deep/nested/directory/with-an-extra-long-module-filename-for-layout-check.ts';
   mkdirSync(join(cwd, 'src/very/deep/nested/directory'), { recursive: true });
-  writeFileSync(join(cwd, '.gitignore'), '.brainstormic/\nbrainstormic.config*.json\n', 'utf-8');
+  writeFileSync(join(cwd, '.gitignore'), '.stormic/\nstormic.config*.json\n', 'utf-8');
   writeFileSync(join(cwd, 'README.md'), '# Demo Project\n', 'utf-8');
   writeFileSync(join(cwd, nestedRel), 'export const status = "initial";\n', 'utf-8');
   gitSync(['add', '.gitignore', 'README.md', nestedRel]);

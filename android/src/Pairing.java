@@ -98,7 +98,7 @@ final class Pairing {
             String cookie = request.getHeaderField("Set-Cookie");
             if (status != 200 || cookie == null ||
                 !cookie.matches("bs_[0-9a-f]{20}=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"))
-                throw new IOException("Invalid Brainstormic response");
+                throw new IOException("Invalid Stormic response");
             return cookie;
         } finally {
             request.disconnect();

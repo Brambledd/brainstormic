@@ -5,7 +5,7 @@ import { withFixture, runBrowser } from './e2e-fixture.mjs';
 
 await withFixture('timeline', async ({ dir, shotsDir }) => {
   const cwd = dir('repo');
-  const sessions = join(cwd, '.brainstormic', 'sessions');
+  const sessions = join(cwd, '.stormic', 'sessions');
   await mkdir(sessions, { recursive: true });
   const agents = [{ id: 'alpha', name: 'Alpha', aliases: ['@alpha'], enabled: true,
     adapter: 'custom-cli', command: process.execPath, extraArgs: ['-e', "console.log('ok')"] }];

@@ -29,11 +29,11 @@ const classes = join(dir, 'classes');
 mkdirSync(classes);
 const unsigned = join(dir, 'unsigned.apk');
 const aligned = join(dir, 'aligned.apk');
-const requestedAbis = (process.env.BRAINSTORMIC_ANDROID_ABIS || '')
+const requestedAbis = (process.env.STORMIC_ANDROID_ABIS || process.env.BRAINSTORMIC_ANDROID_ABIS || '')
   .split(',')
   .map(s => s.trim())
   .filter(Boolean);
-const output = process.env.BRAINSTORMIC_APK_OUT || 'release/Brainstormic-Android-preview.apk';
+const output = process.env.STORMIC_APK_OUT || process.env.BRAINSTORMIC_APK_OUT || 'release/Stormic-Android-preview.apk';
 const stagedAssets = join(dir, 'assets');
 mkdirSync(stagedAssets, { recursive: true });
 cpSync('assets', stagedAssets, { recursive: true });
@@ -73,7 +73,7 @@ const keyDir = join(homedir(), '.android');
 mkdirSync(keyDir, { recursive: true });
 const key = join(keyDir, 'brainstormic-preview.jks');
 if (!existsSync(key)) java('keytool', '-genkeypair', '-keystore', key, '-storepass', 'android', '-keypass', 'android',
-  '-alias', 'preview', '-keyalg', 'RSA', '-keysize', '3072', '-validity', '3650', '-dname', 'CN=Brainstormic Local Preview');
+  '-alias', 'preview', '-keyalg', 'RSA', '-keysize', '3072', '-validity', '3650', '-dname', 'CN=Stormic Local Preview');
 const sign = (...args) => java('java', '-jar', join(tools, 'lib/apksigner.jar'), ...args);
 sign('sign', '--ks', key, '--ks-pass', 'pass:android', '--out', output, aligned);
 sign('verify', '--verbose', output);

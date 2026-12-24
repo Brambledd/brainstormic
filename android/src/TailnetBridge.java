@@ -191,7 +191,7 @@ final class TailnetBridge {
         if (!LOADED) return unavailable();
         syncNetwork(context);
         File dir = new File(context.getFilesDir(), "tsnet");
-        return parse(nativeStart(dir.getAbsolutePath(), "brainstormic-android", ""));
+        return parse(nativeStart(dir.getAbsolutePath(), "stormic-android", ""));
     }
 
     static JSONObject status() {

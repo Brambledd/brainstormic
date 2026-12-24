@@ -1,8 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+
+export function verificationDir(cwd) {
+  return join(cwd, existsSync(join(cwd, '.brainstormic')) ? '.brainstormic' : '.stormic', 'verification');
+}
 
 export const isRunId = id => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 
@@ -32,7 +36,7 @@ export function fingerprint(cwd) {
       process.env.PATH, process.env.NODE_OPTIONS, process.env.NODE_ENV, process.env.CI, process.env.E2E_BROWSER_PATH]));
     hash.update(git(['ls-files', '--stage', '-z', '--', '.']));
     const files = git(['ls-files','--cached','--others','--exclude-standard','-z','--','.'])
-      .split('\0').filter(file => file && !file.startsWith('.brainstormic/')).sort();
+      .split('\0').filter(file => file && !/^\.(?:brain)?stormic\//.test(file)).sort();
     for (const file of files) {
       const path = join(root, file);
       const stat = lstatSync(path, { throwIfNoEntry: false });
@@ -75,7 +79,7 @@ function claim(base, key, owner) {
 }
 
 export async function runOnce({ cwd, plan, execute, onJoin, snapshot = fingerprint }) {
-  const base = join(cwd, '.brainstormic', 'verification');
+  const base = verificationDir(cwd);
   const id = randomUUID();
   const dir = join(base, id);
   mkdirSync(base, { recursive: true });

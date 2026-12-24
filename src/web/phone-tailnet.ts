@@ -1,3 +1,4 @@
+import { dataDirName, brandEnv } from '../core/brand.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -28,14 +29,19 @@ export interface PhoneTailnetController {
 }
 
 export function locateTsnetBinary(): string | null {
-  const exeName = process.platform === 'win32' ? 'brainstormic-tsnet.exe' : 'brainstormic-tsnet';
+  const suffix = process.platform === 'win32' ? '.exe' : '';
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    process.env.BRAINSTORMIC_TSNET_BIN?.trim(),
-    join(dirname(process.execPath), exeName),
-    resolve(here, '..', '..', 'tsnet', 'dist', `${process.platform}-${process.arch}`, exeName),
-    resolve(here, '..', '..', 'tsnet', 'dist', 'windows-amd64', exeName),
-    resolve(here, '..', '..', 'runtime', exeName),
+    brandEnv('TSNET_BIN'),
+    ...['stormic-tsnet', 'brainstormic-tsnet'].flatMap(name => {
+      const exeName = name + suffix;
+      return [
+        join(dirname(process.execPath), exeName),
+        resolve(here, '..', '..', 'tsnet', 'dist', `${process.platform}-${process.arch}`, exeName),
+        resolve(here, '..', '..', 'tsnet', 'dist', 'windows-amd64', exeName),
+        resolve(here, '..', '..', 'runtime', exeName),
+      ];
+    }),
   ].filter((p): p is string => Boolean(p));
 
   for (const candidate of candidates) {
@@ -86,11 +92,11 @@ export class PhoneTailnet implements PhoneTailnetController {
     this.binaryPath = options.binaryPath !== undefined ? options.binaryPath : locateTsnetBinary();
     this.stateDir =
       options.stateDir ||
-      process.env.BRAINSTORMIC_TSNET_DIR ||
-      join(homedir(), '.brainstormic', 'tsnet');
+      brandEnv('TSNET_DIR') ||
+      join(homedir(), dataDirName(homedir()), 'tsnet');
     this.legacyStateDir = options.legacyStateDir;
-    this.hostname = options.hostname || 'brainstormic-pc';
-    this.controlUrl = options.controlUrl || process.env.BRAINSTORMIC_TSNET_CONTROL_URL || '';
+    this.hostname = options.hostname || 'stormic-pc';
+    this.controlUrl = options.controlUrl || brandEnv('TSNET_CONTROL_URL') || '';
     this.status = this.binaryPath
       ? { available: true, state: 'stopped' }
       : { available: false, state: 'unavailable' };

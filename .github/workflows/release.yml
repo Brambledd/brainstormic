@@ -40,28 +40,28 @@ jobs:
         run: |
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
           $dir = "desktop/release/v$version"
-          $zip = "$dir/Brainstormic-$version-win-x64.zip"
-          $setup = "$dir/Brainstormic-Setup-$version-x64.exe"
+          $zip = "$dir/Stormic-$version-win-x64.zip"
+          $setup = "$dir/Stormic-Setup-$version-x64.exe"
           Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/portable"
-          node desktop/smoke.mjs "$env:RUNNER_TEMP/portable/Brainstormic.exe"
+          node desktop/smoke.mjs "$env:RUNNER_TEMP/portable/Stormic.exe"
           if ($LASTEXITCODE) { throw 'Portable smoke test failed' }
           $install = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru -Wait -WindowStyle Hidden
           if ($install.ExitCode) { throw 'Installation failed' }
-          $app = Join-Path $env:LOCALAPPDATA 'Programs/brainstormic-desktop'
-          if (!(Test-Path "$app/Brainstormic.exe")) {
-            $app = Join-Path $env:LOCALAPPDATA 'Programs/Brainstormic'
+          $app = Join-Path $env:LOCALAPPDATA 'Programs/stormic-desktop'
+          if (!(Test-Path "$app/Stormic.exe")) {
+            $app = Join-Path $env:LOCALAPPDATA 'Programs/Stormic'
           }
-          node desktop/smoke.mjs "$app/Brainstormic.exe"
+          node desktop/smoke.mjs "$app/Stormic.exe"
           if ($LASTEXITCODE) { throw 'Installed app smoke test failed' }
-          $remove = Start-Process -FilePath "$app/Uninstall Brainstormic.exe" -ArgumentList '/S' -PassThru -Wait -WindowStyle Hidden
+          $remove = Start-Process -FilePath "$app/Uninstall Stormic.exe" -ArgumentList '/S' -PassThru -Wait -WindowStyle Hidden
           if ($remove.ExitCode) { throw 'Uninstallation failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
           if-no-files-found: error
           path: |
-            ${{ env.RELEASE_DIR }}/Brainstormic-Setup-*-x64.exe
-            ${{ env.RELEASE_DIR }}/Brainstormic-*-win-x64.zip
+            ${{ env.RELEASE_DIR }}/Stormic-Setup-*-x64.exe
+            ${{ env.RELEASE_DIR }}/Stormic-*-win-x64.zip
             ${{ env.RELEASE_DIR }}/SHA256SUMS.txt
 
   publish:
@@ -82,5 +82,5 @@ jobs:
           cd packages
           sha256sum --check SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --generate-notes --title "Brainstormic $GITHUB_REF_NAME" \
-            Brainstormic-Setup-*-x64.exe Brainstormic-*-win-x64.zip SHA256SUMS.txt
+            --generate-notes --title "Stormic $GITHUB_REF_NAME" \
+            Stormic-Setup-*-x64.exe Stormic-*-win-x64.zip SHA256SUMS.txt

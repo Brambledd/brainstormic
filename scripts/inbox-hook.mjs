@@ -2,8 +2,8 @@
 import { join } from 'node:path';
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 
-const inboxFile = process.env.BRAINSTORMIC_INBOX_FILE;
-const dialect = (process.env.BRAINSTORMIC_HOOK_DIALECT || '').trim().toLowerCase();
+const inboxFile = process.env.STORMIC_INBOX_FILE || process.env.BRAINSTORMIC_INBOX_FILE;
+const dialect = (process.env.STORMIC_HOOK_DIALECT || process.env.BRAINSTORMIC_HOOK_DIALECT || '').trim().toLowerCase();
 
 function readStdinSync(timeoutMs = 150) {
   return new Promise((resolve) => {
@@ -59,8 +59,8 @@ function writeInboxAtomic(filePath, data) {
 
 function formatInboxNotice(items, isUrgentBlock) {
   const header = isUrgentBlock
-    ? '[Brainstormic 紧急步间指令 — 已暂停当前工具操作，请先阅读以下最新消息并调整方向]'
-    : '[Brainstormic 步间实时消息 — 你无需重启，请在接下来的步骤中直接吸收并调整]';
+    ? '[Stormic 紧急步间指令 — 已暂停当前工具操作，请先阅读以下最新消息并调整方向]'
+    : '[Stormic 步间实时消息 — 你无需重启，请在接下来的步骤中直接吸收并调整]';
   const lines = [header];
   for (const it of items) {
     const tag = it.priority === 'urgent' ? '【紧急】' : '';
@@ -156,7 +156,7 @@ export function claimInbox(eventName) {
   const dir = inboxFile + '.mail';
   const managed = inbox.format === 'maildir';
   if (eventName === 'Stop') {
-    const raw = Number(process.env.BRAINSTORMIC_MAX_STOP_HOOKS);
+    const raw = Number(process.env.STORMIC_MAX_STOP_HOOKS || process.env.BRAINSTORMIC_MAX_STOP_HOOKS);
     const limit = Number.isInteger(raw) && raw > 0 ? raw : 3;
     if (managed) {
       let slot = 0;
@@ -209,7 +209,7 @@ export function claimInbox(eventName) {
   return { output: response(claimed), ack };
 }
 
-if (process.env.BRAINSTORMIC_HOOK_DIALECT !== 'dsh') {
+if (dialect !== 'dsh') {
   if (!inboxFile || !dialect) process.stdout.write('{}');
   else main().catch(() => process.stdout.write('{}'));
 }

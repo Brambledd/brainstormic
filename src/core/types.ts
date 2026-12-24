@@ -805,7 +805,7 @@ export interface SessionMeta {
   memberIds?: string[];
   /** Provenance when this session was forked from an earlier message sequence. */
   readonly forkedFrom?: SessionForkOrigin;
-  /** Disable cross-session `.brainstormic/memory.md` injection for this session. */
+  /** Disable cross-session `.stormic/memory.md` injection for this session. */
   disableProjectMemory?: boolean;
 }
 

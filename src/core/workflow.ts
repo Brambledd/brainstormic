@@ -1,3 +1,4 @@
+import { dataDirName } from './brand.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -356,7 +357,7 @@ export function compileWorkflow(input: unknown): Workflow {
 export class WorkflowLibrary {
   private readonly file: string;
   constructor(cwd: string) {
-    this.file = join(cwd, '.brainstormic', 'workflows.json');
+    this.file = join(cwd, dataDirName(cwd), 'workflows.json');
   }
 
   list(): SavedWorkflow[] {

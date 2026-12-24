@@ -237,6 +237,6 @@ export async function runVerifierCommand(
     executedAt: Date.now(),
     summary,
     ...(evidence ? { evidence } : {}),
-    outputExcerpt: clipVerificationOutput(evidence ? outputBuf.replace(/^BRAINSTORMIC_EVIDENCE_JSON:.*$/gm, '') : outputBuf),
+    outputExcerpt: clipVerificationOutput(evidence ? outputBuf.replace(/^(?:BRAIN)?STORMIC_EVIDENCE_JSON:.*$/gm, '') : outputBuf),
   };
 }

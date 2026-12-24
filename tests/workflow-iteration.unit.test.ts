@@ -164,10 +164,10 @@ it('临时开启不改库，保存循环设置升至 v3，显式关闭仅本次�
     await expect.poll(() => calls.length).toBe(3);
     expect(store.list()).toEqual([saved]);
     store.save({ ...saved, iteration: metric });
-    const dir = join(options.cwd, '.brainstormic');
+    const dir = join(options.cwd, '.stormic');
     const backup = readdirSync(dir).find(n => n.startsWith('workflows.json.pre-v3-'))!;
     expect(JSON.parse(readFileSync(join(dir, backup), 'utf8')).items).toEqual([saved]);
-    expect(JSON.parse(readFileSync(join(options.cwd,'.brainstormic','workflows.json'),'utf8')).version).toBe(3);
+    expect(JSON.parse(readFileSync(join(options.cwd,'.stormic','workflows.json'),'utf8')).version).toBe(3);
     expect((await post({ ...run, revision: 2, iteration: null })).status).toBe(202);
     await expect.poll(() => calls.length).toBe(4);
     expect(store.list()[0]?.iteration).toEqual(metric);

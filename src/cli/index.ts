@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { CONFIG_NAME, PRODUCT_NAME } from '../core/brand.js';
+import { resolve } from 'node:path';
 import { createDefaultAdapters, detectLocalAgents, runDoctor } from '../adapters/registry.js';
 import { detectCodexHookReadiness } from '../adapters/codex-capabilities.js';
 import { loadConfig } from '../core/config.js';
@@ -101,17 +102,17 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
 
 function printUsage(): void {
   console.log(`
-${ansi.bold('Brainstormic')} — 轻量级多 Agent CLI 协同脑暴工具
+${ansi.bold(PRODUCT_NAME)} — 轻量级多 Agent CLI 协同脑暴工具
 
 ${ansi.bold('用法：')}
-  brainstormic [options]                  启动新的交互式多模型脑暴讨论室
-  brainstormic web [--port 3737]          启动本地 Web 控制台（HTTP + SSE）
-  brainstormic doctor                     探测已配置的智能体（含 claude / codex / gemini / agy / dsh）
-  brainstormic init                       根据本机可用 CLI 生成配置并自动挂载可用步间 Hook
-  brainstormic hooks [status|install]     查看或安装步间实时插话 Hook（支持 --agent / --scope）
-  brainstormic sessions                   列出历史讨论会话
-  brainstormic resume [sessionId]         恢复最近一次或指定 ID 的讨论会话
-  brainstormic export [sessionId] [out]   将历史会话导出为 Markdown 纪要
+  stormic [options]                  启动新的交互式多模型脑暴讨论室
+  stormic web [--port 3737]          启动本地 Web 控制台（HTTP + SSE）
+  stormic doctor                     探测已配置的智能体（含 claude / codex / gemini / agy / dsh）
+  stormic init                       根据本机可用 CLI 生成配置并自动挂载可用步间 Hook
+  stormic hooks [status|install]     查看或安装步间实时插话 Hook（支持 --agent / --scope）
+  stormic sessions                   列出历史讨论会话
+  stormic resume [sessionId]         恢复最近一次或指定 ID 的讨论会话
+  stormic export [sessionId] [out]   将历史会话导出为 Markdown 纪要
 
 ${ansi.bold('选项：')}
   --cwd <dir>                             指定讨论所围绕的工作目录（默认当前目录）
@@ -171,7 +172,7 @@ async function main(): Promise<void> {
   const store = new SessionStore(cli.cwd);
 
   if (cli.subcommand === 'doctor') {
-    console.log(`\n${ansi.bold('Brainstormic CLI 环境自检')}`);
+    console.log(`\n${ansi.bold('Stormic CLI 环境自检')}`);
     if (sourcePath) console.log(ansi.dim(`配置文件：${sourcePath}`));
     const reports = await runDoctor(config, adapters, cli.cwd);
     for (const r of reports) {
@@ -190,7 +191,7 @@ async function main(): Promise<void> {
   }
 
   if (cli.subcommand === 'init') {
-    const outPath = join(cli.cwd, 'brainstormic.config.json');
+    const outPath = sourcePath ?? resolve(cli.cwd, cli.configPath ?? CONFIG_NAME);
     if (existsSync(outPath)) {
       console.log(ansi.yellow(`配置文件已存在：${outPath}`));
       return;
@@ -247,7 +248,7 @@ async function main(): Promise<void> {
 
     const codexReadiness = detectCodexHookReadiness(cli.cwd);
     const agyReadiness = detectAgyHookReadiness(cli.cwd);
-    console.log(`\n${ansi.bold('Brainstormic 步间实时插话 Hook 状态')}`);
+    console.log(`\n${ansi.bold('Stormic 步间实时插话 Hook 状态')}`);
     console.log(`  ${ansi.cyan('claude')} : 运行时自动注入临时 --settings（无需配置）`);
     console.log(`  ${ansi.cyan('dsh')}    : 运行时通过 --patch 挂载原生信箱插件（无需配置）`);
     console.log(
@@ -256,7 +257,7 @@ async function main(): Promise<void> {
     console.log(
       `  ${ansi.cyan('agy')}    : ${agyReadiness.hookUsable ? ansi.green('可用') : ansi.yellow('未就绪')} — ${agyReadiness.inboxModeLabel}`,
     );
-    console.log(ansi.dim('\n提示：运行 brainstormic hooks install 可自动安装或修复 Codex / AGY Hook。\n'));
+    console.log(ansi.dim('\n提示：运行 stormic hooks install 可自动安装或修复 Codex / AGY Hook。\n'));
     return;
   }
 
@@ -314,7 +315,7 @@ async function main(): Promise<void> {
 
     console.log(`
 ${ansi.bold(ansi.cyan('╭──────────────────────────────────────────────────────╮'))}
-${ansi.bold(ansi.cyan('│'))}  ${ansi.bold('BRAINSTORMIC // WEB TELEMETRY CONSOLE')}              ${ansi.bold(ansi.cyan('│'))}
+${ansi.bold(ansi.cyan('│'))}  ${ansi.bold('STORMIC // WEB TELEMETRY CONSOLE')}                   ${ansi.bold(ansi.cyan('│'))}
 ${ansi.bold(ansi.cyan('╰──────────────────────────────────────────────────────╯'))}
   URL     : ${ansi.bold(ansi.green(handle.url))}
   工作目录: ${ansi.dim(cli.cwd)}
@@ -338,7 +339,7 @@ ${ansi.bold(ansi.cyan('╰──────────────────
       if (process.stdin.isTTY) process.stdin.on('data', printCode);
     }
     const shutdown = () => {
-      console.log(ansi.dim('\n正在关闭 Brainstormic Web 服务...'));
+      console.log(ansi.dim('\n正在关闭 Stormic Web 服务...'));
       void handle.close().finally(() => process.exit(0));
     };
     process.once('SIGINT', shutdown);

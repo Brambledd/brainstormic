@@ -43,7 +43,8 @@ export interface GitExcludeResult {
   readonly alreadyPresent?: boolean;
 }
 
-const AGY_PLUGIN_NAME = 'brainstormic-inbox';
+const AGY_PLUGIN_NAME = 'stormic-inbox';
+const LEGACY_AGY_PLUGIN_NAME = 'brainstormic-inbox';
 const AGY_WORKSPACE_DIRS = ['.agents', '.agent', '_agents', '_agent'] as const;
 
 function asPlainRecord(value: unknown): Record<string, unknown> | null {
@@ -109,12 +110,13 @@ export function resolveHookScriptPath(): string {
 }
 
 export function resolveAgyConfigDir(env: NodeJS.ProcessEnv = process.env): string {
-  const custom = env.BRAINSTORMIC_AGY_CONFIG_DIR?.trim();
+  const custom = env.STORMIC_AGY_CONFIG_DIR?.trim() || env.BRAINSTORMIC_AGY_CONFIG_DIR?.trim();
   return custom ? resolve(custom) : join(homedir(), '.gemini', 'config');
 }
 
 export function getAgyPluginPaths(env: NodeJS.ProcessEnv = process.env): {
   readonly configDir: string;
+  readonly pluginName: string;
   readonly pluginDir: string;
   readonly manifestPath: string;
   readonly hooksPath: string;
@@ -122,9 +124,13 @@ export function getAgyPluginPaths(env: NodeJS.ProcessEnv = process.env): {
   readonly configJsonPath: string;
 } {
   const configDir = resolveAgyConfigDir(env);
-  const pluginDir = join(configDir, 'plugins', AGY_PLUGIN_NAME);
+  // Update an installed legacy plugin in place so AGY never invokes two inboxes.
+  const pluginName = existsSync(join(configDir, 'plugins', LEGACY_AGY_PLUGIN_NAME))
+    ? LEGACY_AGY_PLUGIN_NAME : AGY_PLUGIN_NAME;
+  const pluginDir = join(configDir, 'plugins', pluginName);
   return {
     configDir,
+    pluginName,
     pluginDir,
     manifestPath: join(pluginDir, 'plugin.json'),
     hooksPath: join(pluginDir, 'hooks.json'),
@@ -133,12 +139,12 @@ export function getAgyPluginPaths(env: NodeJS.ProcessEnv = process.env): {
   };
 }
 
-function isAgyPluginDisabledInConfig(configJsonPath: string): boolean {
+function isAgyPluginDisabledInConfig(configJsonPath: string, pluginName: string): boolean {
   if (!existsSync(configJsonPath)) return false;
   try {
     const parsed = asPlainRecord(JSON.parse(readFileSync(configJsonPath, 'utf-8')));
     const plugins = asPlainRecord(parsed?.plugins);
-    const entry = asPlainRecord(plugins?.[AGY_PLUGIN_NAME]);
+    const entry = asPlainRecord(plugins?.[pluginName]);
     return entry?.enabled === false;
   } catch {
     return false;
@@ -257,7 +263,7 @@ export function detectAgyHookReadiness(
           ? inspected.hasPreToolUse
             ? '工作区 Hook 已配置（含紧急拦截）'
             : '工作区 Hook 已配置（缺少 PreToolUse 紧急拦截）'
-          : '检测到工作区 .agents/hooks.json（未包含 Brainstormic 信箱脚本）',
+          : '检测到工作区 .agents/hooks.json（未包含 Stormic 信箱脚本）',
       };
       if (inspected.valid && inspected.hasBrainstormicHook && inspected.hasPreToolUse) {
         return readiness;
@@ -268,10 +274,10 @@ export function detectAgyHookReadiness(
     }
   }
 
-  // 2. Standalone global Antigravity plugin (~/.gemini/config/plugins/brainstormic-inbox/)
+  // 2. Standalone global Antigravity plugin (~/.gemini/config/plugins/stormic-inbox/)
   const paths = getAgyPluginPaths(env);
   if (existsSync(paths.hooksPath)) {
-    const disabled = isAgyPluginDisabledInConfig(paths.configJsonPath);
+    const disabled = isAgyPluginDisabledInConfig(paths.configJsonPath, paths.pluginName);
     if (disabled) {
       if (workspaceFallback?.hasBrainstormicHook) {
         return workspaceFallback;
@@ -310,7 +316,7 @@ export function detectAgyHookReadiness(
     }
   }
 
-  // 3. Global ~/.gemini/config/hooks.json (only count if Brainstormic hook is actually registered)
+  // 3. Global ~/.gemini/config/hooks.json (only count if Stormic hook is actually registered)
   if (existsSync(paths.globalHooksPath)) {
     try {
       const inspected = inspectJsonStringForBrainstormicHook(readFileSync(paths.globalHooksPath, 'utf-8'));
@@ -416,7 +422,7 @@ export function ensureGitInfoExclude(cwd: string, targetFilePath: string): GitEx
   }
 
   const sep = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
-  const addition = `${sep}# Brainstormic local Codex hook\n${rel}\n`;
+  const addition = `${sep}# Stormic local Codex hook\n${rel}\n`;
   writeFileSync(excludePath, `${existing}${addition}`, 'utf-8');
   return { excluded: true, excludePath, alreadyPresent: false };
 }
@@ -485,8 +491,8 @@ function writeMergedCodexHooksFile(hooksPath: string, hookScriptPath: string): v
 function writeAgyPluginFiles(env: NodeJS.ProcessEnv, hookScriptPath: string): readonly string[] {
   const paths = getAgyPluginPaths(env);
   mkdirSync(paths.pluginDir, { recursive: true });
-  writeFileSync(paths.manifestPath, `${JSON.stringify({ name: AGY_PLUGIN_NAME }, null, 2)}\n`, 'utf-8');
-  const payload = { [AGY_PLUGIN_NAME]: buildAgyHooksEntry(hookScriptPath) };
+  writeFileSync(paths.manifestPath, `${JSON.stringify({ name: paths.pluginName }, null, 2)}\n`, 'utf-8');
+  const payload = { [paths.pluginName]: buildAgyHooksEntry(hookScriptPath) };
   writeFileSync(paths.hooksPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf-8');
   return [paths.manifestPath, paths.hooksPath];
 }
@@ -507,7 +513,7 @@ function writeMergedAgyWorkspaceHooks(hooksPath: string, hookScriptPath: string)
     base = { ...obj };
   }
 
-  base[AGY_PLUGIN_NAME] = buildAgyHooksEntry(hookScriptPath);
+  base[Object.hasOwn(base, LEGACY_AGY_PLUGIN_NAME) ? LEGACY_AGY_PLUGIN_NAME : AGY_PLUGIN_NAME] = buildAgyHooksEntry(hookScriptPath);
   mkdirSync(dirname(hooksPath), { recursive: true });
   writeFileSync(hooksPath, `${JSON.stringify(base, null, 2)}\n`, 'utf-8');
 }
@@ -533,7 +539,7 @@ function upgradeLegacyAgyWorkspaceHooks(
     }
     try {
       const parsed = asPlainRecord(JSON.parse(raw));
-      if (!parsed || !asPlainRecord(parsed[AGY_PLUGIN_NAME])) continue;
+      if (!parsed || !(asPlainRecord(parsed[AGY_PLUGIN_NAME]) || asPlainRecord(parsed[LEGACY_AGY_PLUGIN_NAME]))) continue;
       writeMergedAgyWorkspaceHooks(candidate, hookScriptPath);
       updatedPaths.push(candidate);
     } catch (err) {
@@ -593,9 +599,9 @@ export function ensureAdapterHooks(options: EnsureAdapterHooksOptions): EnsureAd
       const upgradedLegacy = upgradeLegacyAgyWorkspaceHooks(cwd, hookScriptPath);
       writtenPaths.push(...upgradedLegacy.updatedPaths);
       const paths = getAgyPluginPaths(env);
-      const disabled = isAgyPluginDisabledInConfig(paths.configJsonPath);
+      const disabled = isAgyPluginDisabledInConfig(paths.configJsonPath, paths.pluginName);
       const warnings = [
-        ...(disabled ? ['检测到 config.json 禁用了 brainstormic-inbox 插件，请运行 agy plugin enable brainstormic-inbox 启用。'] : []),
+        ...(disabled ? [`检测到 config.json 禁用了 ${paths.pluginName} 插件，请运行 agy plugin enable ${paths.pluginName} 启用。`] : []),
         ...(upgradedLegacy.warning ? [upgradedLegacy.warning] : []),
       ];
       const legacyNote =
@@ -607,7 +613,7 @@ export function ensureAdapterHooks(options: EnsureAdapterHooksOptions): EnsureAd
         adapter,
         mode: 'global-plugin',
         writtenPaths,
-        message: `已安装 Antigravity 全局插件 brainstormic-inbox（零仓库侵入）：${paths.pluginDir}${legacyNote}`,
+        message: `已安装 Antigravity 全局插件 ${paths.pluginName}（零仓库侵入）：${paths.pluginDir}${legacyNote}`,
         ...(warnings.length > 0 ? { warning: warnings.join('；') } : {}),
       };
     } catch (err) {

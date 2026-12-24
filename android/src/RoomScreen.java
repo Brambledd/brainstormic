@@ -230,7 +230,7 @@ final class RoomScreen extends FrameLayout {
                 try {
                     ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
                     if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("Brainstormic", text));
+                        cm.setPrimaryClip(ClipData.newPlainText("Stormic", text));
                         Toast.makeText(activity, "已复制", Toast.LENGTH_SHORT).show();
                     }
                 } catch (Throwable ignored) {}

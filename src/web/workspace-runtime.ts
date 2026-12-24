@@ -1,3 +1,4 @@
+import { dataDirName } from '../core/brand.js';
 import { randomUUID } from 'node:crypto';
 import { RoomMessenger } from './room-messenger.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -86,8 +87,8 @@ export interface WorkspaceRuntimeOptions {
 
 function directoryChangeGenPath(primaryCwd: string, rootId: string): string {
   return rootId === 'primary'
-    ? join(primaryCwd, '.brainstormic', 'dir-gen.json')
-    : join(primaryCwd, '.brainstormic', 'worktree-gen', `${rootId}.json`);
+    ? join(primaryCwd, dataDirName(primaryCwd), 'dir-gen.json')
+    : join(primaryCwd, dataDirName(primaryCwd), 'worktree-gen', `${rootId}.json`);
 }
 
 function readDirectoryChangeGen(primaryCwd: string, rootId = 'primary'): number {
@@ -424,7 +425,7 @@ export class WorkspaceRuntime {
   }
 
   private listSessionsSafe(): SessionSummary[] {
-    if (!this.isStartup && !existsSync(join(this.cwd, '.brainstormic', 'sessions'))) {
+    if (!this.isStartup && !existsSync(join(this.cwd, dataDirName(this.cwd), 'sessions'))) {
       return [];
     }
     return this.store.listSessions(500);
@@ -538,8 +539,8 @@ export class WorkspaceRuntime {
       adapters: this.adapters,
       cwd: binding.cwd,
       memoryCwd: this.cwd,
-      checkpointStorageDir: join(this.cwd, '.brainstormic', 'checkpoints'),
-      inboxStorageDir: join(this.cwd, '.brainstormic', 'runtime'),
+      checkpointStorageDir: join(this.cwd, dataDirName(this.cwd), 'checkpoints'),
+      inboxStorageDir: join(this.cwd, dataDirName(this.cwd), 'runtime'),
       executionRootId: binding.rootId,
       bindingRevision: binding.bindingRevision,
       executionAvailable: binding.available,
@@ -1068,7 +1069,7 @@ export class WorkspaceRuntime {
             id: rootId,
             workspaceId: this.id,
             rootPath: rec?.rootPath ?? roomCwd,
-            branch: rec?.branch ?? `brainstormic/${rootId}`,
+            branch: rec?.branch ?? `stormic/${rootId}`,
             baseBranch: rec?.baseBranch ?? '',
             baseOid: rec?.baseOid ?? '',
             sessionId: room.sessionId,

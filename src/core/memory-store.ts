@@ -1,3 +1,4 @@
+import { dataDirName } from './brand.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -64,7 +65,7 @@ export function evidence(sessionId: string, message: Message): Evidence {
 // Confirm once against the source journal. Later reads touch only that line.
 export function readEvidence(cwd: string, source: Evidence, locate = false): Message | undefined {
   if (!/^[\w-][\w.-]*$/.test(source.sessionId) || source.sessionId.includes('..')) return;
-  const path = join(cwd, '.brainstormic', 'sessions', source.sessionId + '.jsonl');
+  const path = join(cwd, dataDirName(cwd), 'sessions', source.sessionId + '.jsonl');
   try {
     const parse = (line: Buffer) => {
       const row = JSON.parse(line.toString());
@@ -254,7 +255,7 @@ export class MemoryState {
 }
 
 export function memoryLog(cwd: string) {
-  return join(cwd, '.brainstormic', 'memory', 'events.jsonl');
+  return join(cwd, dataDirName(cwd), 'memory', 'events.jsonl');
 }
 
 export function readMemories(cwd: string): MemoryState {

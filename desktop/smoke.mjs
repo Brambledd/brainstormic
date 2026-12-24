@@ -10,8 +10,8 @@ import { _electron } from 'playwright-core';
 
 const desktop = dirname(fileURLToPath(import.meta.url));
 const { version } = JSON.parse(readFileSync(join(desktop, 'package.json'), 'utf8'));
-const executablePath = resolve(process.argv[2] || join(desktop, 'release', 'v' + version, 'win-unpacked/Brainstormic.exe'));
-const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'Brainstormic Desktop '));
+const executablePath = resolve(process.argv[2] || join(desktop, 'release', 'v' + version, 'win-unpacked/Stormic.exe'));
+const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'Stormic Desktop '));
 const profile = join(root, '用户数据');
 const project = join(root, '项目 A');
 const args = ['--user-data-dir=' + profile];
@@ -84,7 +84,7 @@ try {
   writeFileSync(join(root, 'release'), '');
   await page.getByText('DESKTOP_OK', { exact: true }).first().waitFor();
   for (let i = 0; i < 50 && (await state()).isBusy; ++i) await wait(50);
-  assert.ok(existsSync(join(project, '.brainstormic')));
+  assert.ok(existsSync(join(project, '.stormic')));
   assert.deepEqual(errors, []);
   console.log('PASS native picker bridge (stubbed dialog), workspace switch, busy close guard, bundled Hook and CLI');
   await app.close();

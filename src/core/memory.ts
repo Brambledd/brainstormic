@@ -1,3 +1,4 @@
+import { dataDirName } from './brand.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -16,7 +17,7 @@ export interface ProjectMemorySnapshot {
 const memoryCache = new Map<string, { mtimeMs: number; size: number; snapshot: ProjectMemorySnapshot }>();
 
 export function getProjectMemoryPath(cwd: string): string {
-  return resolve(cwd, '.brainstormic', 'memory.md');
+  return resolve(cwd, dataDirName(cwd), 'memory.md');
 }
 
 function clipMemory(raw: string): { readonly content: string; readonly truncated: boolean } {

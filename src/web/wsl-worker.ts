@@ -1,18 +1,20 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { resolve } from 'node:path';
+import { defaultConfigPath } from '../core/brand.js';
 import { loadConfig } from '../core/config.js';
 import { detectLocalAgents } from '../adapters/registry.js';
 import { startWebServer, type WebServerHandle } from './server.js';
 
 if (process.platform !== 'linux') throw Error('WSL requires Linux Node.js');
-const room = resolve(homedir(), '.local/share/brainstormic-desktop/room');
+const legacyRoom = resolve(homedir(), '.local/share/brainstormic-desktop/room');
+const room = existsSync(legacyRoom) ? legacyRoom : resolve(homedir(), '.local/share/stormic-desktop/room');
 mkdirSync(room, { recursive: true, mode: 0o700 });
 process.chdir(room);
 const cwd = process.cwd();
-const configPath = resolve(cwd, '..', 'brainstormic.config.json');
+const configPath = defaultConfigPath(resolve(cwd, '..'));
 const desktopToken = randomBytes(32).toString('hex');
 let server: WebServerHandle | undefined;
 let closing = false;

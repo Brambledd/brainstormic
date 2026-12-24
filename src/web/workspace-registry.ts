@@ -1,3 +1,4 @@
+import { dataDirName, brandEnv } from '../core/brand.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   accessSync,
@@ -256,7 +257,7 @@ export function computeWorkspaceDisplayPaths(
 }
 
 export function resolveWorkspaceRegistryPath(startupRoot: string, customDir?: string): string {
-  const dir = customDir?.trim() || process.env.BRAINSTORMIC_WORKSPACES_DIR?.trim() || join(homedir(), '.brainstormic', 'workspaces');
+  const dir = customDir?.trim() || brandEnv('WORKSPACES_DIR') || join(homedir(), dataDirName(homedir()), 'workspaces');
   const hash = createHash('sha256').update(normalizeComparablePath(startupRoot)).digest('hex').slice(0, 16);
   return join(dir, `${hash}.json`);
 }

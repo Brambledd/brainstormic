@@ -1,3 +1,4 @@
+import { dataDirName } from './brand.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -80,7 +81,7 @@ export class TurnInboxManager {
   ) {
     this.cwd = cwd;
     this.sessionId = sessionId;
-    this.runtimeDir = runtimeBaseDir ? resolve(runtimeBaseDir) : resolve(cwd, '.brainstormic', 'runtime');
+    this.runtimeDir = runtimeBaseDir ? resolve(runtimeBaseDir) : resolve(cwd, dataDirName(cwd), 'runtime');
     this.hookScriptPath = resolveHookScriptPath();
     this.onDelivered = onDelivered;
   }
@@ -155,6 +156,10 @@ export class TurnInboxManager {
       ...(claudeSettingsPath ? { claudeSettingsPath } : {}),
       ...(codexBypassHookTrust ? { codexBypassHookTrust: true } : {}),
       env: {
+        STORMIC_INBOX_FILE: filePath,
+        STORMIC_HOOK_DIALECT: dialect,
+        STORMIC_AGENT_ID: agentId,
+        STORMIC_TURN_ID: turnId,
         BRAINSTORMIC_INBOX_FILE: filePath,
         BRAINSTORMIC_HOOK_DIALECT: dialect,
         BRAINSTORMIC_AGENT_ID: agentId,

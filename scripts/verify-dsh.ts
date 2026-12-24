@@ -11,8 +11,8 @@ import type { AgentEvent, PermissionMode } from '../src/core/types.js';
 // node --import tsx scripts/verify-dsh.ts launches a real dsh against a loopback model.
 test('drives DSH with a local model, inbox, resume and permission changes', async () => {
   const root = mkdtempSync(join(tmpdir(), 'brainstormic-dsh-'));
-  const original = process.env.BRAINSTORMIC_DSH_DIR;
-  process.env.BRAINSTORMIC_DSH_DIR = join(root, 'state');
+  const original = process.env.STORMIC_DSH_DIR;
+  process.env.STORMIC_DSH_DIR = join(root, 'state');
   const inbox = new TurnInboxManager(root, 'room');
   const adapter = new DshAdapter();
   const requests: any[] = [];
@@ -90,8 +90,8 @@ test('drives DSH with a local model, inbox, resume and permission changes', asyn
   } finally {
     server.close();
     inbox.disposeAll();
-    if (original === undefined) delete process.env.BRAINSTORMIC_DSH_DIR;
-    else process.env.BRAINSTORMIC_DSH_DIR = original;
+    if (original === undefined) delete process.env.STORMIC_DSH_DIR;
+    else process.env.STORMIC_DSH_DIR = original;
     rmSync(root, { recursive: true, force: true });
   }
 });

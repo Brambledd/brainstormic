@@ -1,3 +1,4 @@
+import { dataDirName } from './brand.js';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -53,12 +54,12 @@ export function imagePath(root: string, image: MessageImage): string {
   if (!/^[a-f0-9]{64}$/.test(image.hash) || !['image/png', 'image/jpeg', 'image/webp'].includes(image.mime)) {
     throw new Error('图片引用无效。');
   }
-  return join(root, '.brainstormic', 'images', image.hash + '.' + image.mime.slice(6));
+  return join(root, dataDirName(root), 'images', image.hash + '.' + image.mime.slice(6));
 }
 
 function checkDirectory(root: string, create: boolean) {
   let dir = root;
-  for (const name of ['.brainstormic', 'images']) {
+  for (const name of [dataDirName(root), 'images']) {
     dir = join(dir, name);
     if (create && !existsSync(dir)) mkdirSync(dir, { mode: 0o700 });
     if (!lstatSync(dir).isDirectory()) throw new Error('图片目录不可用。');

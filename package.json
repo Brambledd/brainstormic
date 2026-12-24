@@ -1,9 +1,10 @@
 {
-  "name": "brainstormic",
-  "version": "0.2.0",
+  "name": "stormic",
+  "version": "0.2.1",
   "description": "Lightweight multi-agent CLI brainstorming engine & terminal room",
   "type": "module",
   "bin": {
+    "stormic": "./dist/cli/index.js",
     "brainstormic": "./dist/cli/index.js"
   },
   "exports": {

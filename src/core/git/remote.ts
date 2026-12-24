@@ -263,7 +263,7 @@ export interface RemoteReview {
 }
 
 export function localChanges(s: GitStatusSnapshot) {
-  return s.files.filter((f) => !(f.kind === 'untracked' && f.path.startsWith('.brainstormic/')));
+  return s.files.filter((f) => !(f.kind === 'untracked' && /^\.(?:brain)?stormic\//i.test(f.path)));
 }
 
 export function pullBlock(s: GitStatusSnapshot, review: RemoteReview) {

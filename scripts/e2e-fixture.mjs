@@ -1,3 +1,4 @@
+import { verificationDir } from './verification-run.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -33,9 +34,9 @@ export const fixtureInput = [
 ].join('\n');
 
 export async function withFixture(suite, setup) {
-  const id = process.env.BRAINSTORMIC_VERIFY_ID || randomUUID();
+  const id = process.env.STORMIC_VERIFY_ID || process.env.BRAINSTORMIC_VERIFY_ID || randomUUID();
   assert.match(id, /^[\da-f-]{36}$/);
-  const shotsDir = join(process.cwd(), '.brainstormic', 'verification', id, suite);
+  const shotsDir = join(verificationDir(process.cwd()), id, suite);
   mkdirSync(shotsDir, { recursive: true });
   console.log('Screenshots:', shotsDir);
   const root = await mkdtemp(join(realpathSync.native(tmpdir()), 'brainstormic-e2e-' + suite + '-'));
@@ -66,12 +67,12 @@ export async function withFixture(suite, setup) {
 }
 
 export async function runBrowser({ shotsDir: artifacts, cwd, agents, registry, folder, manual, timeout = 10000, strictHttp, readOnly }, verify) {
-  await writeFile(join(cwd, 'brainstormic.config.json'), JSON.stringify({
+  await writeFile(join(cwd, 'stormic.config.json'), JSON.stringify({
     agents, permissionMode: readOnly ? 'read-only' : 'full', allowEdit: !readOnly,
   }));
   const child = fork(new URL('./e2e-server.mjs', import.meta.url), [], {
     cwd, execArgv: ['--import', import.meta.resolve('tsx')], windowsHide: true,
-    env: { ...process.env, BRAINSTORMIC_WORKSPACES_DIR: registry, BRAINSTORMIC_E2E_FOLDER: folder ?? '' },
+    env: { ...process.env, STORMIC_WORKSPACES_DIR: registry, STORMIC_E2E_FOLDER: folder ?? '' },
   });
   const exited = new Promise(resolve => child.once('exit', resolve));
   const disconnect = () => { if (child.connected) child.disconnect(); };

@@ -1,3 +1,4 @@
+import { dataDirName } from '../core/brand.js';
 import { sanitizeEvidence } from '../core/verification-evidence.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
@@ -313,7 +314,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     ? undefined
     : (options.phoneTailnet ??
       new PhoneTailnet({
-        stateDir: options.configPath ? join(dirname(options.configPath), '.brainstormic', 'tsnet') : undefined,
+        stateDir: options.configPath ? join(dirname(options.configPath), dataDirName(dirname(options.configPath)), 'tsnet') : undefined,
         legacyStateDir: options.configPath ? join(dirname(options.configPath), 'tsnet') : undefined,
       }));
   const roomPhone = remote
@@ -335,7 +336,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     try {
       if (options.desktopToken !== undefined) {
         if (!options.desktopToken || req.headers['x-brainstormic-desktop'] !== options.desktopToken) {
-          sendJson(res, 403, { error: '请从 Brainstormic 桌面应用访问。' });
+          sendJson(res, 403, { error: '请从 Stormic 桌面应用访问。' });
           return;
         }
         res.setHeader('X-Frame-Options', 'DENY');

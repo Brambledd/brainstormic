@@ -1,3 +1,4 @@
+import { PRODUCT_NAME, dataDirName } from './brand.js';
 import { open, lstat, realpath, readdir } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { memoryLog, readMemories } from './memory-store.js';
@@ -168,7 +169,7 @@ export class SessionStore {
   private stats = { cacheHits: 0, incrementalReads: 0, fullReads: 0 };
 
   constructor(baseDir: string) {
-    this.dir = resolve(baseDir, '.brainstormic', 'sessions');
+    this.dir = resolve(baseDir, dataDirName(baseDir), 'sessions');
     this.indexPath = join(this.dir, SESSION_INDEX_FILE);
   }
 
@@ -604,7 +605,7 @@ export class SessionStore {
     const cwd = await realpath(resolve(this.dir, '..', '..'));
     const visible = (id: string) => !opts.visible || opts.visible(id);
     const lineage = new Set<string>();
-    const dir = join(cwd, '.brainstormic', 'sessions');
+    const dir = join(cwd, dataDirName(cwd), 'sessions');
     const files = await realpath(dir).catch(() => '') === dir ? await readdir(dir) : [];
     for (const file of files) {
       opts.signal?.throwIfAborted();
@@ -928,7 +929,7 @@ export function rebuildTurns(messages: readonly Message[], recorded: readonly Tu
 export function exportSessionMarkdown(record: SessionRecord): string {
   const created = new Date(record.meta.createdAt).toISOString();
   const lines: string[] = [
-    `# Brainstormic 讨论纪要${record.meta.title ? `：${record.meta.title}` : ''}`,
+    `# ${PRODUCT_NAME} 讨论纪要${record.meta.title ? `：${record.meta.title}` : ''}`,
     '',
     `- **Session ID**: \`${record.meta.id}\``,
     `- **时间**: ${created}`,

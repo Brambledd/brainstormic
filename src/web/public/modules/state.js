@@ -60,7 +60,7 @@ export function renderCodexSpeed(container, model, tier = 'auto', save) {
   note.id = container.id + '-note';
   toggle.setAttribute('aria-describedby', note.id);
   toggle.disabled = !supported;
-  note.textContent = legacy ? '重启 Brainstormic 服务后可切换快速模式。'
+  note.textContent = legacy ? '重启 Stormic 服务后可切换快速模式。'
     : !supported ? '此模型不支持快速模式。'
     : 'Fast 会增加用量。切换后下轮新开线程，保留讨论室历史。';
 

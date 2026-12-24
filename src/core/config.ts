@@ -1,3 +1,4 @@
+import { dataDirName, defaultConfigPath } from './brand.js';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, renameSync, unlinkSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -69,7 +70,7 @@ export const DEFAULT_CONFIG: BrainstormConfig = {
 };
 
 function backupPath(path: string): string {
-  return join(dirname(path), '.brainstormic', 'runtime', basename(path) + '.bak');
+  return join(dirname(path), dataDirName(dirname(path)), 'runtime', basename(path) + '.bak');
 }
 
 function parseConfig(text: string): Partial<BrainstormConfig> {
@@ -81,7 +82,7 @@ function parseConfig(text: string): Partial<BrainstormConfig> {
 
 function atomicWrite(path: string, text: string): void {
   mkdirSync(dirname(path), { recursive: true });
-  const temp = join(dirname(path), '.brainstormic-' + randomUUID() + '.tmp');
+  const temp = join(dirname(path), '.stormic-' + randomUUID() + '.tmp');
   try {
     writeFileSync(temp, text, { flag: 'wx', mode: 0o600, flush: true });
     renameSync(temp, path);
@@ -100,7 +101,7 @@ export function loadConfig(cwd: string, explicitConfigPath?: string): {
 } {
   const candidates = explicitConfigPath
     ? [resolve(cwd, explicitConfigPath)]
-    : [join(cwd, 'brainstormic.config.json'), join(cwd, '.brainstormic', 'config.json')];
+    : [defaultConfigPath(cwd)];
 
   for (const path of candidates) {
     if (!existsSync(path)) continue;
@@ -152,7 +153,7 @@ export function loadConfig(cwd: string, explicitConfigPath?: string): {
 }
 
 export function saveConfig(cwd: string, config: BrainstormConfig, explicitConfigPath?: string): string {
-  const targetPath = explicitConfigPath ? resolve(cwd, explicitConfigPath) : join(cwd, 'brainstormic.config.json');
+  const targetPath = explicitConfigPath ? resolve(cwd, explicitConfigPath) : defaultConfigPath(cwd);
   const text = JSON.stringify(config, null, 2) + '\n';
   const stat = lstatSync(targetPath, { throwIfNoEntry: false });
   if (stat) {

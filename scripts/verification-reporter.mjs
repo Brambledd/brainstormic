@@ -11,6 +11,6 @@ export default class VerificationReporter {
       passed: [...m.children.allTests('passed')].length,
       failedCases: [...m.children.allTests('failed')].map(t => t.fullName),
     }));
-    writeFileSync(process.env.BRAINSTORMIC_TEST_REPORT, JSON.stringify({ files, unhandled: unhandledErrors.length }));
+    writeFileSync(process.env.STORMIC_TEST_REPORT || process.env.BRAINSTORMIC_TEST_REPORT, JSON.stringify({ files, unhandled: unhandledErrors.length }));
   }
 }

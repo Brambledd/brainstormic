@@ -10,11 +10,15 @@ desktop/release/
 /tsnet/tailscaled.*
 /tsnet/files/
 .brainstormic/
+.stormic/
 .agents/
 .codex/
 brainstormic.config.json
 brainstormic.config.*.json
 !/brainstormic.config.example.json
+stormic.config.json
+stormic.config.*.json
+!/stormic.config.example.json
 .env
 .env.*
 !.env.example
@@ -64,6 +68,7 @@ brainstormic.config.*.json
 !/scripts/goal-browser.mjs
 !/scripts/timeline-browser.mjs
 .brainstormic-*.tmp
+.stormic-*.tmp
 /coverage/
 /playwright-report/
 /test-results/

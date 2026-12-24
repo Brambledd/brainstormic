@@ -3,10 +3,10 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { availablePlan, browserScript, browsers, changedFiles, retryPlan, selectPlan } from './verification-plan.mjs';
-import { isRunId, readJSON, runOnce } from './verification-run.mjs';
+import { isRunId, readJSON, runOnce, verificationDir } from './verification-run.mjs';
 
 const cwd = process.cwd();
-const root = join(cwd, '.brainstormic', 'verification');
+const root = verificationDir(cwd);
 const [mode = 'full', ...args] = process.argv.slice(2);
 const vitest = fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json')));
 const tsc = fileURLToPath(import.meta.resolve('typescript/bin/tsc'));
@@ -57,7 +57,7 @@ async function run() {
         const reportPath = join(dir, 'tests.json');
         const exitCode = await node([vitest, 'run', '--maxWorkers=3', '--reporter=default',
           '--reporter=./scripts/verification-reporter.mjs', ...(plan.files ?? [])],
-        { BRAINSTORMIC_TEST_REPORT: reportPath });
+        { STORMIC_TEST_REPORT: reportPath });
         const summary = readJSON(reportPath);
         const missing = plan.files?.filter(file => !summary?.files.some(f => f.file === file));
         if (!exitCode && (!summary || missing?.length)) throw Error('Missing Vitest results: ' + (missing ?? []).join(', '));
@@ -66,7 +66,7 @@ async function run() {
       if (!browsers.includes(name)) throw Error('Unknown stage');
       const script = browserScript(name);
       if (!existsSync(script)) throw Error('Local E2E script required: ' + script);
-      return { exitCode: await node([script], {BRAINSTORMIC_VERIFY_ID: id}) };
+      return { exitCode: await node([script], {STORMIC_VERIFY_ID: id}) };
     },
   });
   for (const s of result.steps) console.log(s.name, s.exitCode === 0 ? 'PASS' : 'FAIL', s.durationMs + 'ms');

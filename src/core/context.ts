@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from './brand.js';
 import { afterSeq, type TimelineView } from './timeline.js';
 import { canAutoRecall, canRecall, recallData, trackCoverage } from './context-coverage.js';
 import { GOAL_PROPOSAL_RULE } from './goal-ops.js';
@@ -760,7 +761,7 @@ function buildSystemSections(input: AssemblePromptInput, decision?: StaticDelive
         : '当前执行权限：只读安全模式 (READ-ONLY) — 允许读取文件与只读 Git 查询，禁止修改文件或执行写命令';
 
   const headerLines: string[] = [
-    `[Brainstormic 多模型讨论室]`,
+    `[${PRODUCT_NAME} 多模型讨论室]`,
     `你的身份：${agent.name}（主柄：${agent.aliases[0] ?? `@${agent.id}`}）`,
     ...(!skipStatic ? [`你的角色定位：${agent.role}`] : []),
     permLine,

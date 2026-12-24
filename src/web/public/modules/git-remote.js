@@ -11,7 +11,7 @@ const enabled = (s) =>
 
 export function localView(s) {
   if (s?.availability !== 'ready') return s;
-  const files = s.files.filter((f) => !(f.kind === 'untracked' && f.path.startsWith('.brainstormic/')));
+  const files = s.files.filter((f) => !(f.kind === 'untracked' && /^\.(?:brain)?stormic\//i.test(f.path)));
   const review = state.git.remote?.key === key(s) ? state.git.remote.review : null;
   return {
     ...s,

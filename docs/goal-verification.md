@@ -34,7 +34,7 @@
 白名单验证命令可以在标准输出独占一行打印以下内容。每条 JSON 最多 32 KiB，读取最后一条有效记录，最多 16 项指标、32 项检查和 8 个附件。
 
 ```text
-BRAINSTORMIC_EVIDENCE_JSON:{"metrics":[{"name":"latency","value":72,"unit":"ms"}],"checks":[{"name":"弹窗可见","ok":true}],"artifacts":[{"kind":"screenshot","path":"reports/dialog.png"}]}
+STORMIC_EVIDENCE_JSON:{"metrics":[{"name":"latency","value":72,"unit":"ms"}],"checks":[{"name":"弹窗可见","ok":true}],"artifacts":[{"kind":"screenshot","path":"reports/dialog.png"}]}
 ```
 
 任一检查明确失败会阻止通过，原始命令退出码仍会保留。只有可信的成功验证才会在实验尚无本地分数时按同名指标自动计分。外部最佳成绩单独维护。

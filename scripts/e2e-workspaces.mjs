@@ -19,7 +19,7 @@ await withFixture('workspaces', async ({ shotsDir, root: tmpRoot, waitForSignal,
     gitSync(['init', '-b', branch], dir);
     gitSync(['config', 'user.name', 'E2E User'], dir);
     gitSync(['config', 'user.email', 'e2e@example.com'], dir);
-    writeFileSync(join(dir, '.gitignore'), '.brainstormic/\nbrainstormic.config*.json\n', 'utf-8');
+    writeFileSync(join(dir, '.gitignore'), '.stormic/\nstormic.config*.json\n', 'utf-8');
     for (const [rel, content] of Object.entries(files)) {
       writeFileSync(join(dir, rel), content, 'utf-8');
     }
@@ -140,7 +140,7 @@ await withFixture('workspaces', async ({ shotsDir, root: tmpRoot, waitForSignal,
 
     // Attached workspace defaults to read-only and has NO config/agent leak on disk
     await page.locator('#perm-trigger-label').getByText('只读').waitFor();
-    assert.equal(existsSync(join(dirB, 'brainstormic.config.json')), false);
+    assert.equal(existsSync(join(dirB, 'stormic.config.json')), false);
 
     assert.equal(await page.locator('#memory-textarea').inputValue(), '');
     assert.ok(await page.locator('#vote-option-input').isHidden());
@@ -285,7 +285,7 @@ await withFixture('workspaces', async ({ shotsDir, root: tmpRoot, waitForSignal,
     );
 
     // Confirm beta config never leaked to disk or touched alpha's sessions
-    assert.equal(existsSync(join(dirB, 'brainstormic.config.json')), false);
+    assert.equal(existsSync(join(dirB, 'stormic.config.json')), false);
 
     // 5b. Dual-tab concurrency inside alpha (legacy serial wait -> switch to shared -> concurrent execution)
     const concTab = await context.newPage();

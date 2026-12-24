@@ -1,3 +1,4 @@
+import { dataDirName } from './brand.js';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -17,6 +18,7 @@ import type { TurnAttribution, TurnWorkspaceChangeSummary } from './types.js';
 const IGNORED_DIRS = new Set([
   '.git',
   '.brainstormic',
+  '.stormic',
   'node_modules',
   'dist',
   'build',
@@ -169,7 +171,7 @@ export class CheckpointManager {
 
   constructor(cwd: string, storageRootDir?: string) {
     this.cwd = cwd;
-    this.rootDir = storageRootDir ? resolve(storageRootDir) : resolve(cwd, '.brainstormic', 'checkpoints');
+    this.rootDir = storageRootDir ? resolve(storageRootDir) : resolve(cwd, dataDirName(cwd), 'checkpoints');
     this.objectsDir = join(this.rootDir, 'objects');
     this.sessionsDir = join(this.rootDir, 'sessions');
   }
@@ -227,8 +229,8 @@ export class CheckpointManager {
         for (const child of children) {
           if (child.isSymbolicLink()) continue;
           if (child.isDirectory() && !IGNORED_DIRS.has(child.name)) dirs.push(join(dir, child.name));
-          if (!child.isFile() || child.name === 'brainstormic.config.json' ||
-              /^\.brainstormic-.*\.tmp$/.test(child.name)) continue;
+          if (!child.isFile() || /^(?:brain)?stormic\.config(?:\.[^/]+)?\.json$/i.test(child.name) ||
+              /^\.(?:brain)?stormic-.*\.tmp$/.test(child.name)) continue;
           if (++count > maxFiles) return abort('工作区文件数超过 ' + maxFiles + '，已自动跳过本轮文件快照以防阻塞服务');
           files.push(join(dir, child.name));
         }

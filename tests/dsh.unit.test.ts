@@ -25,7 +25,7 @@ it('registers DSH as a CLI and constrains tools without publishing secrets', () 
   expect(rows).toContainEqual({ id: 'tool-pwsh', disabled: true });
   expect(rows).toContainEqual({ id: 'sandbox-policy', config: { mode: 'read-only', workspaceRoot: req.cwd } });
   expect(rows.find((r: any) => r.id === 'llm-pi-ai').config.providers.brainstormic).toMatchObject({
-    api: 'openai-completions', baseURL: 'https://example.org/v1', apiKeyEnv: 'BRAINSTORMIC_DSH_KEY',
+    api: 'openai-completions', baseURL: 'https://example.org/v1', apiKeyEnv: 'STORMIC_DSH_KEY',
   });
   expect(buildDshPatch({ ...req, agent: { ...req.agent, apiBaseUrl: undefined } })).toContain('deepseek-official');
 });
