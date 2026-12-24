@@ -573,7 +573,7 @@ export class WorkspaceRuntime {
         targetGit?.invalidate('checkpoint_rollback');
       }
       this.callbacks.onRoomEvent(this, room, ev);
-      if (ev.type === 'turn_start' || ev.type === 'turn_end') {
+      if (ev.type === 'turn_start' || ev.type === 'turn_end' || ev.type === 'goal_update') {
         this.scheduleActivity();
       }
     });
@@ -941,6 +941,7 @@ export class WorkspaceRuntime {
       const wt = s.executionRootId && s.executionRootId !== 'primary' ? wtMap.get(s.executionRootId) : undefined;
       return {
         ...s,
+        ...(room ? { goalAttention: room.getGoalAttention() } : {}),
         mailUnread: mail.counts.get(s.id) ?? 0,
         hasMail: mail.participants.has(s.id),
         mailRevision: mail.revision,
@@ -1156,6 +1157,8 @@ export class WorkspaceRuntime {
       ...(decisionLedger ? { decisionLedger } : {}),
       activeTurns: room.getActiveTurns(),
       pendingTargets: room.getPendingTargets().map((a) => a.id),
+      replyParents: room.legacyReplyParents(),
+      readOnlyMemberIds: room.workflowMembers().map(a => a.id),
       roomMemberIds: room.getRoomMemberIds(),
       hasExplicitMembers: room.hasExplicitMembers(),
       nativeSessions: room.getNativeSessionSummaries(),

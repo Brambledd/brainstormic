@@ -1,3 +1,4 @@
+import { syncReplyTools } from './reply-tools.js';
 import { prepareDirectedQuote } from './composer.js';
 import { renderMessageImages } from './images.js';
 import { decorateDiscussionCard, syncDiscussion } from './discussion.js';
@@ -28,7 +29,7 @@ import {
 } from './state.js';
 import { resolveAgentDisplayName, resolveAgentHandle, resolveAgentVisual } from './visuals.js';
 import { openForkFromWorktreeDialog } from './worktrees.js';
-import { renderGoalProposalCard } from './goal.js';
+import { renderEvidence, renderGoalProposalCard, openGoalStart } from './goal.js';
 
 let hooks = {
   setComposerMode: () => {},
@@ -544,6 +545,7 @@ function buildVerifyCardElement(msg) {
       <div class="verify-meta">${escapeAttr(metaParts)}</div>
     </div>
     <div class="verify-summary">${escapeAttr(report.summary || '')}</div>
+    ${renderEvidence(report.evidence)}
     ${
       excerptText
         ? `<details class="verify-details" ${detailsOpen}>
@@ -715,6 +717,7 @@ function appendMessageCard(msg, scroll = true, retained) {
 
   if (msg.phase === 'verify:report' && msg.meta?.verification) {
     const verifyCard = buildVerifyCardElement(msg);
+    renderMessageImages(verifyCard, msg);
     el.timeline.appendChild(verifyCard);
     if (scroll) {
       scrollController.onContentAppended({ isMessage: true, senderId: 'system' });
@@ -764,9 +767,14 @@ function appendMessageCard(msg, scroll = true, retained) {
     : msg.phase === 'goal:receipt' ? '外部回执'
     : msg.phase === 'goal:experiment' ? '实验晋级'
     : msg.phase?.startsWith('goal:round-') ? `自主推进 · 第 ${msg.meta?.goalRound || ''} 轮规划`
+    : msg.phase === 'goal:pre-mortem' ? '实验前审'
     : msg.phase === 'goal:lead-repair' ? '自主推进 · 补正指令'
     : msg.phase?.startsWith('goal:task-') ? `自主任务 · ${msg.meta?.goalTaskId || ''}` : '';
-  const phaseBadge = isAsideMsg
+  const hiddenSeqs = msg.meta?.independentReanswer && Array.isArray(msg.meta.blindToSeqs)
+    ? msg.meta.blindToSeqs.filter(Number.isSafeInteger).map(seq => '#' + String(seq).padStart(3, '0')) : [];
+  const phaseBadge = hiddenSeqs.length
+    ? `<span class="msg-badge" title="未见 ${hiddenSeqs.join('、')}">独立再答 · 未见 ${hiddenSeqs[0]}${hiddenSeqs.length > 1 ? ' 等' : ''}</span>`
+    : isAsideMsg
     ? '<span class="msg-badge badge-aside">旁路协作</span>'
     : msg.phase
       ? `<span class="msg-badge">${escapeAttr(workflowLabel || msg.phase)}</span>`
@@ -858,8 +866,7 @@ function appendMessageCard(msg, scroll = true, retained) {
       ? `<div class="msg-quote-block"><span class="msg-quote-ref">↩ 引用${quoteData.senderName ? ` ${escapeAttr(quoteData.senderName)}` : ''}${quoteData.seq != null ? ` #${String(quoteData.seq).padStart(3, '0')}` : ''}${quoteData.kind === 'selection' ? ' · 用户摘录' : quoteData.kind === 'receipt' ? ' · 跨室回执' : ''}${quoteData.truncated ? ' · 已按预算截断' : ''}</span><span class="msg-quote-text">「${escapeAttr(quoteData.excerpt.slice(0, 300))}」</span></div>`
       : '';
 
-  const branchRefData = msg.meta?.branchRef;
-  const branchRefHtml =
+  const branchRefHtml = (msg.meta?.branchRefs ?? [msg.meta?.branchRef]).map(branchRefData =>
     branchRefData && branchRefData.sourceSessionId && branchRefData.snapshot
       ? (() => {
           const fromTag = `#${String(branchRefData.fromSeq).padStart(3, '0')}`;
@@ -877,7 +884,7 @@ function appendMessageCard(msg, scroll = true, retained) {
             <pre class="msg-branch-ref-snapshot">${escapeAttr(branchRefData.snapshot)}</pre>
           </details>`;
         })()
-      : '';
+      : '').join('');
 
   const proc = msg.meta?.process;
   let processHtml = '';
@@ -1233,6 +1240,7 @@ function renderWindow(start, reset = false) {
   }
   if (windowEnd < messages.length) pageButton(1);
   if (!messages.length) renderEmptyState();
+  syncReplyTools();
   syncDiscussion();
   if (state.searchOpen) applyTimelineSearch({ jump: false });
   minimap.scheduleRefresh();
@@ -1697,6 +1705,7 @@ function pickDefaultVerifier() {
 }
 
 export function renderContextRibbon() {
+  syncReplyTools();
   const bar = el.contextRibbon;
   const hide = () => {
     bar.classList.add('hidden');
@@ -1873,6 +1882,22 @@ export function renderContextRibbon() {
     }
   }
 
+  if (!primaryAction && state.executionAvailable && !state.strictBlind && state.readOnlyMemberIds?.length &&
+      !['running', 'paused'].includes(state.goal?.activeGoal?.status) && state.goal?.pendingProposal?.status !== 'pending') {
+    const checks = state.messages.slice(-12).filter(m => m.phase === 'verify:report').reverse();
+    const report = checks[0]?.meta?.verification;
+    let count = 0;
+    for (const msg of checks) {
+      const v = msg.meta?.verification;
+      if (v?.ok !== false || !v.verifierId || v.verifierId !== report.verifierId || v.stale || v.hadConcurrentWriters) break;
+      count++;
+    }
+    if (count >= 2 && state.verifiers?.some(v => v.id === report.verifierId)) {
+      hintTag = 'repeat-failure:' + checks[0].id;
+      label = '「' + report.name + '」已连续失败 ' + count + ' 次，可交给团队自主修复并验证';
+      primaryAction = { text: '自主推进', run: () => openGoalStart(report) };
+    }
+  }
   if (!primaryAction) return hide();
 
   const key = JSON.stringify([scope, round, hintTag, label]);

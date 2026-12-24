@@ -26,6 +26,17 @@ function padSeq(seq: number): string {
   return `#${String(seq).padStart(3, '0')}`;
 }
 
+export type BranchSelection = MessageBranchRef | readonly MessageBranchRef[];
+
+export function branchMetadata(ref: BranchSelection) {
+  return isMessageBranchRef(ref) ? { branchRef: ref } : { branchRefs: ref };
+}
+
+export function messageBranchRefs(meta?: { branchRef?: unknown; branchRefs?: unknown }) {
+  const refs = meta?.branchRefs ?? meta?.branchRef;
+  return (Array.isArray(refs) ? refs.slice(0, 4) : [refs]).filter(isMessageBranchRef);
+}
+
 export function isMessageBranchRef(value: unknown): value is MessageBranchRef {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
@@ -83,7 +94,8 @@ export function formatUserMessagePayload(
   text: string,
   options?: {
     readonly quote?: MessageQuote;
-    readonly branchRef?: MessageBranchRef;
+    readonly branchRef?: BranchSelection;
+    readonly branchRefs?: readonly MessageBranchRef[];
     readonly branchRefMode?: 'full' | 'compact';
   },
 ): string {
@@ -94,8 +106,7 @@ export function formatUserMessagePayload(
       `> [引用${rawQuote.kind === 'selection' ? '·用户摘录' : ''}${rawQuote.seq != null ? ` ${padSeq(rawQuote.seq)}` : ''}${rawQuote.senderName ? ` ${rawQuote.senderName}` : ''}] ${rawQuote.excerpt.trim()}`,
     );
   }
-  const branchRef = options?.branchRef;
-  if (branchRef && branchRef.snapshot.trim()) {
+  for (const branchRef of messageBranchRefs(options)) {
     parts.push(formatBranchRefBlock(branchRef, options?.branchRefMode ?? 'full'));
   }
   parts.push(text.trim());
@@ -352,7 +363,7 @@ export function buildSessionLineageTree(
     for (const ref of summary.branchRefs ?? []) {
       if (ref.targetSessionId !== summary.id) continue;
       if (!treeIds.has(ref.sourceSessionId)) continue;
-      const dedupeKey = `${ref.targetSessionId}:${ref.messageId}`;
+      const dedupeKey = JSON.stringify([ref.targetSessionId, ref.messageId, ref.sourceSessionId]);
       if (crossRefMap.has(dedupeKey)) continue;
       crossRefMap.set(dedupeKey, {
         messageId: ref.messageId,
@@ -513,6 +524,7 @@ export function buildBranchRefSnapshot(params: {
   readonly targetSessionId: string;
   readonly sourceSessionId: string;
   readonly divergence: ExactBranchDivergence;
+  readonly share?: number;
   readonly promptText: string;
   readonly contextBudgetChars: number;
 }): MessageBranchRef {
@@ -524,7 +536,7 @@ export function buildBranchRefSnapshot(params: {
   const singleMsgLimit = messageCharLimit(contextBudgetChars);
   const titleOverhead = Math.min(120, divergence.sourceTitle.length);
   const maxSnapshotChars = Math.min(
-    MAX_BRANCH_REF_SNAPSHOT_CHARS,
+    params.share ?? MAX_BRANCH_REF_SNAPSHOT_CHARS,
     singleMsgLimit - promptText.trim().length - BRANCH_REF_HEADER_RESERVE - titleOverhead,
   );
   if (maxSnapshotChars < MIN_BRANCH_REF_SNAPSHOT_CHARS) {
@@ -571,7 +583,7 @@ export function buildBranchRefSnapshot(params: {
   return {
     targetSessionId,
     sourceSessionId,
-    sourceTitle: divergence.sourceTitle,
+    sourceTitle: divergence.sourceTitle.slice(0, 120),
     lcaSessionId: divergence.lcaSessionId,
     lcaSeq: divergence.lcaSeq,
     fromSeq: firstPicked.seq,
@@ -584,4 +596,49 @@ export function buildBranchRefSnapshot(params: {
     ...(truncated || omittedCount > 0 ? { truncated: true } : {}),
     snapshot: picked.map((p) => p.block).join('\n\n'),
   };
+}
+
+export function uniqueBranchDeltas(current: SessionRecord, allSessions: readonly SessionSummary[],
+  sources: readonly { source: SessionRecord; throughSeq?: number; throughMessageId?: string }[]) {
+  const seen = new Set<string>();
+  return sources.map(item => {
+    const d = computeExactBranchDivergence({ current, allSessions, ...item });
+    const deltaMessages = d.deltaMessages.filter(m => {
+      const key = JSON.stringify([m.seq, m.id]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    return { sourceSessionId: item.source.meta.id, dedupedCount: d.totalDeltaCount - deltaMessages.length,
+      divergence: { ...d, deltaMessages, totalDeltaCount: deltaMessages.length } };
+  });
+}
+
+export function buildBranchSnapshots(targetSessionId: string, branches: ReturnType<typeof uniqueBranchDeltas>,
+  promptText: string, contextBudgetChars: number) {
+  const overhead = branches.reduce((sum, b) => sum + BRANCH_REF_HEADER_RESERVE + Math.min(120, b.divergence.sourceTitle.length), 0);
+  let remaining = Math.min(MAX_BRANCH_REF_SNAPSHOT_CHARS, messageCharLimit(contextBudgetChars) - promptText.trim().length - overhead);
+  if (remaining < MIN_BRANCH_REF_SNAPSHOT_CHARS * branches.length)
+    throw new BranchRefError(409, '上下文不足，请减少来源分支或缩短提示词。');
+  // Settle short sources first, then distribute the remainder equally among long ones.
+  const ranked = branches.map(({ sourceSessionId, divergence, dedupedCount }, index) => {
+    const params = { targetSessionId, sourceSessionId, divergence, promptText, contextBudgetChars };
+    // An ancestor selected after its descendant may consist entirely of shared messages.
+    const ref: MessageBranchRef = dedupedCount && !divergence.totalDeltaCount ? {
+      targetSessionId, sourceSessionId, sourceTitle: divergence.sourceTitle.slice(0, 120),
+      lcaSessionId: divergence.lcaSessionId, lcaSeq: divergence.lcaSeq,
+      throughSeq: divergence.throughSeq!, throughMessageId: divergence.throughMessageId!,
+      fromSeq: divergence.fromSeq!, toSeq: divergence.toSeq!, messageCount: 0, includedCount: 0,
+      snapshot: '该分支的增量与先选分支重合，已去重。',
+    } : buildBranchRefSnapshot(params);
+    return { params, index, ref, dedupedCount };
+  }).sort((a,b) => a.ref.snapshot.length - b.ref.snapshot.length);
+  const result: MessageBranchRef[] = [];
+  for (const [i, item] of ranked.entries()) {
+    const share = Math.floor(remaining / (ranked.length - i));
+    const ref = item.ref.snapshot.length <= share ? item.ref : buildBranchRefSnapshot({ ...item.params, share });
+    result[item.index] = { ...ref, dedupedCount: item.dedupedCount };
+    remaining -= ref.snapshot.length;
+  }
+  return result;
 }

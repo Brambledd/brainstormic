@@ -121,7 +121,7 @@ describe('Phase 2 · 独立 Worktree 并行代码实验与安全晋级', () => {
     const verifier: VerifierConfig = {
       id: 'check-solver',
       name: 'Solver Check',
-      command: `node -e "const fs=require('fs'); process.exit(fs.readFileSync('solver.txt','utf8').trim()==='candidate-B'?0:1)"`,
+      command: `node -e "const fs=require('fs'); console.log('BRAINSTORMIC_EVIDENCE_JSON:'+JSON.stringify({metrics:[{name:'SCORE',value:919}]})); process.exit(fs.readFileSync('solver.txt','utf8').trim()==='candidate-B'?0:1)"`,
       timeoutMs: 10_000,
     };
 
@@ -147,6 +147,11 @@ describe('Phase 2 · 独立 Worktree 并行代码实验与安全晋级', () => {
               decision: { action: 'continue', reason: '并行运行双候选隔离实验' },
             })}</team-ops>`;
           } else {
+            const experiments = room.getGoalSnapshot().activeGoal!.experiments!;
+            expect(experiments.records.find(e => e.id === 'exp-01')?.localMetric).toBeUndefined();
+            expect(experiments.records.find(e => e.id === 'exp-02')?.localMetric?.score).toBe(919);
+            expect(experiments.bestExternalExpId).toBeUndefined();
+            expect(req.prompt).toContain('SCORE=919');
             // Confirm primary repo has NOT been polluted before promotion!
             expect(readFileSync(join(repo, 'solver.txt'), 'utf-8').trim()).toBe('baseline');
             expect(existsSync(join(repo, 'only-a.txt'))).toBe(false);
@@ -271,7 +276,7 @@ describe('Phase 2 · 独立 Worktree 并行代码实验与安全晋级', () => {
     expect(readFileSync(join(repo, 'dirty.txt'), 'utf-8')).toBe('user-uncommitted\n');
   }, 30_000);
 
-  it('Web API 完整支持外部回执录入、V22 背离拦截至结案、Diff 查看与手动合并', async () => {
+  it.each([false, true])('外部评测回执、V22 背离拦截及 Diff（自动续跑 %s）', async (auto) => {
     const repo = tempGitRepo();
     let leadStep = 0;
 
@@ -295,7 +300,9 @@ describe('Phase 2 · 独立 Worktree 并行代码实验与安全晋级', () => {
                 { op: 'mark_pending_external', expId: 'exp-01' },
               ],
               tasks: [],
-              decision: { action: 'wait_human', reason: '等待官方成绩回执', question: '请提交 exp-01 并录入官方分' },
+              decision: auto
+                ? { action: 'wait_external', reason: '等待官方成绩回执', waitTimeoutMinutes: 5 }
+                : { action: 'wait_human', reason: '等待官方成绩回执', question: '请提交 exp-01 并录入官方分' },
             })}</team-ops>`;
           } else {
             // Try completing while calibrationRequired is true -> must be blocked; or verify prompt got warning
@@ -360,6 +367,15 @@ describe('Phase 2 · 独立 Worktree 并行代码实验与安全晋级', () => {
       const diffBody = await diffRes.json() as { ok: boolean; diff: string };
       expect(diffBody.diff).toContain('+v22-change');
 
+      const state = await (await fetch(base + '/api/state')).json();
+      const goal = state.goal.activeGoal;
+      expect(goal.pauseKind).toBe(auto ? 'wait_external' : 'wait_human');
+      if (auto) expect(goal.externalWait).toMatchObject({ expId: 'exp-01', autoResume: true });
+      const receipt = (goalId: string) => fetch(base + '/api/goal/receipt', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoResume: true, goalId, expId: 'exp-01', receiptId: 'official-v22', score: 906.7418 }),
+      });
+      expect((await receipt('old-goal')).status).toBe(409);
       // Submit V22 divergent external receipt AND resume
       const receiptRes = await fetch(`${base}/api/goal/receipt`, {
         method: 'POST',
@@ -369,10 +385,17 @@ describe('Phase 2 · 独立 Worktree 并行代码实验与安全晋级', () => {
           score: 906.7418,
           note: '官方分下降',
           receiptId: 'official-v22',
-          resume: true,
+          ...(auto ? { goalId: goal.id, autoResume: true } : { resume: true }),
+          evidence: { checks: [{ name: 'official', ok: true }] },
         }),
       });
-      expect(receiptRes.status).toBe(202);
+      expect(receiptRes.status).toBe(auto ? 200 : 202);
+      if (auto) {
+        expect(await receiptRes.json()).toMatchObject({ autoResumed: true });
+        expect(await (await receipt(goal.id)).json()).toMatchObject({
+          autoResumed: false, autoResumeSkippedReason: 'duplicate',
+        });
+      }
 
       // Wait for goal to finish aborting after receiving calibration warning
       let finalGoal: { status?: string; experiments?: { calibrationRequired?: boolean; records?: { divergenceDetected?: boolean }[] } } | undefined;

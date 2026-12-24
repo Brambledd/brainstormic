@@ -1,3 +1,5 @@
+import { searchSessions, bindSessionSearch } from './session-search.js';
+import { openGoalStart } from './goal.js';
 import { refreshMemories } from './memory.js';
 import { minimap } from './minimap.js';
 import { bindFilePreview, takeFileOrigin } from './file-preview.js';
@@ -112,10 +114,13 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
   }
   item.className = `session-item ${isActive ? 'active' : ''}`;
 
-  const activity =
+  const attention = s.goalAttention;
+  const live = s.activity === 'running' || s.activity === 'waiting';
+  const label = live && attention?.status !== 'running' ? '' : attentionLabel(attention);
+  const activity = label || (
     s.activity === 'waiting' && s.waitingInfo?.blockerAgentName
       ? `等待 ${s.waitingInfo.blockerAgentName}`
-      : activityLabels[s.activity];
+      : activityLabels[s.activity]);
   const dotIds = s.participants?.length ? s.participants : (s.memberIds || []);
   const dotsHtml = dotIds
     .map((pid) => `<span class="session-dot" style="background:${getNodeColor(pid)}"></span>`)
@@ -180,7 +185,7 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
       <div class="session-item-actions">${actionsHtml}</div>
     </div>
     <div class="session-item-meta">
-      ${activity ? `<span class="session-activity ${s.activity}">${activity}</span>` : `<span class="session-dots">${dotsHtml}</span>`}
+      ${activity ? `<span class="session-activity ${label ? (needsDecision(attention) ? 'goal-action' : attention.status === 'running' ? 'running' : '') : escapeAttr(s.activity)}" title="${escapeAttr(attention?.reason || '')}">${escapeAttr(activity)}</span>` : `<span class="session-dots">${dotsHtml}</span>`}
       ${s.executionRootId && s.executionRootId !== 'primary' ? `<span class="session-wt-badge${s.worktreeAvailable === false ? ' removed' : ''}" title="${escapeAttr(s.worktreeBranch || s.executionRootId)}">${escapeAttr((s.worktreeBranch || s.executionRootId).replace(/^brainstormic\//, ''))}${s.worktreeAvailable === false ? '·已移除' : ''}</span>` : ''}
       <span>${s.forkedFrom ? `⑂ #${String(s.forkedFrom.seq).padStart(3, '0')} · ` : ''}${s.messageCount || 0}条 · ${formatCompactSessionTime(s.updatedAt)}</span>
     </div>
@@ -247,9 +252,54 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
   return item;
 }
 
+let attentionWorkspace;
+let deadlineTimer;
+function attentionLabel(a) {
+  if (a?.status === 'wait_external') return a.timeoutAt <= Date.now() ? '评测超时' : '等待评测';
+  if (a?.status === 'wait_human') return '等你决定';
+  if (a?.status === 'running') return '执行中';
+  if (a?.status === 'paused') return '已暂停';
+  return '';
+}
+
+function needsDecision(a) {
+  return a?.status === 'wait_human' || (a?.status === 'wait_external' && a.timeoutAt <= Date.now());
+}
+
+function renderAttentionFilter() {
+  const button = document.getElementById('goal-attention');
+  const sessions = state.sessions || [];
+  const pending = sessions.filter(s => needsDecision(s.goalAttention));
+  clearTimeout(deadlineTimer);
+  const now = Date.now();
+  const deadline = sessions.reduce((next, s) => {
+    const at = s.goalAttention?.timeoutAt;
+    return at > now ? Math.min(at, next) : next;
+  }, Infinity);
+  if (Number.isFinite(deadline)) deadlineTimer = setTimeout(renderSessionList, Math.min(2147483647, deadline - now + 1));
+  if (!pending.length || attentionWorkspace !== (state.workspaceId || 'current') || state.sessionFilter) attentionWorkspace = undefined;
+  const active = attentionWorkspace !== undefined;
+  button.classList.toggle('hidden', !pending.length);
+  button.setAttribute('aria-pressed', String(active));
+  button.textContent = active ? '显示全部讨论室' : pending.length + ' 个讨论室需要处理';
+  button.onclick = () => {
+    attentionWorkspace = active ? undefined : (state.workspaceId || 'current');
+    if (!active && state.sessionFilter) {
+      state.sessionFilter = '';
+      document.getElementById('session-search').value = '';
+    }
+    renderSessionList();
+  };
+  if (!active) return false;
+  el.sessionList.replaceChildren(...pending.map(s => buildSessionCard(s, { isActive: s.id === state.sessionId })));
+  return true;
+}
+
 export function renderSessionList() {
   el.btnWorkspaces.classList.toggle('hidden', !state.workspacesEnabled);
   renderTopbarEnvPills();
+  if (renderAttentionFilter()) return;
+  if (searchSessions(buildSessionCard, closeMobileSessions)) return;
 
   if (state.workspacesEnabled && Array.isArray(state.workspaces) && state.workspaces.length > 0) {
     renderWorkspaceGroupedList({ renderSessionCard: buildSessionCard });
@@ -716,6 +766,15 @@ export function renderVerifiers() {
       }
     });
     el.inspVerifiers.appendChild(row);
+  }
+  if (!busy && state.executionAvailable && state.readOnlyMemberIds?.length &&
+      !['paused', 'running'].includes(state.goal?.activeGoal?.status)) {
+    const start = document.createElement('button');
+    start.type = 'button';
+    start.className = 'mini-link';
+    start.textContent = '配置自主推进';
+    start.onclick = () => openGoalStart();
+    el.inspVerifiers.append(start);
   }
 }
 
@@ -1237,10 +1296,7 @@ export function bindInspectorEvents() {
     }
   });
 
-  el.sessionSearch.addEventListener('input', () => {
-    state.sessionFilter = el.sessionSearch.value;
-    renderSessionList();
-  });
+  bindSessionSearch(renderSessionList);
 
   el.btnCopySessionId?.addEventListener('click', () => {
     if (!state.sessionId) return;

@@ -67,7 +67,22 @@ export interface VerifierConfig {
   readonly autoInRoundtable?: boolean;
 }
 
+export interface VerificationMetricItem { readonly name: string; readonly value: number; readonly unit?: string }
+export interface VerificationCheckItem { readonly name: string; readonly ok: boolean; readonly detail?: string }
+export interface VerificationArtifactRef {
+  readonly kind: 'screenshot' | 'log' | 'report' | 'file';
+  readonly path: string;
+  readonly label?: string;
+  readonly imageId?: string;
+}
+export interface VerificationEvidence {
+  readonly metrics?: readonly VerificationMetricItem[];
+  readonly checks?: readonly VerificationCheckItem[];
+  readonly artifacts?: readonly VerificationArtifactRef[];
+}
+
 export interface VerificationReport {
+  readonly evidence?: VerificationEvidence;
   readonly id: string;
   readonly verifierId: string;
   readonly name: string;
@@ -130,6 +145,7 @@ export interface MessageQuote {
 }
 
 export interface MessageBranchRef {
+  readonly dedupedCount?: number;
   readonly targetSessionId: string;
   readonly sourceSessionId: string;
   readonly sourceTitle: string;
@@ -187,7 +203,7 @@ export interface Message {
   readonly images?: readonly MessageImage[];
   readonly attachments?: readonly MessageAttachment[];
   readonly phase?: string;
-  readonly meta?: Record<string, unknown>;
+  readonly meta?: Record<string, unknown> & { branchRef?: MessageBranchRef; branchRefs?: readonly MessageBranchRef[] };
 }
 
 export interface TokenUsage {
@@ -793,7 +809,18 @@ export interface SessionMeta {
   disableProjectMemory?: boolean;
 }
 
+export interface SessionGoalAttention {
+  readonly goalId: string;
+  readonly title: string;
+  readonly status: 'running' | 'wait_human' | 'wait_external' | 'paused' | 'completed' | 'failed';
+  readonly reason?: string;
+  readonly expId?: string;
+  readonly timeoutAt?: number;
+  readonly updatedAt: number;
+}
+
 export interface SessionSummary extends SessionMeta {
+  readonly goalAttention?: SessionGoalAttention;
   readonly displayTitle: string;
   readonly preview: string;
   readonly messageCount: number;
@@ -851,4 +878,26 @@ export interface SessionRecord {
   readonly decisionLedger?: DecisionLedger;
   readonly compaction?: SessionCompaction;
   readonly goal?: import('./goal-types.js').SessionGoalSnapshot;
+}
+
+export interface ReplyDivergencePosition {
+  readonly agentId: string;
+  readonly agentName: string;
+  readonly seq: number;
+  readonly stance: string;
+  readonly tradeoff?: string;
+}
+export interface ReplyDivergenceItem {
+  readonly topic: string;
+  readonly positions: readonly ReplyDivergencePosition[];
+}
+export interface ReplyComparison {
+  readonly key: string;
+  readonly replyToSeq: number;
+  readonly messageSeqs: readonly number[];
+  readonly consensus: readonly string[];
+  readonly divergences: readonly ReplyDivergenceItem[];
+  readonly fallbackMarkdown?: string;
+  readonly analystAgentId: string;
+  readonly createdAt: number;
 }

@@ -1,3 +1,4 @@
+import { sanitizeEvidence } from '../core/verification-evidence.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -7,12 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { sanitizeAgentForClient } from '../core/config.js';
 import {
   normalizeBranchRefInput,
-  previewBranchRef,
+  previewBranchRef, normalizeBranchRefs, resolveBranchGroup,
   resolveBranchRef,
   resolveQuote,
 } from './message-reference.js';
 import { MemoryError, changeMemory, evidence, readEvidence, readMemories, withMemoryLock, type MemoryInput } from '../core/memory-store.js';
 import { getProjectMemoryPath, loadProjectMemory, saveProjectMemory } from '../core/memory.js';
+import { formatUserMessagePayload } from '../core/lineage.js';
 import { TaskNotAcceptedError } from '../core/room.js';
 import { ImageInputError, parseImages, readImage } from '../core/images.js';
 import { AttachmentInputError, MAX_TOTAL_ATTACHMENT_BYTES, parseAttachments, readAttachment } from '../core/attachments.js';
@@ -704,6 +706,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const isSafePost =
           pathname === '/api/stop' ||
           gitRead ||
+          pathname === '/api/sessions/lineage/preview' ||
           pathname === '/api/files/preview' ||
           pathname === '/api/files/reveal' ||
           pathname === '/api/agents/test' ||
@@ -952,7 +955,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const q = parsedUrl.searchParams.get('q')?.toLowerCase().trim();
         const offset = Math.max(0, Number(parsedUrl.searchParams.get('offset')) || 0);
         const entries = store.list(root).filter(e => e.status !== 'rejected' &&
-          (!q || [e.id,e.content,e.reason,...e.topics,...e.files].join(' ').toLowerCase().includes(q)));
+          (!q || [e.id,e.content,e.reason,e.invalidationCondition,...e.topics,...e.files].join(' ').toLowerCase().includes(q)));
         entries.sort((a,b) => Number(b.status === 'candidate') - Number(a.status === 'candidate') ||
           b.updatedAt - a.updatedAt);
         sendJson(res, 200, { entries: entries.slice(offset, offset + 30).map(e => ({
@@ -1052,7 +1055,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       const imageRoute = /^\/api\/images\/([a-f0-9-]+)\/([0-3])$/.exec(pathname);
       if (method === 'GET' && imageRoute) {
         checkRoom();
-        const message = room.getMessages().find(m => m.id === imageRoute[1] && m.role === 'user');
+        const message = room.getMessages().find(m => m.id === imageRoute[1] && (m.role === 'user' || m.phase === 'verify:report'));
         const image = message?.images?.[Number(imageRoute[2])];
         if (!image) throw new RequestError(404, '图片不存在。');
         let bytes;
@@ -1142,9 +1145,11 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           return;
         }
         const branchRefInput = normalizeBranchRefInput(body.branchRef);
+        const group = body.branchRefs === undefined ? undefined : normalizeBranchRefs(body.branchRefs);
+        if (group && branchRefInput) throw new RequestError(400, '请仅指定一种分支引用。');
         const key = id ? JSON.stringify([runtime.id, room.sessionId, id]) : '';
         const digest = key
-          ? createHash('sha256').update(JSON.stringify([text, requestedMode, priority, body.quote, branchRefInput, expectedAgentId, expectedTurnId,
+          ? createHash('sha256').update(JSON.stringify([text, requestedMode, priority, body.quote, group ?? branchRefInput, expectedAgentId, expectedTurnId,
               images?.map(image => image.hash), attachments?.map(a => a.hash)])).digest('hex')
           : '';
         const previous = admissions.get(key);
@@ -1155,12 +1160,15 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         }
         const quote = resolveQuote(room, body.quote, text, runtime.messenger,
           (workspaceId, sessionId) => hub.resolveQuoteRoom(capturedScope, workspaceId, sessionId));
-        const branchRef = resolveBranchRef(room, branchRefInput, text, {
+        const refPrompt = formatUserMessagePayload(text, { quote });
+        const groupRefs = group && resolveBranchGroup(room, group, sid => runtime.loadCommittedSessionRecord(sid),
+          runtime.listSessionSummariesForLineage(), refPrompt).refs;
+        const branchRef = resolveBranchRef(room, branchRefInput, refPrompt, {
           loadSourceRecord: (sid) => runtime.loadCommittedSessionRecord(sid),
           listSummaries: () => runtime.listSessionSummariesForLineage(),
         });
         const { completion, ...routes } = room.acceptUserMessage(text, {
-          mode: requestedMode, priority, quote, branchRef, images, attachments,
+          mode: requestedMode, priority, quote, branchRef: groupRefs ?? branchRef, images, attachments,
           expectedAgentId: expectedAgentId as string | undefined,
           expectedTurnId: expectedTurnId as string | undefined,
         });
@@ -1168,7 +1176,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           ok: true,
           mode: requestedMode,
           ...(quote?.truncated && { quoteTruncated: true }),
-          ...(branchRef?.truncated && { branchRefTruncated: true }),
+          ...((branchRef?.truncated || groupRefs?.some(ref => ref.truncated)) && { branchRefTruncated: true }),
           steered: requestedMode === 'steer',
           ...routes,
           clientRequestId: id,
@@ -1254,6 +1262,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           ...(typeof body.goal === 'string' && body.goal.trim() ? { goal: body.goal.trim() } : {}),
           ...(typeof body.leadId === 'string' && body.leadId.trim() ? { leadId: body.leadId.trim() } : {}),
           ...(Array.isArray(body.memberIds) ? { memberIds: body.memberIds.map(String) } : {}),
+          preMortem: body.preMortem === true,
           ...(typeof body.allowWrite === 'boolean' ? { allowWrite: body.allowWrite } : {}),
           ...(typeof body.verifierId === 'string' ? { verifierId: body.verifierId.trim() || undefined } : {}),
           ...(typeof body.maxTurns === 'number' ? { maxTurns: body.maxTurns } : {}),
@@ -1275,6 +1284,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       if (method === 'POST' && pathname === '/api/goal/start') {
         const body = await readBody(true);
         const goalText = typeof body.goal === 'string' ? body.goal.trim() : '';
+        if (body.sessionId !== undefined && body.sessionId !== room.sessionId) throw new RequestError(409, '讨论室已切换');
+        if (['paused', 'running'].includes(room.getGoalSnapshot().activeGoal?.status ?? ''))
+          throw new RequestError(409, '请先结束当前目标。');
         if (!goalText) {
           sendJson(res, 400, { error: '请填写自主推进目标' });
           return;
@@ -1286,6 +1298,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
             goal: goalText,
             leadId: typeof body.leadId === 'string' ? body.leadId.trim() : '',
             memberIds: Array.isArray(body.memberIds) ? body.memberIds.map(String) : undefined,
+            preMortem: body.preMortem === true,
             allowWrite: body.allowWrite === true,
             verifierId: typeof body.verifierId === 'string' && body.verifierId.trim() ? body.verifierId.trim() : undefined,
             maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
@@ -1302,28 +1315,45 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
 
       if (method === 'POST' && pathname === '/api/goal/receipt') {
-        const body = await readBody(false);
+        const body = await readBody(true);
         const expId = typeof body.expId === 'string' ? body.expId.trim() : '';
-        const score = typeof body.score === 'number' ? body.score : Number(body.score);
-        if (!expId || !Number.isFinite(score)) {
-          sendJson(res, 400, { error: '请指定有效的实验 ID 与数值分数' });
-          return;
+        const score = typeof body.score === 'string' && body.score.trim() ? Number(body.score) : body.score;
+        const auto = body.autoResume === true;
+        const manual = body.resume === true;
+        if (!expId || typeof score !== 'number' || !Number.isFinite(score) || (auto && manual)) {
+          throw new RequestError(400, '请指定有效的实验 ID、分数和唯一续跑方式。');
         }
-        const outcome = room.recordGoalExternalReceipt({
-          expId,
-          score,
+        if ((auto || body.goalId !== undefined) && (typeof body.goalId !== 'string' || !body.goalId.trim())) {
+          throw new RequestError(400, '自动续跑须提供目标 ID。');
+        }
+        if (body.sessionId !== undefined && body.sessionId !== room.sessionId) throw new RequestError(409, '讨论室已切换。');
+        const root = runtime.getRoomExecutionRootState(room, true);
+        const input = {
+          expId, score, goalId: typeof body.goalId === 'string' ? body.goalId : undefined,
           label: typeof body.label === 'string' ? body.label : undefined,
           note: typeof body.note === 'string' ? body.note : undefined,
           receiptId: typeof body.receiptId === 'string' ? body.receiptId : undefined,
-        });
-        if (body.resume === true && room.getGoalSnapshot().activeGoal?.status === 'paused') {
-          requireIdleRoom();
+          evidence: sanitizeEvidence(body.evidence, root.cwd),
+        };
+        const busy = room.isBusy || root.git.isWriteBusy || root.coordinator.isExclusiveBusy();
+        const outcome = room.recordGoalExternalReceipt(input, { auto, busy });
+        if (auto) {
+          const reason = outcome.autoResumeSkippedReason;
+          if (!reason) {
+            runtime.track(room, room.resumeGoal(), err => room.emitExternalNotice(String(err), 'error'));
+          }
+          sendJson(res, 200, { ok: true, outcome, autoResumed: !reason, autoResumeSkippedReason: reason, goal: room.getGoalSnapshot() });
+          return;
+        }
+        if (manual && !outcome.duplicate && room.getGoalSnapshot().activeGoal?.status === 'paused' && !busy) {
           const addTurns = typeof body.addTurns === 'number' ? body.addTurns : undefined;
           const addMinutes = typeof body.addMinutes === 'number' ? body.addMinutes : undefined;
           startProtocol(res, () => room.resumeGoal({ addTurns, addMinutes }));
           return;
         }
-        sendJson(res, 200, { ok: true, outcome, goal: room.getGoalSnapshot() });
+        sendJson(res, 200, { ok: true, outcome, autoResumed: false,
+          autoResumeSkippedReason: outcome.duplicate ? 'duplicate' : manual && busy ? 'room_busy' : undefined,
+          goal: room.getGoalSnapshot() });
         return;
       }
 
@@ -1533,6 +1563,30 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         const turnId = typeof body.turnId === 'string' && body.turnId.trim() ? body.turnId.trim() : undefined;
         const aborted = runtime.stop(room, agentId || turnId ? { agentId, turnId } : undefined);
         sendJson(res, 200, { aborted, ...(agentId ? { agentId } : {}), ...(turnId ? { turnId } : {}) });
+        return;
+      }
+
+      if (method === 'POST' && (pathname === '/api/reanswer' || pathname === '/api/compare-replies')) {
+        const body = await readBody(true);
+        requireIdleRoom();
+        if (body.sessionId !== undefined && body.sessionId !== room.sessionId) throw new RequestError(409, '会话已切换。');
+        const seq = body.replyToSeq;
+        if (typeof seq !== 'number' || !Number.isSafeInteger(seq)) throw new RequestError(400, '请选择原提问。');
+        if (pathname === '/api/reanswer') {
+          const id = body.agentId;
+          if (typeof id !== 'string') throw new RequestError(400, '请选择再答成员。');
+          startProtocol(res, () => room.reanswer(seq, id));
+        } else {
+          const ids = body.messageSeqs;
+          if (!Array.isArray(ids) || ids.length > 6 || !ids.every(Number.isSafeInteger)) throw new RequestError(400, '请选择有效回答。');
+          const pendingComparison = room.compareReplies(seq, ids,
+            typeof body.analystAgentId === 'string' ? body.analystAgentId : undefined, body.forceRefresh === true);
+          // Only an actual adapter call owns a wave. Release busy views and queued mail on settlement.
+          if (room.isBusy) runtime.track(room, pendingComparison, () => { /* Errors go to the HTTP caller. */ });
+          const comparison = await pendingComparison;
+          checkRoom();
+          sendJson(res, 200, { ok: true, comparison });
+        }
         return;
       }
 
@@ -1879,9 +1933,55 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/sessions/search') {
+        if (room.strictBlind) throw new RequestError(409, '严格盲发期间暂停全文搜索。');
+        const cancel = new AbortController();
+        const stop = () => cancel.abort();
+        res.once('close', stop);
+        try {
+          const result = await runtime.store.searchWorkspace(parsedUrl.searchParams.get('q') ?? '', {
+            root: room.getExecutionRootId(), signal: cancel.signal,
+            visible: id => !runtime.deleting.has(id) && !runtime.rooms.get(id)?.strictBlind,
+          });
+          checkRoom();
+          if (room.strictBlind) throw new RequestError(409, '严格盲发期间暂停全文搜索。');
+          sendJson(res, 200, result);
+        } catch (err) {
+          if (!cancel.signal.aborted) throw err;
+        } finally { res.off('close', stop); }
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/sessions/lineage') {
         const lineage = runtime.getLineageTree(room);
-        sendJson(res, 200, { ok: true, lineage });
+        const deadEnds = new Set<string>();
+        if (!room.strictBlind) {
+          try {
+            for (const entry of readMemories(runtime.cwd).list(room.getExecutionRootId())) {
+              const id = entry.deadEndRef?.branchSessionId;
+              if (entry.status === 'active' && entry.type === 'dead_end' && id) deadEnds.add(id);
+            }
+          } catch { /* Memory availability must not block navigation. */ }
+        }
+        sendJson(res, 200, { ok: true, lineage: { ...lineage,
+          nodes: lineage.nodes.map(n => deadEnds.has(n.id) ? { ...n, deadEnd: true } : n) } });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/sessions/lineage/preview') {
+        const body = await readBody(false);
+        const inputs = normalizeBranchRefs(body.sourceSessionIds, true);
+        if (body.anchors !== undefined) {
+          for (const anchor of normalizeBranchRefs(body.anchors)) {
+            const i = inputs.findIndex(x => x.sessionId === anchor.sessionId);
+            if (i < 0) throw new RequestError(400, '分支锚点与所选来源不符。');
+            inputs[i] = anchor;
+          }
+        }
+        const result = resolveBranchGroup(room, inputs, sid => runtime.loadCommittedSessionRecord(sid),
+          runtime.listSessionSummariesForLineage());
+        sendJson(res, 200, { ok: true, ...result, previews: result.previews.map(p =>
+          ({ ...p, sourceRunning: runtime.isSessionRunning(p.sourceSessionId) })) });
         return;
       }
 

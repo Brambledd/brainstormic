@@ -3,7 +3,17 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { dirname, join } from 'node:path';
 import type { Message } from './types.js';
 
-export type MemoryType = 'decision' | 'lesson' | 'constraint';
+export type MemoryType = 'decision' | 'lesson' | 'constraint' | 'dead_end';
+export interface DeadEndRef {
+  sessionId?: string;
+  goalId?: string;
+  expId?: string;
+  branchSessionId?: string;
+}
+interface DeadEndFields {
+  invalidationCondition?: string;
+  deadEndRef?: DeadEndRef;
+}
 export interface Evidence {
   sessionId: string;
   messageId: string;
@@ -12,7 +22,7 @@ export interface Evidence {
   offset?: number;
   length?: number;
 }
-export interface Entry {
+export interface Entry extends DeadEndFields {
   id: string;
   root: string;
   revision: number;
@@ -28,7 +38,7 @@ export interface Entry {
   replacedBy?: string;
   updatedAt: number;
 }
-export interface MemoryInput {
+export interface MemoryInput extends DeadEndFields {
   action: 'create' | 'propose' | 'confirm' | 'reject' | 'edit' | 'retire' | 'replace';
   requestId: string;
   id?: string;
@@ -95,6 +105,20 @@ function clean(value: unknown, limit: number) {
     throw new MemoryError('疑似包含密钥或凭据，请脱敏后再保存');
   }
   return value.trim();
+}
+
+function cleanRef(value: unknown): DeadEndRef | undefined {
+  if (value === undefined) return;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new MemoryError('死胡同来源无效');
+  const ref: DeadEndRef = {};
+  for (const field of ['sessionId','goalId','expId','branchSessionId'] as const) {
+    const id = (value as Record<string, unknown>)[field];
+    if (id === undefined) continue;
+    const normalized = clean(id, 160);
+    if (!normalized || /[\/]/.test(normalized)) throw new MemoryError('死胡同来源编号无效');
+    ref[field] = normalized;
+  }
+  return ref;
 }
 
 function tags(values: unknown) {
@@ -165,7 +189,7 @@ export class MemoryState {
       const old = this.entries.get(next.id);
       if (next.revision !== (old?.revision ?? 0) + 1 || (old && old.root !== next.root) ||
           !['candidate','active','retired','rejected','superseded'].includes(next.status) ||
-          !['decision','lesson','constraint'].includes(next.type) ||
+          !['decision','lesson','constraint','dead_end'].includes(next.type) ||
           typeof next.content !== 'string' || !next.content || next.content.length > 1200 ||
           !Array.isArray(next.files) || !Array.isArray(next.topics) ||
           (next.pinned && (next.type !== 'constraint' || next.status !== 'active')) ||
@@ -190,7 +214,7 @@ export class MemoryState {
   }
 
   private keys(e: Entry) {
-    return terms([e.content, ...e.topics, ...e.files].join(' '));
+    return terms([e.content, e.reason, e.invalidationCondition, ...e.topics, ...e.files].join(' '));
   }
 
   list(root: string) {
@@ -279,7 +303,7 @@ export function changeMemory(cwd: string, root: string, input: MemoryInput, sour
       const base = replace ? undefined : old;
       const type = input.type ?? old?.type ?? 'decision';
       const content = clean(input.content ?? base?.content, 1200);
-      if (!content || !['constraint','decision','lesson'].includes(type)) throw new MemoryError('记忆类型或正文无效');
+      if (!content || !['constraint','decision','lesson','dead_end'].includes(type)) throw new MemoryError('记忆类型或正文无效');
       const status = action === 'propose' ? 'candidate' : 'active';
       const pinned = status === 'active' && type === 'constraint' && (input.pinned ?? base?.pinned) === true;
       let total = pinned ? memoryLine(type, content).length + 1 : 0;
@@ -294,6 +318,10 @@ export function changeMemory(cwd: string, root: string, input: MemoryInput, sour
       if (total > 1500) throw new MemoryError('常驻约束合计不能超过 1500 字符，请先取消其他常驻项');
       const next: Entry = {
         id: base?.id ?? randomUUID(), revision: (base?.revision ?? 0) + 1, updatedAt, type, content, root,
+        ...(type === 'dead_end' ? {
+          invalidationCondition: clean(input.invalidationCondition ?? base?.invalidationCondition ?? '', 240),
+          deadEndRef: cleanRef(input.deadEndRef ?? base?.deadEndRef),
+        } : {}),
         reason: clean(input.reason ?? base?.reason ?? '', 500),
         topics: tags(input.topics ?? base?.topics ?? []), files: tags(input.files ?? base?.files ?? []),
         source: source ?? base?.source, replaces: replace ? old!.id : base?.replaces, pinned, status,
@@ -321,7 +349,21 @@ export function changeMemory(cwd: string, root: string, input: MemoryInput, sour
   });
 }
 
-function memoryLine(type: MemoryType, content: string) {
+function memoryLine(type: MemoryType, content: string, entry?: Entry) {
+  if (type === 'dead_end') {
+    const quote = (text: string, limit: number) => {
+      const flat = text.replace(/\s+/g, ' ');
+      let out = JSON.stringify(flat);
+      if (out.length > limit) {
+        let end = limit - 4;
+        while (JSON.stringify(flat.slice(0, end)).length > limit - 1) end -= 8;
+        out = JSON.stringify(flat.slice(0, end) + '…');
+      }
+      return out;
+    };
+    return '死胡同（勿重走） ' + quote(content, 650) + ' · 失败原因 ' + quote(entry?.reason || '未记录', 450) +
+      ' · 仅当此条件成立才可重试 ' + quote(entry?.invalidationCondition || '先重新确认失败前提已变化', 240);
+  }
   return ({ decision: '决策', lesson: '经验', constraint: '约束' })[type] + ' ' + JSON.stringify(content);
 }
 
@@ -330,12 +372,12 @@ export function recallMemories(cwd: string, root: string, query: string) {
   const hits = [];
   for (const { entry, match } of readMemories(cwd).search(root, query)) {
     const { id, revision, pinned, source } = entry;
-    const line = memoryLine(entry.type, entry.content);
+    const line = memoryLine(entry.type, entry.content, entry);
     if (!pinned && line.length + 1 > remaining) continue;
     if (source && !readEvidence(cwd, source)) continue;
     if (!pinned) remaining -= line.length + 1;
     // Keep file paths and labels out of persistent turn diagnostics.
-    hits.push({ id, revision, pinned, line, match: pinned ? '常驻' : match === '关键词匹配' ? match : '主题或文件匹配' });
+    hits.push({ id, revision, pinned, line, match: entry.type === 'dead_end' ? '死胡同' : pinned ? '常驻' : match === '关键词匹配' ? match : '主题或文件匹配' });
   }
   return hits;
 }

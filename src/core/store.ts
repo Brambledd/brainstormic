@@ -1,6 +1,9 @@
+import { open, lstat, realpath, readdir } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
+import { memoryLog, readMemories } from './memory-store.js';
 import { randomUUID } from 'node:crypto';
 import { verifiedHistory } from './compaction.js';
-import { normalizeLoadedGoalSnapshot } from './goal-store.js';
+import { goalAttention, normalizeLoadedGoalSnapshot } from './goal-store.js';
 import type { SessionGoalSnapshot } from './goal-types.js';
 import {
   appendFileSync,
@@ -30,7 +33,7 @@ import type {
   TurnRecord,
   TurnStatus,
 } from './types.js';
-import { isMessageBranchRef } from './lineage.js';
+import { messageBranchRefs, isEligibleBranchDeltaMessage } from './lineage.js';
 
 const GREETING_ONLY_RE = /^(?:你好|您好|hi|hello|hey|在吗|测试|test|ping|ok|好的)[!！。.?？\s]*$/i;
 // A leading `@handle` in any script (handles are not restricted to ASCII) — not an email's `@`.
@@ -121,7 +124,7 @@ function isSafeSessionId(sessionId: string): boolean {
   return /^(?!\.\.?$)[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(sessionId) && !sessionId.includes('..');
 }
 
-const SESSION_INDEX_VERSION = 3;
+const SESSION_INDEX_VERSION = 4;
 const SESSION_INDEX_FILE = '.session-index.json';
 const TAIL_ANCHOR_BYTES = 64;
 
@@ -135,6 +138,7 @@ interface SessionIndexEntry {
   messageCount: number;
   lastMessageTimestamp?: number;
   participants: string[];
+  goalAttention?: SessionSummary['goalAttention'];
   branchRefs: SessionBranchRefSummary[];
   seenFirstUser: boolean;
   firstUserTitle: string | null;
@@ -226,7 +230,11 @@ export class SessionStore {
     } catch {
       return false;
     }
-    if (parsed.type === 'meta') {
+    if (parsed.type === 'goal_state') {
+      const goal = parsed.goal?.activeGoal;
+      // A running snapshot without a live room will be paused on reload.
+      entry.goalAttention = goalAttention(goal?.status === 'running' ? { ...goal, status: 'paused', pauseKind: 'manual' } : goal);
+    } else if (parsed.type === 'meta') {
       entry.meta = parsed.meta;
     } else if (parsed.type === 'message') {
       const m = parsed.message;
@@ -253,11 +261,10 @@ export class SessionStore {
           entry.lastPreview = previewLine.length > 56 ? `${previewLine.slice(0, 56).trimEnd()}…` : previewLine;
         }
       }
-      const rawRef = m.meta?.branchRef;
-      if (isMessageBranchRef(rawRef)) {
+      for (const rawRef of messageBranchRefs(m.meta)) {
         const ownerId = entry.meta?.id;
         if (!ownerId || rawRef.targetSessionId === ownerId) {
-          if (!entry.branchRefs.some((r) => r.messageId === m.id)) {
+          if (!entry.branchRefs.some((r) => r.messageId === m.id && r.sourceSessionId === rawRef.sourceSessionId)) {
             const promptFlat = m.content.replace(/\s+/g, ' ').trim();
             entry.branchRefs.push({
               messageId: m.id,
@@ -411,6 +418,7 @@ export class SessionStore {
       preview: entry.lastPreview ?? '尚无对话内容',
       messageCount: entry.messageCount,
       participants: [...entry.participants],
+      ...(entry.goalAttention ? { goalAttention: entry.goalAttention } : {}),
       ...(ownedBranchRefs.length > 0 ? { branchRefs: ownedBranchRefs } : {}),
     };
   }
@@ -572,6 +580,121 @@ export class SessionStore {
       ...(compaction ? { compaction } : {}),
       ...(normalizedGoal ? { goal: normalizedGoal } : {}),
     };
+  }
+
+  /** Search committed user/agent text only, without hydrating rooms or indexing tool traces. */
+  async searchWorkspace(query: string, opts: {
+    root?: string; signal?: AbortSignal; visible?: (id: string) => boolean;
+  } = {}) {
+    query = query.trim().slice(0, 160);
+    const terms = [...new Set(query.toLowerCase().split(/\s+/))];
+    const matches = (text: string) => {
+      const lower = text.toLowerCase();
+      return terms.every(word => lower.includes(word));
+    };
+    type Hit = Pick<Message, 'seq' | 'senderId' | 'senderName' | 'role' | 'timestamp'> & {
+      messageId: string; sessionId: string; sessionTitle: string; snippet: string;
+      start: number; end: number; hasLineage: boolean;
+    };
+    const sessions: { id: string; displayTitle: string; updatedAt: number; messageCount: number }[] = [];
+    const messages: Hit[] = [];
+    const memories: { id: string; content: string; type: string; updatedAt: number }[] = [];
+    const result = { query, sessions, messages, memories, truncated: false };
+    if (query.length < 2) return result;
+    const cwd = await realpath(resolve(this.dir, '..', '..'));
+    const visible = (id: string) => !opts.visible || opts.visible(id);
+    const lineage = new Set<string>();
+    const dir = join(cwd, '.brainstormic', 'sessions');
+    const files = await realpath(dir).catch(() => '') === dir ? await readdir(dir) : [];
+    for (const file of files) {
+      opts.signal?.throwIfAborted();
+      const id = file.slice(0, -6);
+      if (!file.endsWith('.jsonl') || !isSafeSessionId(id) || !visible(id)) continue;
+      const path = join(dir, file);
+      const st = await lstat(path).catch(() => undefined);
+      if (!st?.isFile() || st.nlink !== 1 || !st.size || await realpath(path).catch(() => '') !== path) continue;
+      const handle = await open(path, 'r').catch(() => undefined);
+      if (!handle) continue;
+      let meta: SessionMeta | undefined;
+      let title: string | null = null, fallback: string | null = null;
+      let updatedAt = 0, messageCount = 0;
+      const hits: Hit[] = [];
+      try {
+        const actual = await handle.stat();
+        if (actual.ino !== st.ino || actual.dev !== st.dev || !actual.isFile()) continue;
+        const stream = handle.createReadStream({ autoClose: false, end: st.size - 1 });
+        const lines = createInterface({ input: stream, crlfDelay: Infinity });
+        try {
+          for await (const line of lines) {
+            opts.signal?.throwIfAborted();
+            let row: JournalEntry;
+            try { row = JSON.parse(line); } catch { continue; }
+            if (row?.type === 'meta') { meta = row.meta; continue; }
+            if (row?.type !== 'message') continue;
+            const m = row.message;
+            if (!m || typeof m.content !== 'string' || typeof m.id !== 'string' ||
+                !Number.isSafeInteger(m.seq) || !Number.isFinite(m.timestamp)) continue;
+            messageCount++;
+            updatedAt = Math.max(updatedAt, m.timestamp);
+            if (!isEligibleBranchDeltaMessage(m)) continue;
+            if (m.role === 'user' && !title) {
+              fallback ||= deriveSessionTitle(m.content);
+              if (!isLowSignalGreeting(m.content)) title = deriveSessionTitle(m.content);
+            }
+            if (!matches(m.content)) continue;
+            const at = m.content.toLowerCase().indexOf(terms[0]!);
+            const start = Math.max(0, at - 70);
+            const end = Math.min(m.content.length, at + terms[0]!.length + 70);
+            hits.push({ sessionId: id, sessionTitle: '', messageId: m.id, seq: m.seq, timestamp: m.timestamp,
+              role: m.role, senderId: m.senderId, senderName: m.senderName, hasLineage: false,
+              snippet: m.content.slice(start, end), start, end });
+            if (hits.length > 30) {
+              hits.sort((a,b) => b.timestamp - a.timestamp || b.seq - a.seq);
+              hits.pop();
+              result.truncated = true;
+            }
+          }
+        } finally { lines.close(); stream.destroy(); }
+      } catch {
+        opts.signal?.throwIfAborted();
+        result.truncated = true;
+        continue;
+      } finally { await handle.close(); }
+      if (!meta || meta.id !== id || !visible(id)) continue;
+      if (meta.forkedFrom) { lineage.add(id); lineage.add(meta.forkedFrom.sessionId); }
+      const displayTitle = (typeof meta.title === 'string' && meta.title.trim()) || title || fallback ||
+        (typeof meta.pinnedBrief === 'string' && deriveSessionTitle(meta.pinnedBrief)) || '新讨论室';
+      if (matches(displayTitle) || matches(id)) sessions.push({ id, displayTitle, messageCount,
+        updatedAt: Math.max(updatedAt, meta.updatedAt || 0) });
+      for (const hit of hits) { hit.sessionTitle = displayTitle; messages.push(hit); }
+      messages.sort((a,b) => b.timestamp - a.timestamp || b.seq - a.seq);
+      if (messages.length > 30) { result.truncated = true; messages.length = 30; }
+    }
+    // A room can enter strict blind mode or be removed while subsequent journals are scanned.
+    for (const list of [sessions, messages]) {
+      for (let i = list.length - 1; i >= 0; i--) {
+        const item = list[i]!;
+        if (!visible('sessionId' in item ? item.sessionId : item.id)) list.splice(i, 1);
+      }
+    }
+    sessions.sort((a,b) => b.updatedAt - a.updatedAt);
+    if (sessions.length > 12) { result.truncated = true; sessions.length = 12; }
+    for (const hit of messages) hit.hasLineage = lineage.has(hit.sessionId);
+    const log = memoryLog(cwd);
+    if (await realpath(log).catch(() => '') === log && (await lstat(log)).nlink === 1) {
+      try {
+        for (const e of readMemories(cwd).list(opts.root ?? 'primary')) {
+          if (e.status === 'active' && matches([e.content, e.reason, e.invalidationCondition, ...e.topics, ...e.files].join(' '))) {
+            memories.push({ id: e.id, type: e.type, content: e.content, updatedAt: e.updatedAt });
+          }
+        }
+      } catch { result.truncated = true; }
+      memories.sort((a,b) => b.updatedAt - a.updatedAt);
+      if (memories.length > 10) { result.truncated = true; memories.length = 10; }
+    }
+    result.messages = messages.filter(m => visible(m.sessionId));
+    result.sessions = sessions.filter(s => visible(s.id));
+    return result;
   }
 
   // The Web view may briefly reuse the directory listing. Local edits are always refreshed.

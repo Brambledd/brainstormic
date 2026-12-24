@@ -1,3 +1,4 @@
+import { evidenceSummary } from './verification-evidence.js';
 import { randomUUID } from 'node:crypto';
 import { truncateHeadTail } from './context.js';
 import {
@@ -6,7 +7,7 @@ import {
   MAX_GOAL_MINUTES,
   MAX_GOAL_TURNS,
   formatGoalStateForPrompt,
-  parseTeamOps,
+  parseTeamOps, parsePreMortem,
 } from './goal-ops.js';
 import {
   ensureExperimentLedger,
@@ -131,6 +132,7 @@ export function createInitialGoalState(
     goal: input.goal.trim().slice(0, 800),
     leadId: lead.id,
     memberIds: [...memberSet],
+    ...(input.preMortem === true ? { preMortem: true } : {}),
     allowWrite,
     ...(verifierId ? { verifierId } : {}),
     status: 'running',
@@ -301,6 +303,8 @@ export class GoalController {
     goal.status = 'running';
     goal.pauseAfterBatch = false;
     goal.pauseReason = undefined;
+    goal.externalWait = undefined;
+    goal.pauseKind = undefined;
     goal.waitingQuestion = undefined;
     goal.budget.segmentStartedAt = this.now();
     this.commit();
@@ -323,6 +327,7 @@ export class GoalController {
       if (remainingMs <= 0) {
         durationTimedOut = true;
         goal.status = 'paused';
+        goal.pauseKind = 'budget_time';
         goal.pauseReason = '已达到目标时间预算上限。';
         this.host.addSystemMessage(`自主目标「${goal.title}」已达到时间预算上限，自动暂停。`, 'goal:paused', {
           goalId: goal.id,
@@ -334,6 +339,7 @@ export class GoalController {
       while (!combinedSignal.aborted) {
         if (!this.hasTurnBudget(1)) {
           goal.status = 'paused';
+          goal.pauseKind = 'budget_turns';
           goal.pauseReason = `已用完回合预算（${goal.budget.turnsUsed}/${goal.budget.maxTurns}）。`;
           this.host.addSystemMessage(
             `自主目标「${goal.title}」已达回合预算上限（${goal.budget.turnsUsed}/${goal.budget.maxTurns}），已暂停并保留当前最佳进展。`,
@@ -353,6 +359,11 @@ export class GoalController {
           break;
         }
 
+        if (goal.preMortem && !goal.preMortemDone && goal.round === 0) {
+          await this.reviewExperiment(agents, combinedSignal);
+          if (combinedSignal.aborted || goal.status !== 'running') break;
+          continue; // Recheck the remaining turn budget before planning.
+        }
         goal.round += 1;
         this.commit();
 
@@ -365,6 +376,7 @@ export class GoalController {
           recap,
         ].filter(Boolean).join('\n\n');
 
+        const notesAtDispatch = goal.supervisorNotes.slice();
         let opsResult = await this.invokeLeadAndParse(lead, agents, verifiers, leadInstruction, combinedSignal, false);
         if (combinedSignal.aborted) break;
 
@@ -378,13 +390,14 @@ export class GoalController {
 
         if (opsResult.error || !opsResult.ops) {
           goal.status = 'paused';
+          goal.pauseKind = 'lead_error';
           goal.pauseReason = `主理人未输出有效调度指令（${opsResult.error ?? '未知原因'}），已暂停等待人工处理。`;
           this.host.addSystemMessage(goal.pauseReason, 'goal:paused', { goalId: goal.id, reason: goal.pauseReason });
           break;
         }
 
         // Consume supervisor notes that were visible to the lead in this planning round
-        for (const note of goal.supervisorNotes) {
+        for (const note of notesAtDispatch) {
           if (note.consumedAtRound === undefined) note.consumedAtRound = goal.round;
         }
 
@@ -410,8 +423,36 @@ export class GoalController {
           break;
         }
 
+        if (combinedSignal.aborted) break;
+        if (ops.decision.action === 'wait_external') {
+          const { expId, reason, waitTimeoutMinutes } = ops.decision;
+          const requestedAt = this.now();
+          const exp = goal.experiments?.records.find(e => e.id === expId);
+          goal.status = 'paused';
+          if (goal.pauseAfterBatch || !exp || !['candidate', 'pending_external'].includes(exp.status)) {
+            goal.pauseKind = 'manual';
+            goal.pauseAfterBatch = false;
+            goal.pauseReason = '已暂停，请核对实验状态后继续。';
+          } else {
+            exp.status = 'pending_external';
+            exp.updatedAt = requestedAt;
+            goal.pauseKind = 'wait_external';
+            goal.pauseReason = reason;
+            goal.externalWait = {
+              expId, reason, requestedAt, autoResume: ops.decision.autoResume !== false,
+              ...(waitTimeoutMinutes ? { timeoutAt: requestedAt + waitTimeoutMinutes * 60_000 } : {}),
+            };
+          }
+          this.host.addSystemMessage(
+            goal.externalWait ? `等待外部评测 ${expId} · ${reason}` : goal.pauseReason,
+            'goal:paused', { goalId: goal.id, pauseKind: goal.pauseKind, ...goal.externalWait },
+          );
+          break;
+        }
+
         if (ops.decision.action === 'wait_human') {
           goal.status = 'paused';
+          goal.pauseKind = 'wait_human';
           goal.waitingQuestion = ops.decision.question;
           goal.pauseReason = ops.decision.reason;
           this.host.addSystemMessage(
@@ -434,6 +475,7 @@ export class GoalController {
             this.commit();
             if (goal.stagnantRounds >= MAX_STAGNANT_ROUNDS) {
               goal.status = 'paused';
+              goal.pauseKind = 'stagnant';
               goal.pauseReason = `连续 ${goal.stagnantRounds} 轮未通过结案门禁，已自动暂停。`;
               this.host.addSystemMessage(goal.pauseReason, 'goal:paused', { goalId: goal.id, reason: goal.pauseReason });
               break;
@@ -472,6 +514,7 @@ export class GoalController {
 
         if (goal.pauseAfterBatch) {
           goal.status = 'paused';
+          goal.pauseKind = 'manual';
           goal.pauseAfterBatch = false;
           goal.pauseReason = '已按你的要求在当前批次结束后暂停。';
           this.host.addSystemMessage(
@@ -484,6 +527,7 @@ export class GoalController {
 
         if (goal.stagnantRounds >= MAX_STAGNANT_ROUNDS) {
           goal.status = 'paused';
+          goal.pauseKind = 'stagnant';
           goal.pauseReason = `连续 ${goal.stagnantRounds} 轮无实质新进展，已自动触发停滞保护并暂停。`;
           this.host.addSystemMessage(goal.pauseReason, 'goal:paused', { goalId: goal.id, reason: goal.pauseReason });
           break;
@@ -493,6 +537,7 @@ export class GoalController {
       if (combinedSignal.aborted && goal.status === 'running') {
         if (durationTimedOut) {
           goal.status = 'paused';
+          goal.pauseKind = 'budget_time';
           goal.pauseReason = '已达到目标时间预算上限，自动暂停。';
           this.host.addSystemMessage(`自主目标「${goal.title}」已达到时间预算上限，自动暂停。`, 'goal:paused', {
             goalId: goal.id,
@@ -500,6 +545,7 @@ export class GoalController {
           });
         } else if (this.stopMode === 'pause') {
           goal.status = 'paused';
+          goal.pauseKind = 'manual';
           goal.pauseReason = '已由用户手动暂停。';
           this.host.addSystemMessage(`自主目标「${goal.title}」已暂停，可随时继续推进。`, 'goal:paused', {
             goalId: goal.id,
@@ -623,6 +669,39 @@ export class GoalController {
       }
     }
     return progressed;
+  }
+
+  private async reviewExperiment(agents: AgentConfig[], signal: AbortSignal) {
+    const goal = this.goal;
+    const agent = agents.find(a => a.id !== goal.leadId && goal.memberIds.includes(a.id) && this.host.supportsReadOnly(a));
+    let review = { verdict: 'warn', findings: '没有可用的只读审查成员，跳过实验前审。', question: '' };
+    if (agent) {
+      goal.budget.turnsUsed++;
+      this.commit();
+      const result = await this.host.runTurn({
+        agent, scenario: 'goal-worker', phase: 'goal:pre-mortem', forceReadOnly: true, signal,
+        taskInstruction: '独立只读前审。检查基线与对照是否公平、数据泄漏或代理指标失真、停机与推翻条件是否明确。只有必须先由用户解决的硬伤才用 block。仅输出 JSON {"verdict":"pass|warn|block","findings":["发现"],"question":"要澄清的问题"}。',
+        goalStateBlock: formatGoalStateForPrompt(goal, agents, 'worker'),
+        messageMeta: { goalId: goal.id, goalRole: 'reviewer', goalRound: 0 },
+      });
+      if (signal.aborted) return;
+      review = parsePreMortem(result.status === 'completed' ? result.message?.content || '' : result.error || '前审回合未完成');
+    }
+    goal.preMortemDone = true;
+    const content = ['实验前审 · ' + review.verdict, review.findings, review.question].filter(Boolean).join(' · ');
+    goal.supervisorNotes.push({ source: 'pre_mortem', content, createdAt: this.now() });
+    if (review.verdict === 'block' || goal.pauseAfterBatch) {
+      goal.status = 'paused';
+      goal.pauseKind = review.verdict === 'block' ? 'wait_human' : 'manual';
+      goal.pauseAfterBatch = false;
+      goal.pauseReason = review.verdict === 'block' ? '实验前审发现阻塞项' : '已按要求在前审后暂停';
+      if (goal.pauseKind === 'wait_human') goal.waitingQuestion =
+        [review.findings, review.question || '请确认如何修正实验条件。'].filter(Boolean).join(' ');
+      this.host.addSystemMessage(content, 'goal:paused', { goalId: goal.id, pauseKind: goal.pauseKind });
+    } else if (!agent) {
+      this.host.addSystemMessage(content, 'goal:pre-mortem', { goalId: goal.id });
+    }
+    this.commit();
   }
 
   private async invokeLeadAndParse(
@@ -919,7 +998,8 @@ export class GoalController {
           task.finishedAt = this.now();
           task.verificationId = report.id;
           task.verificationOk = report.ok && !report.hadConcurrentWriters && !report.stale;
-          task.resultExcerpt = truncateHeadTail(report.summary, 280);
+          const summary = [report.summary, evidenceSummary(report.evidence)].filter(Boolean).join(' · ');
+          task.resultExcerpt = truncateHeadTail(summary, 480);
           if (targetExp) {
             targetExp.verification = {
               id: report.id,
@@ -928,8 +1008,15 @@ export class GoalController {
               ok: Boolean(task.verificationOk),
               summary: report.summary,
               executedAt: report.executedAt,
+              evidence: report.evidence,
             };
             targetExp.updatedAt = this.now();
+            const ledger = goal.experiments;
+            const metric = ledger?.metricName?.trim().toLowerCase();
+            const found = report.evidence?.metrics?.filter(m => m.name.toLowerCase() === metric);
+            if (ledger && metric && task.verificationOk && !targetExp.localMetric && found?.length === 1) {
+              recordLocalMetric(ledger, targetExp.id, found[0]!.value, { label: found[0]!.name, now: this.now() });
+            }
           } else {
             goal.lastVerification = {
               id: report.id,
@@ -938,18 +1025,22 @@ export class GoalController {
               ok: Boolean(task.verificationOk),
               summary: report.summary,
               executedAt: report.executedAt,
+              evidence: report.evidence,
               ...(report.stale ? { stale: true, staleReason: report.staleReason } : {}),
             };
           }
           if (report.hadConcurrentWriters) {
             task.status = 'failed';
             task.error = '验证期间存在并发写入，结果不可采信';
+          } else if (report.stale) {
+            task.status = 'failed';
+            task.error = '验证结果已过期';
           } else if (report.ok) {
             task.status = 'completed';
             madeProgress = true;
           } else {
             task.status = 'failed';
-            task.error = truncateHeadTail(report.summary || '验证器返回非零退出码', 240);
+            task.error = truncateHeadTail(summary || '验证器返回非零退出码', 480);
           }
         } catch (err) {
           task.finishedAt = this.now();

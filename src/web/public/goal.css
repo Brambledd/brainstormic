@@ -540,3 +540,9 @@
   color: var(--text-secondary);
   border: 1px solid var(--border-dim);
 }
+
+.goal-start-dialog { width:min(580px, 94vw); max-height:88vh; padding:0; color:inherit; border:0; border-radius:12px; }
+.goal-start-dialog::backdrop { background:rgb(23 33 47 / 24%); }
+.goal-start-dialog .goal-proposal-card { margin:0; padding:20px; }
+.goal-start-dialog textarea { padding:8px; font:inherit; color:inherit; resize:vertical; }
+.goal-field[hidden] { display:none; }

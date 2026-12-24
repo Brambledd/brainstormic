@@ -116,6 +116,7 @@ export function recordExternalReceipt(
 
   exp.externalMetric = {
     score: input.score,
+    ...(input.evidence ? { evidence: input.evidence } : {}),
     ...(input.label?.trim() ? { label: input.label.trim() } : {}),
     ...(input.note?.trim() ? { note: input.note.trim() } : {}),
     ...(input.receiptId?.trim() ? { receiptId: input.receiptId.trim() } : {}),
@@ -176,4 +177,20 @@ export function recordExternalReceipt(
     divergenceDetected: false,
     message: `实验 ${exp.id} 外部回执 ${input.score} 未超过当前官方最佳 ${extReference}，保留原官方最佳。`,
   };
+}
+
+/** Only a new receipt matching the active wait may wake a room. Never grant additional budget. */
+export function evaluateExternalReceiptAutoResume(
+  goal: GoalState, input: ExternalReceiptInput, outcome: { ok: boolean; duplicate?: boolean }, now = Date.now(),
+): string | undefined {
+  if (!outcome.ok || outcome.duplicate) return 'duplicate';
+  if (input.goalId !== goal.id) return 'goal_mismatch';
+  const wait = goal.externalWait;
+  if (goal.status !== 'paused' || goal.pauseKind !== 'wait_external' || !wait) return 'not_waiting';
+  if (!wait.autoResume) return 'disabled';
+  if (!wait.expId || wait.expId !== input.expId) return 'experiment_mismatch';
+  if (wait.timeoutAt !== undefined && now >= wait.timeoutAt) return 'timeout';
+  if (goal.budget.turnsUsed >= goal.budget.maxTurns || goal.budget.elapsedMs >= goal.budget.maxDurationMs)
+    return 'budget_exhausted';
+  return undefined;
 }

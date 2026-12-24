@@ -6,6 +6,7 @@ import {
   state,
   toast,
 } from './state.js';
+import { rememberDeadEnd } from './memory.js';
 import { resolveAgentVisual } from './visuals.js';
 
 const NODE_W = 244;
@@ -31,7 +32,9 @@ let lineageData = null;
 let positions = new Map();
 let bounds = { width: 800, height: 500 };
 let selectedId = null;
-let previewCache = new Map();
+let selected = [], retry;
+const anchors = new Map();
+let previewState, mapEpoch, draft = '', loadTicket = 0;
 let previewReqSeq = 0;
 let sending = false;
 
@@ -58,16 +61,7 @@ function makeRequestId() {
  * Lightweight local tree size calculation from `state.sessions` (zero API calls)
  * to keep the topbar `分叉地图` badge synchronized.
  */
-export function updateLineageTopbarBadge() {
-  const btn = document.getElementById('btn-lineage-map');
-  const badge = document.getElementById('lineage-map-count');
-  if (!btn || !badge) return;
-  if (!state.sessionId) {
-    btn.classList.add('hidden');
-    return;
-  }
-  btn.classList.remove('hidden');
-
+export function currentLineage() {
   const sessions = state.sessions || [];
   const byId = new Map(sessions.map((s) => [s.id, s]));
   const adj = new Map();
@@ -97,7 +91,16 @@ export function updateLineageTopbarBadge() {
     }
   }
 
-  const total = Math.max(1, existingCount);
+  return { visited, total: Math.max(1, existingCount) };
+}
+
+export function updateLineageTopbarBadge() {
+  const btn = document.getElementById('btn-lineage-map');
+  const badge = document.getElementById('lineage-map-count');
+  if (!btn || !badge) return;
+  btn.classList.toggle('hidden', !state.sessionId);
+  if (!state.sessionId) return;
+  const { total } = currentLineage();
   badge.textContent = String(total);
   badge.classList.toggle('hidden', total <= 1);
   btn.classList.toggle('has-branches', total > 1);
@@ -120,7 +123,7 @@ function ensureModal() {
             <h2>会话分叉地图</h2>
             <span class="lineage-subtitle" id="lineage-subtitle">加载中…</span>
           </div>
-          <p class="lineage-hint">点击任意其他分支即可直接输入提示词，仅带入该分支在共同分叉点之后的内容并发送到当前会话</p>
+          <p class="lineage-hint">单击分支提问，勾选或按 Ctrl / ⌘ 点击可多选，最多 4 个来源。只带入分叉后的增量。</p>
         </div>
         <div class="lineage-head-actions">
           <div class="lineage-zoom-group" role="group" aria-label="画布缩放">
@@ -181,9 +184,9 @@ function ensureModal() {
   // Canvas drag panning
   viewportEl.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
+    movedDuringDrag = false;
     if (e.target.closest('.lineage-node') || e.target.closest('.lineage-edge-hit')) return;
     dragging = true;
-    movedDuringDrag = false;
     dragStartX = e.clientX;
     dragStartY = e.clientY;
     dragOrigTx = tx;
@@ -209,6 +212,7 @@ function ensureModal() {
     if (e?.pointerId != null && viewportEl.hasPointerCapture?.(e.pointerId)) {
       viewportEl.releasePointerCapture(e.pointerId);
     }
+    if (movedDuringDrag) setTimeout(() => { movedDuringDrag = false; }, 0);
   };
   viewportEl.addEventListener('pointerup', endDrag);
   viewportEl.addEventListener('pointercancel', endDrag);
@@ -426,7 +430,7 @@ function renderGraph() {
     if (!pos) continue;
     const card = document.createElement('button');
     card.type = 'button';
-    const isSelected = selectedId === node.id;
+    const isSelected = selected.includes(node.id) || selectedId === node.id;
     const isRunning = node.activity === 'running' || node.activity === 'waiting';
     card.className = [
       'lineage-node',
@@ -438,12 +442,16 @@ function renderGraph() {
       .filter(Boolean)
       .join(' ');
     card.dataset.nodeId = node.id;
+    card.setAttribute('aria-pressed', String(isSelected));
     card.style.left = `${pos.x}px`;
     card.style.top = `${pos.y}px`;
     card.style.width = `${NODE_W}px`;
     card.style.minHeight = `${NODE_H}px`;
 
     const badges = [];
+    if (node.deadEnd) badges.push('<span class="ln-badge ln-badge-missing">死胡同</span>');
+    if (!node.missing && !node.isCurrent)
+      badges.push(`<span data-multi title="多选分支（也可按 Ctrl / ⌘ 点击）">${selected.includes(node.id) ? '☑' : '☐'}</span>`);
     if (node.isCurrent) badges.push('<span class="ln-badge ln-badge-cur">当前</span>');
     if (node.missing) badges.push('<span class="ln-badge ln-badge-missing">已删除</span>');
     else if (isRunning) badges.push('<span class="ln-badge ln-badge-run">运行中</span>');
@@ -469,11 +477,11 @@ function renderGraph() {
     card.addEventListener('click', (e) => {
       e.stopPropagation();
       if (movedDuringDrag) return;
-      selectNode(node.id);
+      selectNode(node.id, e.ctrlKey || e.metaKey || Boolean(e.target.closest('[data-multi]')));
     });
     card.addEventListener('dblclick', (e) => {
       e.stopPropagation();
-      if (!node.missing && !node.isCurrent) {
+      if (!e.ctrlKey && !e.metaKey && !e.target.closest('[data-multi]') && !node.missing && !node.isCurrent) {
         void switchToBranch(node.id);
       }
     });
@@ -482,42 +490,52 @@ function renderGraph() {
   nodesLayer.replaceChildren(frag);
 }
 
-function selectNode(nodeId) {
-  selectedId = nodeId;
-  if (nodesLayer) {
-    nodesLayer.querySelectorAll('.lineage-node').forEach((el) => {
-      el.classList.toggle('is-selected', el.dataset.nodeId === nodeId);
-    });
+function selectNode(nodeId, additive = false, restore = false) {
+  if (sending) return;
+  const node = lineageData?.nodes.find(n => n.id === nodeId);
+  if (!node) return;
+  if (node.isCurrent || node.missing) selected = [];
+  else if (restore) selected = selected.filter(id => lineageData.nodes.some(n => n.id === id && !n.missing && !n.isCurrent));
+  else if (!additive) selected = [nodeId];
+  else if (selected.includes(nodeId)) selected = selected.filter(id => id !== nodeId);
+  else if (selected.length < 4) selected.push(nodeId);
+  else return toast('最多同时选择 4 个来源分支');
+  selectedId = selected.at(-1) || (node.missing ? nodeId : lineageData.currentSessionId);
+  for (const id of anchors.keys()) if (!selected.includes(id)) anchors.delete(id);
+  for (const card of nodesLayer.querySelectorAll('.lineage-node')) {
+    const active = selected.includes(card.dataset.nodeId) || card.dataset.nodeId === selectedId;
+    card.classList.toggle('is-selected', active);
+    card.setAttribute('aria-pressed', String(active));
+    const check = card.querySelector('[data-multi]');
+    if (check) check.textContent = active ? '☑' : '☐';
   }
-  renderDock();
-  const node = lineageData?.nodes?.find((n) => n.id === nodeId);
-  if (node && !node.isCurrent && !node.missing) {
-    void fetchNodePreview(node.id);
-  }
+  ++previewReqSeq;
+  if (selected.length) void fetchNodePreview();
+  else renderDock();
 }
 
-async function fetchNodePreview(sourceId, force = false) {
-  if (!force && previewCache.has(sourceId)) {
-    renderDock();
-    return;
-  }
-  const reqToken = ++previewReqSeq;
-  previewCache.set(sourceId, { loading: true });
+async function fetchNodePreview() {
+  const ticket = ++previewReqSeq;
+  previewState = { loading: true };
   renderDock();
   try {
-    const data = await apiFetch(
-      `/api/sessions/lineage/preview?sourceSessionId=${encodeURIComponent(sourceId)}`,
-    );
-    if (reqToken !== previewReqSeq && selectedId !== sourceId) {
-      previewCache.set(sourceId, { data: data.preview });
-      return;
+    const frozen = [...anchors.values()];
+    const data = await apiFetch('/api/sessions/lineage/preview', {
+      method: 'POST', body: JSON.stringify({ sourceSessionIds: selected, anchors: frozen.length ? frozen : undefined }),
+    });
+    if (ticket !== previewReqSeq || !isOpen) return;
+    for (const p of data.previews) {
+      if (p.throughMessageId) anchors.set(p.sourceSessionId, { sessionId: p.sourceSessionId,
+        throughMessageId: p.throughMessageId, throughSeq: p.throughSeq });
     }
-    previewCache.set(sourceId, { data: data.preview });
-    if (selectedId === sourceId) renderDock();
+    const first = data.previews[0];
+    previewState = { data: { ...first, previews: data.previews, deltaCount: data.totalCount,
+      sourceTitle: data.previews.map(p => p.sourceTitle).join('、') } };
   } catch (err) {
-    previewCache.set(sourceId, { error: err.message || '加载分支增量失败' });
-    if (selectedId === sourceId) renderDock();
+    if (ticket !== previewReqSeq) return;
+    previewState = { error: err.message || '加载分支增量失败' };
   }
+  renderDock();
 }
 
 function renderDock() {
@@ -557,11 +575,11 @@ function renderDock() {
     return;
   }
 
-  const cached = previewCache.get(node.id);
+  const cached = previewState;
   const preview = cached?.data;
   const isLoading = Boolean(cached?.loading);
   const previewErr = cached?.error;
-  const canSend = Boolean(preview && preview.deltaCount > 0 && preview.throughSeq && preview.throughMessageId && !sending);
+  const canSend = Boolean(preview && preview.deltaCount > 0 && preview.previews.every(p => p.throughMessageId) && !sending);
 
   let statusHtml = '';
   if (isLoading) {
@@ -569,7 +587,11 @@ function renderDock() {
   } else if (previewErr) {
     statusHtml = `<span class="lineage-dock-err">${escapeAttr(previewErr)}</span>`;
   } else if (preview) {
-    if (preview.deltaCount === 0) {
+    if (preview.previews.some(p => !p.throughMessageId)) {
+      statusHtml = '<span class="lineage-dock-warn">存在无增量分支，请取消选择。</span>';
+    } else if (selected.length > 1) {
+      statusHtml = `<span class="lineage-dock-sub">去重后新增 ${preview.deltaCount} 条</span>`;
+    } else if (preview.deltaCount === 0) {
       statusHtml = `<span class="lineage-dock-warn">共同分叉点 ${padSeq(preview.lcaSeq)} 之后暂无新增对话内容，无法作为跨分支参考发送。</span>`;
     } else {
       const range =
@@ -609,20 +631,26 @@ function renderDock() {
       : '';
 
   // Preserve any in-progress user draft when preview finishes loading
-  const prevInput = dockEl.querySelector('#lineage-prompt-input');
-  const prevDraft = prevInput && prevInput.dataset.sourceId === node.id ? prevInput.value : '';
+  const multi = selected.length > 1;
+  const chips = multi ? selected.map(id => {
+    const title = lineageData.nodes.find(n => n.id === id)?.displayTitle || id;
+    const info = preview?.previews.find(p => p.sourceSessionId === id);
+    return `<button class="lineage-btn-sec" type="button" data-remove="${escapeAttr(id)}">${escapeAttr(title)} ${info ? '+' + info.messageCount : ''} ×</button>`;
+  }).join('') : '';
 
   dockEl.innerHTML = `
     <div class="lineage-dock-compose">
       <div class="lineage-dock-top">
         <div class="lineage-dock-info">
           <span class="ln-badge ln-badge-src">参考分支</span>
-          <strong>${escapeAttr(node.displayTitle)}</strong>
-          ${statusHtml}
+          <strong>${multi ? '已选 ' + selected.length + ' 个分支' : escapeAttr(node.displayTitle)}</strong>
+          ${chips}${statusHtml}
         </div>
         <div class="lineage-dock-btns">
+          ${multi ? '<button type="button" class="lineage-btn-sec" data-clear>清空选择</button>' : `
+          ${node.deadEnd || state.strictBlind || isLoading || previewErr ? '' : '<button type="button" class="lineage-btn-sec" data-dead>记为死胡同</button>'}
           <button type="button" class="lineage-btn-sec" data-dock="switch-node">切换到该分支</button>
-          ${node.messageCount > 0 ? '<button type="button" class="lineage-btn-sec" data-dock="fork-node">由此分叉</button>' : ''}
+          ${node.messageCount > 0 ? '<button type="button" class="lineage-btn-sec" data-dock="fork-node">由此分叉</button>' : ''}` }
         </div>
       </div>
       ${tailHtml}
@@ -646,7 +674,13 @@ function renderDock() {
   `;
 
   const textarea = dockEl.querySelector('#lineage-prompt-input');
-  if (textarea && prevDraft) textarea.value = prevDraft;
+  textarea.value = draft;
+  textarea.oninput = () => { draft = textarea.value; };
+  for (const chip of dockEl.querySelectorAll('[data-remove]')) chip.onclick = () => selectNode(chip.dataset.remove, true);
+  dockEl.querySelector('[data-clear]')?.addEventListener('click', () => selectNode(lineageData.currentSessionId));
+  dockEl.querySelector('[data-dead]')?.addEventListener('click', () => {
+    if (mapEpoch === state.epoch) rememberDeadEnd(node.displayTitle, '', [], { branchSessionId: node.id });
+  });
 
   dockEl.querySelector('[data-dock="switch-node"]')?.addEventListener('click', () => {
     void switchToBranch(node.id);
@@ -660,19 +694,25 @@ function renderDock() {
       const handle = chip.dataset.mention;
       const cur = textarea.value;
       const prefix = cur && !/\s$/.test(cur) ? ' ' : '';
-      textarea.value = `${cur}${prefix}${handle} `;
+      draft = textarea.value = `${cur}${prefix}${handle} `;
       textarea.focus();
     });
   });
 
   const submit = async () => {
-    if (!textarea || !preview || preview.deltaCount <= 0 || sending) return;
+    if (!canSend || sending || !textarea.isConnected) return;
+    if (state.epoch !== mapEpoch || state.sessionId !== lineageData.currentSessionId) return toast('讨论室已切换，请重新打开地图');
     const text = textarea.value.trim();
     if (!text) {
       toast('请先输入提示词', 'info');
       textarea.focus();
       return;
     }
+    const ticket = loadTicket;
+    const refs = selected.map(id => anchors.get(id));
+    if (!refs.length || refs.some(r => !r)) return;
+    const signature = JSON.stringify([mapEpoch, text, refs]);
+    if (retry?.signature !== signature) retry = { signature, id: makeRequestId() };
     sending = true;
     renderDock();
     try {
@@ -681,14 +721,12 @@ function renderDock() {
         body: JSON.stringify({
           text,
           sessionId: state.sessionId,
-          clientRequestId: makeRequestId(),
-          branchRef: {
-            sessionId: node.id,
-            throughSeq: preview.throughSeq,
-            throughMessageId: preview.throughMessageId,
-          },
+          clientRequestId: retry.id,
+          ...(multi ? { branchRefs: refs } : { branchRef: refs[0] }),
         }),
       });
+      if (ticket !== loadTicket) return;
+      retry = undefined;
       if (res.branchRefTruncated) {
         toast(`已带入「${preview.sourceTitle}」分叉后增量（按预算截断早段）并发送到当前会话`, 'info');
       } else {
@@ -696,24 +734,24 @@ function renderDock() {
       }
       closeLineageMap();
     } catch (err) {
+      if (ticket !== loadTicket || !isOpen) return;
       toast(err.message || '发送失败', 'error');
       sending = false;
-      previewCache.delete(node.id);
-      void fetchNodePreview(node.id, true);
+      renderDock();
     } finally {
-      sending = false;
+      if (ticket === loadTicket) sending = false;
     }
   };
 
   dockEl.querySelector('#lineage-btn-send')?.addEventListener('click', () => void submit());
   textarea?.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
       void submit();
     }
   });
   if (canSend && textarea) {
-    requestAnimationFrame(() => textarea.focus());
+    requestAnimationFrame(() => { if (isOpen && textarea.isConnected && !document.querySelector('dialog[open]')) textarea.focus(); });
   }
 }
 
@@ -761,10 +799,18 @@ async function jumpToCrossRef(ref) {
 
 async function loadLineage({ focusSessionId = null, keepSelection = false } = {}) {
   if (!state.sessionId) return;
+  if (sending) return;
   if (subtitleEl) subtitleEl.textContent = '加载中…';
-  previewCache.clear();
+  dockEl.replaceChildren();
+  nodesLayer.replaceChildren();
+  const ticket = ++loadTicket;
+  mapEpoch = state.epoch;
+  anchors.clear();
+  if (!keepSelection) selected = [];
+  ++previewReqSeq;
   try {
     const data = await apiFetch('/api/sessions/lineage');
+    if (!isOpen || ticket !== loadTicket || mapEpoch !== state.epoch) return;
     lineageData = data.lineage;
     const realNodes = lineageData.nodes.filter((n) => !n.missing).length;
     const refCount = lineageData.crossBranchRefs?.length || 0;
@@ -788,7 +834,7 @@ async function loadLineage({ focusSessionId = null, keepSelection = false } = {}
         centerOnNode(focusSessionId);
       }
     });
-    selectNode(selectedId);
+    selectNode(selectedId, false, keepSelection);
   } catch (err) {
     if (subtitleEl) subtitleEl.textContent = '加载失败';
     toast(err.message || '加载分叉地图失败', 'error');
@@ -801,6 +847,10 @@ export function openLineageMap(options = {}) {
     return;
   }
   ensureModal();
+  draft = '';
+  retry = undefined;
+  dragging = false;
+  movedDuringDrag = false;
   isOpen = true;
   sending = false;
   modal.classList.remove('hidden');
@@ -809,16 +859,25 @@ export function openLineageMap(options = {}) {
 
 export function closeLineageMap() {
   if (!modal || !isOpen) return;
+  ++previewReqSeq;
+  ++loadTicket;
+  dragging = false;
+  movedDuringDrag = false;
   isOpen = false;
   modal.classList.add('hidden');
 }
 
 export function bindLineageMapEvents() {
+  document.addEventListener('branch-dead-end', e => {
+    if (!isOpen || mapEpoch !== state.epoch) return;
+    const node = lineageData?.nodes.find(n => n.id === e.detail);
+    if (node) { node.deadEnd = true; renderGraph(); renderDock(); }
+  });
   document.getElementById('btn-lineage-map')?.addEventListener('click', () => {
     openLineageMap();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && isOpen) {
+    if (e.key === 'Escape' && isOpen && !document.querySelector('dialog[open]')) {
       e.preventDefault();
       closeLineageMap();
     }

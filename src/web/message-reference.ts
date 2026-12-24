@@ -1,7 +1,7 @@
 import { messageCharLimit, truncateHeadTail } from '../core/context.js';
 import {
   BranchRefError,
-  buildBranchRefSnapshot,
+  buildBranchRefSnapshot, uniqueBranchDeltas, buildBranchSnapshots,
   computeExactBranchDivergence,
   MAX_BRANCH_REF_SNAPSHOT_CHARS,
 } from '../core/lineage.js';
@@ -39,6 +39,41 @@ export function normalizeBranchRefInput(input: unknown): NormalizedBranchRefInpu
     return { sessionId, throughSeq, throughMessageId: throughMessageId.trim() };
   }
   return { sessionId };
+}
+
+export function normalizeBranchRefs(input: unknown, preview = false) {
+  if (!Array.isArray(input) || !input.length || input.length > 4) throw new RequestError(400, '请选择 1–4 个来源分支。');
+  const ids = new Set<string>();
+  return input.map(raw => {
+    const item = normalizeBranchRefInput(preview ? { sessionId: raw } :
+      raw && typeof raw === 'object' ? { ...raw, sessionId: raw.sessionId ?? raw.sourceSessionId } : raw);
+    if (!item || ids.has(item.sessionId) || (!preview && !item.throughMessageId))
+      throw new RequestError(400, '来源重复或缺少快照锚点。');
+    ids.add(item.sessionId);
+    return item;
+  });
+}
+
+export function resolveBranchGroup(room: BrainstormRoom, inputs: NormalizedBranchRefInput[],
+  load: (id: string) => SessionRecord, summaries: readonly SessionSummary[], prompt?: string) {
+  if (room.strictBlind) throw new RequestError(409, '严格盲发期间暂停跨分支引用。');
+  try {
+    const branches = uniqueBranchDeltas(room.getCommittedSessionRecord(), summaries,
+      inputs.map(({ sessionId, ...anchor }) => ({ source: load(sessionId), ...anchor })));
+    const previews = branches.map(({ sourceSessionId, divergence: d, dedupedCount }) => ({
+      sourceSessionId, sourceTitle: d.sourceTitle, throughSeq: d.throughSeq, throughMessageId: d.throughMessageId,
+      fromSeq: d.fromSeq, toSeq: d.toSeq,
+      tail: inputs.length === 1 && prompt === undefined ? d.deltaMessages.slice(-4).map(m => ({
+        seq: m.seq, senderName: m.senderName, excerpt: m.content.replace(/\s+/g, ' ').slice(0, 120),
+      })) : undefined,
+      lcaSeq: d.lcaSeq, messageCount: d.totalDeltaCount, dedupedCount,
+    }));
+    return { previews, totalCount: previews.reduce((sum, p) => sum + p.messageCount, 0),
+      refs: prompt === undefined ? undefined : buildBranchSnapshots(room.sessionId, branches, prompt, room.getConfig().contextBudgetChars) };
+  } catch (err) {
+    if (err instanceof BranchRefError) throw new RequestError(err.status, err.message);
+    throw err;
+  }
 }
 
 export function resolveBranchRef(

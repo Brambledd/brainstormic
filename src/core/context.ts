@@ -3,7 +3,7 @@ import { canAutoRecall, canRecall, recallData, trackCoverage } from './context-c
 import { GOAL_PROPOSAL_RULE } from './goal-ops.js';
 import { createHash } from 'node:crypto';
 import { isAside, isSummary } from './compaction.js';
-import { formatUserMessagePayload, isMessageBranchRef } from './lineage.js';
+import { formatUserMessagePayload, messageBranchRefs } from './lineage.js';
 import {
   VERIFIED_NATIVE_DEDUP_ADAPTERS,
   type ActiveTurnSnapshot,
@@ -47,7 +47,7 @@ export interface AssemblePromptInput {
   readonly allAgents: readonly AgentConfig[];
   readonly messages: readonly Message[];
   readonly lastSeenSeq: number;
-  readonly sessionSlot?: 'roundtable' | 'primary' | 'observer' | 'aside' | 'workflow' | 'compaction';
+  readonly sessionSlot?: 'roundtable' | 'primary' | 'observer' | 'aside' | 'workflow' | 'blind-reanswer' | 'compaction';
   readonly deliveredSeqs?: readonly number[];
   readonly relaySeqs?: readonly number[];
   readonly hasNativeSession: boolean;
@@ -246,7 +246,7 @@ function resolveActiveBranchRefSeqs(
   for (const seq of input.relaySeqs ?? []) seqs.add(seq);
   if (seqs.size === 0 && candidates.length > 0) {
     const last = candidates[candidates.length - 1]!;
-    if (last.role === 'user' && isMessageBranchRef(last.meta?.branchRef)) {
+    if (last.role === 'user' && messageBranchRefs(last.meta).length) {
       seqs.add(last.seq);
     }
   }
@@ -260,13 +260,13 @@ function buildMessageSource(
   const tag = msg.phase ? ` [${msg.phase}]` : '';
   const header = `### ${msg.senderName}${tag}`;
   const rawQuote = msg.meta?.quote as { kind?: string; seq?: number; senderName?: string; excerpt?: string } | undefined;
-  const rawBranchRef = msg.meta?.branchRef;
-  if (isMessageBranchRef(rawBranchRef)) {
+  const branchRefs = messageBranchRefs(msg.meta);
+  if (branchRefs.length) {
     return {
       header,
       trimmed: formatUserMessagePayload(msg.content, {
         ...(rawQuote ? { quote: rawQuote as import('./types.js').MessageQuote } : {}),
-        branchRef: rawBranchRef,
+        branchRefs,
         branchRefMode: expandBranchRef ? 'full' : 'compact',
       }),
     };

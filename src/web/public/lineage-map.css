@@ -737,3 +737,6 @@
     display: none;
   }
 }
+
+.lineage-node [data-multi] { font-size: 17px; line-height: 1; padding: 3px; }
+.lineage-dock-info [data-remove] { max-width: 16em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

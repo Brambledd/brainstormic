@@ -6,7 +6,7 @@ const search = document.getElementById('memory-search');
 const dialog = document.getElementById('memory-dialog');
 const form = document.getElementById('memory-form');
 const endpoint = '/api/memory/entries';
-const kinds = { decision: '决策', constraint: '约束', lesson: '经验' };
+const kinds = { decision: '决策', constraint: '约束', lesson: '经验', dead_end: '死胡同' };
 const statuses = { active: '已确认', candidate: '待确认', superseded: '已替代', retired: '已停用' };
 let ticket = 0, offset = 0, owner, timer;
 const identity = () => JSON.stringify([scopeKey(), state.executionRootId, state.epoch]);
@@ -76,6 +76,11 @@ export async function quickSaveMemory(message, selected) {
   }
 }
 
+export function rememberDeadEnd(content, reason, files, ref) {
+  editEntry('create', { type: 'dead_end', content, reason, topics: [], files: files.slice(0, 12),
+    deadEndRef: { sessionId: state.sessionId, ...ref } });
+}
+
 export function editEntry(action, item, message, selected) {
   if (state.strictBlind || dialog.open) return;
   const initial = identity();
@@ -93,11 +98,16 @@ export function editEntry(action, item, message, selected) {
   fields.topics.value = item?.topics.join('，') || '';
   fields.files.value = item?.files.join('\n') || '';
   fields.pinned.checked = !!item?.pinned;
-  fields.kind.onchange = () => { fields.pinned.parentElement.hidden = fields.kind.value !== 'constraint'; };
+  fields.invalidationCondition.value = item?.invalidationCondition || '';
+  fields.kind.onchange = () => {
+    fields.pinned.parentElement.hidden = fields.kind.value !== 'constraint';
+    fields.invalidationCondition.parentElement.hidden = fields.kind.value !== 'dead_end';
+    if (fields.kind.value === 'dead_end') document.getElementById('memory-more').open = true;
+  };
   fields.kind.onchange();
   const more = document.getElementById('memory-more');
   if (more) {
-    more.open = Boolean(item?.reason || item?.topics?.length || item?.files?.length);
+    more.open = Boolean(item?.type === 'dead_end' || item?.reason || item?.topics?.length || item?.files?.length);
   }
   error.textContent = '';
   submit.disabled = false;
@@ -110,11 +120,16 @@ export function editEntry(action, item, message, selected) {
     requestId ??= crypto.randomUUID?.() ?? String(Date.now());
     try {
       await mutate(action, item, {
+        ...(fields.kind.value === 'dead_end' ? {
+          invalidationCondition: fields.invalidationCondition.value, deadEndRef: item?.deadEndRef,
+        } : {}),
         type: fields.kind.value, content: fields.content.value, reason: fields.reason.value,
         topics: fields.topics.value.split(/[,，]/), files: fields.files.value.split('\n'),
         pinned: fields.pinned.checked && fields.kind.value === 'constraint', messageId: message?.id,
       }, requestId);
-      if (identity() === initial) { dialog.close(); toast('记忆已保存'); }
+      if (identity() === initial) { dialog.close(); toast('记忆已保存');
+        if (item?.deadEndRef?.branchSessionId && fields.kind.value === 'dead_end')
+          document.dispatchEvent(new CustomEvent('branch-dead-end', { detail: item.deadEndRef.branchSessionId })); }
     } catch (err) {
       if (identity() === initial) { error.textContent = err.message; submit.disabled = false; }
     }
@@ -134,6 +149,7 @@ function render(item) {
   if (item.replaces) element(card, 'small', '替代 ' + item.replaces.slice(0, 8));
   if (item.replacedBy) element(card, 'small', '已由 ' + item.replacedBy.slice(0, 8) + ' 替代');
   if (item.reason) element(card, 'p', item.reason);
+  if (item.invalidationCondition) element(card, 'p', '失效前提 · ' + item.invalidationCondition);
   if (item.topics.length) element(card, 'small', item.topics.join(' · '));
   const actions = element(card, 'div', '');
   if (item.source) button(actions, '查看来源', async () => {

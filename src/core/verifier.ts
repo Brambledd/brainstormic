@@ -1,3 +1,4 @@
+import { evidenceCollector } from './verification-evidence.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -121,6 +122,9 @@ export function formatVerificationMessageMarkdown(report: VerificationReport): s
   return [
     `**[${statusTag}${concurrentTag}${staleTag}] ${report.name}** (\`${report.command}\`) · ${report.summary}`,
     '',
+    ...(report.evidence?.metrics ?? []).map(m => '- ' + m.name + ' = ' + m.value + (m.unit || '')),
+    ...(report.evidence?.checks ?? []).map(c => (c.ok ? '- ✓ ' : '- ✗ ') + c.name + (c.detail ? ' · ' + c.detail : '')),
+    ...(report.evidence?.artifacts ?? []).map(a => '- 附件 ' + a.path),
     '```text',
     report.outputExcerpt,
     '```',
@@ -151,7 +155,11 @@ export async function runVerifierCommand(
       outputBuf = outputBuf.slice(outputBuf.length - MAX_CAPTURE_BYTES);
     }
   };
-  child.stdout?.on('data', appendChunk);
+  const collector = evidenceCollector(cwd);
+  child.stdout?.setEncoding('utf8').on('data', (text: string) => {
+    collector.push(text);
+    appendChunk(text);
+  });
   child.stderr?.on('data', appendChunk);
 
   let timedOut = false;
@@ -205,13 +213,16 @@ export async function runVerifierCommand(
 
   const durationMs = Math.max(0, Date.now() - startedAt);
   const secLabel = `${(durationMs / 1000).toFixed(1)}s`;
-  const ok = !timedOut && !externalSignal?.aborted && exitCode === 0;
+  const evidence = collector.finish();
+  const failedCheck = evidence?.checks?.some(c => !c.ok);
+  const ok = !failedCheck && !timedOut && !externalSignal?.aborted && exitCode === 0;
   const summary = ok
     ? `通过 (${secLabel})`
     : timedOut
       ? `超时 (${Math.round(timeoutMs / 1000)}s)`
       : externalSignal?.aborted
         ? `已中止 (${secLabel})`
+        : failedCheck && exitCode === 0 ? `检查项未通过 (${secLabel})`
         : `失败 (exit ${exitCode ?? 'null'}, ${secLabel})`;
 
   return {
@@ -225,6 +236,7 @@ export async function runVerifierCommand(
     durationMs,
     executedAt: Date.now(),
     summary,
-    outputExcerpt: clipVerificationOutput(outputBuf),
+    ...(evidence ? { evidence } : {}),
+    outputExcerpt: clipVerificationOutput(evidence ? outputBuf.replace(/^BRAINSTORMIC_EVIDENCE_JSON:.*$/gm, '') : outputBuf),
   };
 }

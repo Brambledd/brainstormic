@@ -133,19 +133,29 @@ export function saveSessionDraft(key) {
   if (key) state.draftsBySession.set(key, composerDraft());
 }
 
-function locateMessage(id) {
+export function appendDraft(text) {
+  const field = el.msgInput;
+  field.value += (field.value ? '\n\n' : '') + text;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+
+export function locateMessage(id) {
   const message = state.messages.find(m => m.id === id);
   if (message) scrollController.revealMessage?.(message.seq);
   const card = el.timeline.querySelector('[data-msg-id="' + CSS.escape(id) + '"]');
   if (!card) return toast('原消息已失效，请重新选择');
-  card.classList.add('density-open');
+  card.showFullReplies?.();
+  card.classList.add('density-open', 'search-active');
+  setTimeout(() => card.classList.remove('search-active'), 2000);
   card.scrollIntoView({ block: 'center' });
 }
 
 // The state sync can arrive before the HTTP response. Only the next navigation
 // may consume the action, after the destination has restored its own draft.
 let pendingVisit;
-async function visitRoom({ workspaceId, sessionId }, onRestore) {
+export async function visitRoom({ workspaceId, sessionId }, onRestore) {
   if (pendingVisit) return toast('正在切换讨论室，请稍候。');
   const visit = { key: scopeKey(workspaceId, sessionId), epoch: state.epoch + 1, onRestore };
   pendingVisit = visit;

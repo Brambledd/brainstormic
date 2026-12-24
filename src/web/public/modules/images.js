@@ -64,8 +64,8 @@ function thumbnail(src, label) {
 }
 
 export function renderMessageImages(card, message) {
-  if (message.role !== 'user') return;
-  const anchor = card.querySelector('.md-body');
+  if (message.role !== 'user' && message.phase !== 'verify:report') return;
+  const anchor = card.querySelector('.md-body, .verify-summary, .verification-proof');
   if (!anchor) return;
   const params = viewParams();
   let insertAfter = anchor;

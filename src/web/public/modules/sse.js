@@ -1,6 +1,6 @@
 import { closeAllPopovers, renderContextTray, renderMembersPopover, restoreSessionDraft, saveSessionDraft, updatePrimaryButton } from './composer.js';
 import { syncMail } from './room-mail.js';
-import { updateLineageTopbarBadge } from './lineage-map.js';
+import { closeLineageMap, updateLineageTopbarBadge } from './lineage-map.js';
 import {
   clearTelemetry,
   renderDecisionLedger,
@@ -54,6 +54,8 @@ export function applyStateSync(snapshot, patch = false) {
   const workspaceChanged = nextWorkspaceId !== prevWorkspaceId;
   const scopeChanged = nextScope !== prevScope;
   if (scopeChanged && prevScope) {
+    closeLineageMap();
+    document.querySelector('.goal-start-dialog[open]')?.close();
     scrollController.saveSessionPosition(prevScope);
     saveSessionDraft(prevScope);
   }
@@ -131,6 +133,8 @@ export function applyStateSync(snapshot, patch = false) {
         : (state.sessionsByWorkspace.get(state.workspaceId)?.revision ?? 0),
     sessions: state.sessions,
   });
+  state.readOnlyMemberIds = snapshot.readOnlyMemberIds || [];
+  state.replyParents = snapshot.replyParents || {};
   state.pendingTargets = snapshot.pendingTargets || [];
   invalidateVisualCache();
 
@@ -453,7 +457,11 @@ export function handleWireEvent(ev) {
       break;
 
     case 'phase_change':
-      state.strictBlind = Boolean(ev.strictBlind);
+      if (state.strictBlind !== Boolean(ev.strictBlind)) {
+        state.strictBlind = Boolean(ev.strictBlind);
+        if (!state.renamingSessionId) renderSessionList();
+        renderContextRibbon();
+      }
       appendPhaseBanner(ev.detail, ev.phase);
       pushTelemetry(ev.detail, 'phase');
       break;
@@ -472,6 +480,7 @@ export function handleWireEvent(ev) {
       }
       renderGoalSupervisorBar();
       syncGoalProposalCards();
+      renderContextRibbon();
       renderHeaderAndConsole();
       break;
 
@@ -480,8 +489,12 @@ export function handleWireEvent(ev) {
         state.isBusy = state.activeTurns.size > 0;
       }
       if (!ev.protocol) state.workflowProgress = null;
-      if (!ev.protocol) state.strictBlind = false;
+      if (!ev.protocol && state.strictBlind) {
+        state.strictBlind = false;
+        if (!state.renamingSessionId) renderSessionList();
+      }
       state.activeProtocol = ev.protocol || null;
+      renderContextRibbon();
       renderHeaderAndConsole();
       renderNodesAndInspector();
       renderVerifiers();

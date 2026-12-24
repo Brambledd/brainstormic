@@ -1,10 +1,22 @@
+import type { VerificationEvidence } from './types.js';
+
+export type GoalPauseKind = 'wait_human' | 'wait_external' | 'manual' | 'budget_turns' | 'budget_time' | 'stagnant' | 'lead_error';
+
+export interface GoalExternalWait {
+  readonly expId?: string;
+  readonly reason: string;
+  readonly autoResume: boolean;
+  readonly requestedAt: number;
+  readonly timeoutAt?: number;
+}
+
 export type GoalStatus = 'running' | 'paused' | 'completed' | 'aborted' | 'failed';
 
 export type GoalTaskKind = 'read' | 'write' | 'verify';
 
 export type GoalTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'canceled';
 
-export type GoalDecisionAction = 'continue' | 'wait_human' | 'complete' | 'abort';
+export type GoalDecisionAction = 'continue' | 'wait_external' | 'wait_human' | 'complete' | 'abort';
 
 export type MetricDirection = 'max' | 'min';
 
@@ -17,6 +29,7 @@ export type ExperimentStatus =
   | 'failed';
 
 export interface ExperimentMetric {
+  readonly evidence?: VerificationEvidence;
   readonly score: number;
   readonly label?: string;
   readonly note?: string;
@@ -31,6 +44,7 @@ export interface ExperimentVerification {
   readonly ok: boolean;
   readonly summary: string;
   readonly executedAt: number;
+  readonly evidence?: VerificationEvidence;
 }
 
 export interface ExperimentRecord {
@@ -76,6 +90,8 @@ export interface ExperimentLedger {
 }
 
 export interface ExternalReceiptInput {
+  readonly goalId?: string;
+  readonly evidence?: VerificationEvidence;
   readonly expId: string;
   readonly score: number;
   readonly label?: string;
@@ -138,6 +154,7 @@ export interface GoalBudget {
 }
 
 export interface GoalSupervisorNote {
+  readonly source?: 'receipt' | 'pre_mortem';
   readonly seq?: number;
   readonly content: string;
   readonly createdAt: number;
@@ -151,11 +168,14 @@ export interface GoalLastVerification {
   readonly ok: boolean;
   readonly summary: string;
   readonly executedAt: number;
+  readonly evidence?: VerificationEvidence;
   stale?: boolean;
   staleReason?: string;
 }
 
 export interface GoalState {
+  readonly preMortem?: boolean;
+  preMortemDone?: boolean;
   readonly id: string;
   readonly title: string;
   readonly goal: string;
@@ -166,6 +186,8 @@ export interface GoalState {
   status: GoalStatus;
   round: number;
   pauseAfterBatch?: boolean;
+  pauseKind?: GoalPauseKind;
+  externalWait?: GoalExternalWait;
   pauseReason?: string;
   stopReason?: string;
   waitingQuestion?: string;
@@ -208,6 +230,7 @@ export interface SessionGoalSnapshot {
 }
 
 export interface StartGoalInput {
+  readonly preMortem?: boolean;
   readonly title: string;
   readonly goal: string;
   readonly leadId: string;
@@ -273,6 +296,9 @@ export interface TeamBlackboardPatch {
 }
 
 export interface TeamOpsDecision {
+  readonly expId?: string;
+  readonly autoResume?: boolean;
+  readonly waitTimeoutMinutes?: number;
   readonly action: GoalDecisionAction;
   readonly reason: string;
   readonly question?: string;
