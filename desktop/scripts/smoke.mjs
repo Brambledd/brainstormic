@@ -2,34 +2,48 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as wait } from 'node:timers/promises';
 import { _electron } from 'playwright-core';
+import { hostTarget } from './targets.mjs';
 
-const desktop = dirname(fileURLToPath(import.meta.url));
+const isWindows = process.platform === 'win32';
+const isMac = process.platform === 'darwin';
+const desktop = fileURLToPath(new URL('..', import.meta.url));
 const { version } = JSON.parse(readFileSync(join(desktop, 'package.json'), 'utf8'));
-const executablePath = resolve(process.argv[2] || join(desktop, 'release', 'v' + version, 'win-unpacked/Stormic.exe'));
+const executablePath = resolve(process.argv[2] || join(desktop, 'release', 'v' + version, hostTarget().unpacked));
 const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'Stormic Desktop '));
 const profile = join(root, '用户数据');
 const project = join(root, '项目 A');
 const args = ['--user-data-dir=' + profile];
 const env = { ...process.env, APPDATA: root, USERPROFILE: root, HOME: root };
 for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key];
-env.PATH = [root, join(process.env.SystemRoot, 'System32')].join(';');
+if (isWindows) env.PATH = [root, join(process.env.SystemRoot, 'System32')].join(delimiter);
+else {
+  // 模拟从 Finder 启动。PATH 只有系统目录，CLI 目录要从登录 shell 的配置里读到。
+  env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+  env.SHELL = isMac ? '/bin/zsh' : '/bin/bash';
+  delete env.ZDOTDIR;
+}
 let app;
 try {
   mkdirSync(project);
   // No system Node, Git, provider credentials or external requests.
-  writeFileSync(join(root, 'claude.cmd'), '@node "%~dp0\\mock.cjs" %*\r\n');
+  if (isWindows) writeFileSync(join(root, 'claude.cmd'), '@node "%~dp0\\mock.cjs" %*\r\n');
+  else {
+    writeFileSync(join(root, 'claude'), '#!/bin/sh\nexec node "$(dirname "$0")/mock.cjs" "$@"\n', { mode: 0o755 });
+    writeFileSync(join(root, isMac ? '.zshrc' : '.bash_profile'),
+      'echo 欢迎语\nexport PATH="$HOME:$PATH"\n');
+  }
   writeFileSync(join(root, 'mock.cjs'), `
     if (process.argv.includes('--version')) console.log('test 1.0');
     else {
       const fs = require('fs');
       fs.readFileSync(0, 'utf8');
       const hook = fs.readFileSync(process.argv[process.argv.indexOf('--settings') + 1], 'utf8');
-      if (!hook.includes('runtime/node.exe') || !hook.includes('scripts/inbox-hook.mjs')) process.exit(1);
+      if (!hook.includes('runtime/node${isWindows ? '.exe' : ''}') || !hook.includes('scripts/inbox-hook.mjs')) process.exit(1);
       fs.writeFileSync(__dirname + '/running', '');
       for (let i = 0; i < 300 && !fs.existsSync(__dirname + '/release'); ++i)
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
@@ -76,15 +90,48 @@ try {
   await page.locator('#btn-primary-action').click();
   for (let i = 0; i < 100 && !existsSync(join(root, 'running')); ++i) await wait(50);
   assert.ok(existsSync(join(root, 'running')), 'CLI did not start with bundled Hook');
-  const notice = await app.evaluate(({ BrowserWindow, dialog }) => new Promise(resolve => {
+  if (isMac) {
+    // 关闭窗口只是隐藏，任务继续运行，点击 Dock 图标恢复。
+    const visible = await app.evaluate(async ({ app, BrowserWindow }) => {
+      const [win] = BrowserWindow.getAllWindows();
+      const seen = [];
+      win.close();
+      await new Promise(resolve => setTimeout(resolve, 500));
+      seen.push(win.isVisible());
+      app.emit('activate');
+      await new Promise(resolve => setTimeout(resolve, 500));
+      seen.push(win.isVisible());
+      return seen;
+    });
+    assert.deepEqual(visible, [false, true]);
+    console.log('PASS macOS close hides the window, activate restores it');
+  }
+  const notice = await app.evaluate(({ app, BrowserWindow, dialog }, quit) => new Promise(resolve => {
     dialog.showMessageBox = async (_parent, options) => { resolve(options.message); return { response: 0 }; };
-    BrowserWindow.getAllWindows()[0].close();
-  }));
+    if (quit) app.quit();
+    else BrowserWindow.getAllWindows()[0].close();
+  }), isMac);
   assert.match(notice, /停止讨论/);
   writeFileSync(join(root, 'release'), '');
   await page.getByText('DESKTOP_OK', { exact: true }).first().waitFor();
   for (let i = 0; i < 50 && (await state()).isBusy; ++i) await wait(50);
   assert.ok(existsSync(join(project, '.stormic')));
+  const exported = join(root, 'export.md');
+  const download = app.evaluate(({ BrowserWindow }, path) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('Export did not start a download')), 5000);
+    BrowserWindow.getAllWindows()[0].webContents.session.once('will-download', (_event, item) => {
+      clearTimeout(timer);
+      item.setSavePath(path);
+      item.once('done', (_done, result) => resolve([result, item.getFilename()]));
+    });
+  }), exported);
+  await page.locator('#btn-export').click();
+  const [result, filename] = await download;
+  assert.equal(result, 'completed');
+  assert.match(filename, /\.md$/);
+  assert.match(readFileSync(exported, 'utf8'), /DESKTOP_OK/);
+  assert.equal(new URL(page.url()).origin, url);
+  console.log('PASS Markdown export');
   assert.deepEqual(errors, []);
   console.log('PASS native picker bridge (stubbed dialog), workspace switch, busy close guard, bundled Hook and CLI');
   await app.close();

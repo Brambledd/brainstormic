@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- macOS 图标网格：1024 画布内 824 圆角矩形，四周留白给系统阴影。 -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#253f53"/>
+  <g transform="translate(512 512) scale(20.86)" fill="none" stroke="#fafaf2" stroke-width="1.55">
+    <ellipse cy="-6" rx="4.5" ry="8.5" transform="rotate(0)"/>
+    <ellipse cy="-6" rx="4.5" ry="8.5" transform="rotate(36)"/>
+    <ellipse cy="-6" rx="4.5" ry="8.5" transform="rotate(72)"/>
+    <ellipse cy="-6" rx="4.5" ry="8.5" transform="rotate(108)"/>
+    <ellipse cy="-6" rx="4.5" ry="8.5" transform="rotate(144)"/>
+    <ellipse cy="-6" rx="4.5" ry="8.5" transform="rotate(180)"/>
+    <ellipse cy="-6" rx="4.5" ry="8.5" transform="rotate(216)"/>
+    <ellipse cy="-6" rx="4.5" ry="8.5" transform="rotate(252)"/>
+    <ellipse cy="-6" rx="4.5" ry="8.5" transform="rotate(288)"/>
+    <ellipse cy="-6" rx="4.5" ry="8.5" transform="rotate(324)"/>
+  </g>
+</svg>

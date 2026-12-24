@@ -1,0 +1,39 @@
+# 各平台共用的打包配置。输出目录、预览版文件名和打包后检查由 scripts/build.mjs 补充。
+appId: com.brainstormic.desktop
+files:
+  - src/**
+  # 本地服务在 Electron 之外运行，随 build/backend 放进 resources。
+  - '!src/backend.mjs'
+  - package.json
+  # Node 运行时已复制到 build/backend/runtime。
+  - '!node_modules/**'
+extraResources:
+  - from: build/backend
+    to: backend
+npmRebuild: false
+# 应用不带自动更新，无需生成更新清单。
+publish: null
+toolsets:
+  winCodeSign: 1.1.0
+win:
+  icon: assets/icon.ico
+  artifactName: Stormic-${version}-win-${arch}.${ext}
+nsis:
+  artifactName: Stormic-Setup-${version}-${arch}.${ext}
+  perMachine: false
+  runAfterFinish: false
+  deleteAppDataOnUninstall: false
+mac:
+  icon: assets/icon.png
+  category: public.app-category.developer-tools
+  artifactName: Stormic-${version}-mac-${arch}.${ext}
+  # 临时签名（ad-hoc）只封装应用包。没有 Developer ID，也未公证，首次打开需要用户手动放行。
+  identity: '-'
+  hardenedRuntime: false
+  extendInfo:
+    # 智能体的命令由本应用启动，macOS 以 Stormic 的名义询问这些权限。
+    NSLocalNetworkUsageDescription: Stormic 需要访问本地网络，以便连接手机，并让智能体的命令访问局域网设备。
+    NSDesktopFolderUsageDescription: Stormic 需要读取你在桌面上选择的工作区。
+    NSDocumentsFolderUsageDescription: Stormic 需要读取你在“文稿”中选择的工作区。
+    NSDownloadsFolderUsageDescription: Stormic 需要读取你在“下载”中选择的工作区。
+    NSRemovableVolumesUsageDescription: Stormic 需要读取你在外接磁盘上选择的工作区。

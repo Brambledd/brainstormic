@@ -2,7 +2,11 @@ const { app, BrowserWindow, dialog, session, ipcMain, shell } = require('electro
 const { pathToFileURL } = require('node:url');
 const { fork } = require('node:child_process');
 const { existsSync, mkdirSync } = require('node:fs');
-const { dirname, join } = require('node:path');
+const { delimiter, dirname, join } = require('node:path');
+const { needsShellEnv, readShellEnv, mergeShellEnv } = require('./shell-env.cjs');
+
+const isMac = process.platform === 'darwin';
+const isWindows = process.platform === 'win32';
 
 // Electron derives userData from productName. Keep the previous profile on upgrade.
 if (!app.commandLine.hasSwitch('user-data-dir')) {
@@ -81,7 +85,12 @@ function createWindow(url, token, distro) {
     win.on('page-title-updated', event => event.preventDefault());
     win.setTitle('Stormic · WSL · ' + distro);
   } else {
-    win.on('close', requestClose);
+    win.on('close', event => {
+      if (!isMac || closing || exiting) return requestClose(event);
+      // macOS 关闭窗口后应用留在 Dock，任务继续运行。⌘Q 才退出。
+      event.preventDefault();
+      require('./mac.cjs').hideWindow(win);
+    });
   }
   return win;
 }
@@ -164,19 +173,27 @@ function bindEnvironments(entry, { listDistros, startWsl }) {
 }
 
 async function start() {
-  const dir = join(app.isPackaged ? process.resourcesPath : join(__dirname, 'build'), 'backend');
+  const dir = join(app.isPackaged ? process.resourcesPath : join(__dirname, '..', 'build'), 'backend');
   const web = join(dir, 'dist', 'web');
-  bindEnvironments(join(web, 'wsl-worker.js'), await import(pathToFileURL(join(web, 'wsl.js')).href));
+  if (isWindows) {
+    bindEnvironments(join(web, 'wsl-worker.js'), await import(pathToFileURL(join(web, 'wsl.js')).href));
+  }
   const cwd = join(app.getPath('userData'), '讨论室');
   mkdirSync(cwd, { recursive: true });
-  const env = { ...process.env };
+  const node = join(dir, 'runtime', isWindows ? 'node.exe' : 'node');
+  let env = { ...process.env };
+  if (needsShellEnv(env)) {
+    const shellEnv = await readShellEnv(node, env);
+    if (exiting) return;
+    if (shellEnv) env = mergeShellEnv(env, shellEnv);
+  }
   delete env.NODE_OPTIONS;
   delete env.ELECTRON_RUN_AS_NODE;
   // Windows environment keys are case insensitive, including Path/PATH.
-  const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') || 'Path';
-  env[pathKey] = join(dir, 'runtime') + ';' + (env[pathKey] || '');
+  const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') || 'PATH';
+  env[pathKey] = join(dir, 'runtime') + delimiter + (env[pathKey] || '');
   backend = fork(join(dir, 'backend.mjs'), [], {
-    cwd, env, execPath: join(dir, 'runtime', 'node.exe'), execArgv: [],
+    cwd, env, execPath: node, execArgv: [],
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true,
   });
   const timeout = setTimeout(() => finish('本地服务启动超时，请重新打开应用。'), 30000);
@@ -196,6 +213,7 @@ async function start() {
       }
     } else if (message.type === 'busy') {
       closing = false;
+      if (!window.isVisible()) window.show();
       await dialog.showMessageBox(window, {
         type: 'info', buttons: ['返回讨论室'], title: '仍有任务在运行',
         message: '请先停止讨论或等待文件操作完成，再退出 Stormic。',
@@ -203,7 +221,7 @@ async function start() {
     } else if (message.type === 'pick' && !closing) {
       try {
         const result = await dialog.showOpenDialog(window, {
-          title: '选择工作区文件夹', properties: ['openDirectory'],
+          title: '选择工作区文件夹', properties: ['openDirectory', 'createDirectory'],
         });
         if (backend.connected) backend.send({ type: 'folder', id: message.id, path: result.filePaths[0] ?? null });
       } catch {
@@ -211,7 +229,7 @@ async function start() {
       }
     } else if (message.type === 'pick-cli' && !closing) {
       try {
-        const filters = process.platform === 'win32'
+        const filters = isWindows
           ? [
               { name: 'CLI 可执行文件', extensions: ['exe', 'cmd', 'bat', 'mjs', 'cjs', 'js'] },
               { name: '所有文件', extensions: ['*'] },
@@ -219,7 +237,8 @@ async function start() {
           : undefined;
         const result = await dialog.showOpenDialog(window, {
           title: '选择本地 CLI 可执行文件',
-          properties: ['openFile'],
+          // macOS 默认隐藏 ~/.local 等目录，并把 Homebrew 的符号链接换成带版本号的真实路径。
+          properties: ['openFile', ...(isMac ? ['showHiddenFiles', 'noResolveAliases'] : [])],
           ...(filters ? { filters } : {}),
         });
         if (backend.connected) backend.send({ type: 'cli-file', id: message.id, path: result.filePaths[0] ?? null });
@@ -239,12 +258,17 @@ async function start() {
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.setAppUserModelId('com.brainstormic.desktop');
+  if (isWindows) app.setAppUserModelId('com.brainstormic.desktop');
   app.on('second-instance', () => {
     const active = linuxWindow || window;
     if (active?.isMinimized()) active.restore();
+    if (isMac) active?.show();
     active?.focus();
   });
+  app.on('activate', () => window?.show());
   app.on('before-quit', requestClose);
-  app.whenReady().then(start).catch(error => finish(error.message));
+  app.whenReady().then(() => {
+    if (isMac) require('./mac.cjs').installMenu(app.name, !app.isPackaged);
+    return start();
+  }).catch(error => finish(error.message));
 }

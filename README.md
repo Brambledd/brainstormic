@@ -4,12 +4,22 @@
 
 ## 快速开始
 
-### 方式一 · 桌面版（Windows x64）
+### 方式一 · 桌面版（Windows、macOS）
 
 打开 [最新版本](https://github.com/Brambledd/stormic/releases/latest)，在 **Assets** 中任选一种下载。桌面版已内置 Node.js 与内嵌 Tailscale 跨网组件。
 
+**Windows x64**
+
 - **安装版** 下载并运行 `Stormic-Setup-<版本>-x64.exe`，从开始菜单打开。
 - **免安装版** 下载 `Stormic-<版本>-win-x64.zip`，完整解压后双击 `Stormic.exe`。
+
+**macOS 13 或更高版本**
+
+1. Apple 芯片下载 `Stormic-<版本>-mac-arm64.zip`，Intel 芯片下载 `Stormic-<版本>-mac-x64.zip`。
+2. 解压后把 `Stormic.app` 拖入「应用程序」，再从那里打开。
+3. 应用未经 Apple 公证，首次打开会被拦截。到「系统设置 → 隐私与安全性」点击「仍要打开」。
+
+关闭窗口后应用留在 Dock，任务继续运行。按 `⌘Q` 退出。
 
 ### 方式二 · Web 版（Windows、macOS、Linux）
 
@@ -21,7 +31,7 @@ cd stormic
 node start.mjs
 ```
 
-浏览器会自动打开 [本地讨论室](http://127.0.0.1:3737)。使用期间保持终端开启，按 `Ctrl+C` 停止服务。下次启动时，在项目目录运行 `node start.mjs` 即可，Windows 也可以双击 `start.cmd`。
+浏览器会自动打开 [本地讨论室](http://127.0.0.1:3737)。使用期间保持终端开启，按 `Ctrl+C` 停止服务。下次启动时，在项目目录运行 `node start.mjs` 即可，Windows 也可以双击 `start.cmd`，macOS 双击 `start.command`。
 
 ### 搭配 Android 手机跨网使用
 
@@ -76,3 +86,15 @@ node start.mjs
 外出时用 Android 客户端扫码连接电脑，即可在局域网或 4G/5G（内嵌 Tailscale）下独立切换、新建讨论室，并通过底部的快捷 `@成员` 标签发送消息或停止任务，不影响电脑端当前打开的会话。讨论室与手机端均内置离线 KaTeX，完整渲染 Markdown、表格、代码块和行内 / 独立数学公式。
 
 ![Android 客户端渲染 Markdown、KaTeX 公式、表格、代码块，并支持独立切换与新建讨论室](docs/images/mobile-companion.png)
+
+## 项目结构
+
+各端共用 `src/` 中的核心与界面，平台目录只负责外壳和打包。
+
+| 目录 | 内容 |
+| --- | --- |
+| `src/` | 讨论引擎、CLI 适配、本地服务和 Web 界面 |
+| `desktop/` | Windows 与 macOS 桌面版，见 [桌面版说明](desktop/README.md) |
+| `android/` | Android 客户端，见 [Android 说明](android/README.md) |
+| `tsnet/` | 内嵌 Tailscale 跨网组件，供桌面版和 Android 使用 |
+| `scripts/`、`tests/` | 验证脚本与自动化测试 |

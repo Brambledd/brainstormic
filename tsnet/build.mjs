@@ -58,6 +58,19 @@ function buildWindowsSidecar() {
   console.log('Built:', out, `${(statSync(out).size / 1024 / 1024).toFixed(2)} MB`);
 }
 
+function buildMacSidecar(arch) {
+  // 目录名与 Node 的 platform-arch 一致，Web 版可直接找到。
+  const outDir = join(root, 'dist', 'darwin-' + arch);
+  mkdirSync(outDir, { recursive: true });
+  const out = join(outDir, 'stormic-tsnet');
+  console.log(`Building macOS ${arch} tsnet sidecar ->`, out);
+  runGo(
+    ['build', '-trimpath', '-ldflags=-s -w', '-o', out, './cmd/brainstormic-tsnet'],
+    { GOOS: 'darwin', GOARCH: arch === 'x64' ? 'amd64' : arch, CGO_ENABLED: '0' },
+  );
+  console.log('Built:', out, `${(statSync(out).size / 1024 / 1024).toFixed(2)} MB`);
+}
+
 function buildAndroidLib(abi, goarch, clangName) {
   const ndkBin = findNdkToolchain();
   const suffix = process.platform === 'win32' ? '.cmd' : '';
@@ -82,6 +95,9 @@ function buildAndroidLib(abi, goarch, clangName) {
 
 if (target === 'windows' || target === 'all') {
   buildWindowsSidecar();
+}
+for (const arch of ['arm64', 'x64']) {
+  if (target === 'darwin' || target === 'darwin-' + arch) buildMacSidecar(arch);
 }
 if (target === 'android-arm64' || target === 'android' || target === 'all') {
   buildAndroidLib('arm64-v8a', 'arm64', 'aarch64-linux-android26-clang');
