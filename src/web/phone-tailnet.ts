@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -63,6 +63,7 @@ interface SidecarEvent {
 export class PhoneTailnet implements PhoneTailnetController {
   private readonly binaryPath: string | null;
   private readonly stateDir: string;
+  private readonly legacyStateDir?: string;
   private readonly hostname: string;
   private readonly controlUrl: string;
   private child?: ChildProcess;
@@ -78,6 +79,7 @@ export class PhoneTailnet implements PhoneTailnetController {
   constructor(options: {
     readonly binaryPath?: string | null;
     readonly stateDir?: string;
+    readonly legacyStateDir?: string;
     readonly hostname?: string;
     readonly controlUrl?: string;
   } = {}) {
@@ -86,11 +88,30 @@ export class PhoneTailnet implements PhoneTailnetController {
       options.stateDir ||
       process.env.BRAINSTORMIC_TSNET_DIR ||
       join(homedir(), '.brainstormic', 'tsnet');
+    this.legacyStateDir = options.legacyStateDir;
     this.hostname = options.hostname || 'brainstormic-pc';
     this.controlUrl = options.controlUrl || process.env.BRAINSTORMIC_TSNET_CONTROL_URL || '';
     this.status = this.binaryPath
       ? { available: true, state: 'stopped' }
       : { available: false, state: 'unavailable' };
+  }
+
+  private migrateLegacyStateIfNeeded() {
+    if (!this.legacyStateDir || this.legacyStateDir === this.stateDir) return;
+    const legacyState = join(this.legacyStateDir, 'tailscaled.state');
+    const targetState = join(this.stateDir, 'tailscaled.state');
+    if (!existsSync(legacyState) || existsSync(targetState)) return;
+    try {
+      mkdirSync(this.stateDir, { recursive: true });
+      copyFileSync(legacyState, targetState);
+      const legacyLogConf = join(this.legacyStateDir, 'tailscaled.log.conf');
+      const targetLogConf = join(this.stateDir, 'tailscaled.log.conf');
+      if (existsSync(legacyLogConf) && !existsSync(targetLogConf)) {
+        copyFileSync(legacyLogConf, targetLogConf);
+      }
+    } catch {
+      // Best-effort migration; tsnet will initialize fresh state if copy fails.
+    }
   }
 
   getStatus(): TailnetStatus {
@@ -121,6 +142,7 @@ export class PhoneTailnet implements PhoneTailnetController {
       return this.waitForStatusChange(4000);
     }
 
+    this.migrateLegacyStateIfNeeded();
     const args = ['-state-dir', this.stateDir, '-hostname', this.hostname];
     if (this.controlUrl) args.push('-control-url', this.controlUrl);
 

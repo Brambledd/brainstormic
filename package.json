@@ -1,6 +1,6 @@
 {
   "name": "brainstormic",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lightweight multi-agent CLI brainstorming engine & terminal room",
   "type": "module",
   "bin": {

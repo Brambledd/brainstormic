@@ -311,7 +311,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     ? undefined
     : (options.phoneTailnet ??
       new PhoneTailnet({
-        stateDir: options.configPath ? join(dirname(options.configPath), 'tsnet') : undefined,
+        stateDir: options.configPath ? join(dirname(options.configPath), '.brainstormic', 'tsnet') : undefined,
+        legacyStateDir: options.configPath ? join(dirname(options.configPath), 'tsnet') : undefined,
       }));
   const roomPhone = remote
     ? undefined

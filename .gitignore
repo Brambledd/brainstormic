@@ -7,6 +7,8 @@ desktop/release/
 /android/*.keystore
 /android/*.jks
 /tsnet/dist/
+/tsnet/tailscaled.*
+/tsnet/files/
 .brainstormic/
 .agents/
 .codex/

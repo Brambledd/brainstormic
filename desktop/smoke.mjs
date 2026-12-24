@@ -66,7 +66,8 @@ try {
   const response = await phoneStatus;
   assert.equal(response.status(), 200);
   assert.equal((await response.json()).link, undefined);
-  assert.equal(await page.locator('.ws-phone input').isChecked(), false);
+  assert.equal(await page.locator('.ws-phone input[name="ws-phone-control"][value="control"]').isChecked(), true);
+  assert.equal(await page.locator('.ws-phone input[name="ws-phone-scope"][value="current"]').isChecked(), true);
   await page.locator('#ws-dialog-foot').getByText('返回', { exact: true }).click();
   console.log('PASS desktop phone controls, sharing off by default');
   await page.locator('#btn-add-workspace').click();

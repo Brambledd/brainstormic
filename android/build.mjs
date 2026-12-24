@@ -1,7 +1,7 @@
 // Small standalone preview build. No Gradle daemon or dependency on the Web build.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +24,7 @@ const lib = 'build/zxing-3.5.3.jar';
 if (!existsSync(lib)) run('curl', '-fsSL', 'https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar', '-o', lib);
 if (hash(readFileSync(lib)) !== '8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82') throw Error('ZXing checksum mismatch');
 const dir = mkdtempSync('build/apk-');
+try {
 const classes = join(dir, 'classes');
 mkdirSync(classes);
 const unsigned = join(dir, 'unsigned.apk');
@@ -78,3 +79,6 @@ sign('sign', '--ks', key, '--ks-pass', 'pass:android', '--out', output, aligned)
 sign('verify', '--verbose', output);
 android('zipalign', '-c', '4', output);
 console.log(output, hash(readFileSync(output)));
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

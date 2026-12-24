@@ -3,7 +3,7 @@
   "productName": "Brainstormic",
   "description": "Brainstormic 多模型讨论室",
   "author": "Brainstormic",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "main": "main.cjs",
   "devDependencies": {
