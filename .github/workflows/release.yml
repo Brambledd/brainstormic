@@ -43,7 +43,7 @@ jobs:
           $zip = "$dir/Stormic-$version-win-x64.zip"
           $setup = "$dir/Stormic-Setup-$version-x64.exe"
           Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/portable"
-          node desktop/smoke.mjs "$env:RUNNER_TEMP/portable/Stormic.exe"
+          node desktop/scripts/smoke.mjs "$env:RUNNER_TEMP/portable/Stormic.exe"
           if ($LASTEXITCODE) { throw 'Portable smoke test failed' }
           $install = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru -Wait -WindowStyle Hidden
           if ($install.ExitCode) { throw 'Installation failed' }
@@ -51,7 +51,7 @@ jobs:
           if (!(Test-Path "$app/Stormic.exe")) {
             $app = Join-Path $env:LOCALAPPDATA 'Programs/Stormic'
           }
-          node desktop/smoke.mjs "$app/Stormic.exe"
+          node desktop/scripts/smoke.mjs "$app/Stormic.exe"
           if ($LASTEXITCODE) { throw 'Installed app smoke test failed' }
           $remove = Start-Process -FilePath "$app/Uninstall Stormic.exe" -ArgumentList '/S' -PassThru -Wait -WindowStyle Hidden
           if ($remove.ExitCode) { throw 'Uninstallation failed' }
@@ -64,8 +64,56 @@ jobs:
             ${{ env.RELEASE_DIR }}/Stormic-*-win-x64.zip
             ${{ env.RELEASE_DIR }}/SHA256SUMS.txt
 
+  verify-mac:
+    name: verify-mac (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Intel 机器排队较久，只在发版和手动运行时构建。
+        include: ${{ fromJSON((github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && '[{"arch":"arm64","runner":"macos-latest"},{"arch":"x64","runner":"macos-26-intel"}]' || '[{"arch":"arm64","runner":"macos-latest"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tsnet/go.mod
+          cache-dependency-path: tsnet/go.sum
+      - run: npm install --global pnpm@11.24.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run verify:quick
+      - run: pnpm test
+      - run: node tsnet/build.mjs darwin-${{ matrix.arch }}
+      - run: npm run desktop:setup
+      - run: npm run desktop:dist
+        env:
+          # 临时签名不使用任何证书。缺少这项时 PR 构建会跳过签名，后面的签名校验会失败。
+          CSC_FOR_PULL_REQUEST: 'true'
+      - name: Verify zip, signature and packaged app
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          dir="desktop/release/v$version"
+          (cd "$dir" && shasum -a 256 --check SHA256SUMS.txt)
+          ditto -x -k "$dir/Stormic-$version-mac-${{ matrix.arch }}.zip" "$RUNNER_TEMP/app"
+          app="$RUNNER_TEMP/app/Stormic.app"
+          codesign --verify --deep --strict "$app"
+          test -x "$app/Contents/Resources/backend/runtime/stormic-tsnet"
+          node desktop/scripts/smoke.mjs "$app/Contents/MacOS/Stormic"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            desktop/release/v*/Stormic-*-mac-${{ matrix.arch }}.zip
+            desktop/release/v*/SHA256SUMS.txt
+
   publish:
-    needs: verify
+    needs: [verify, verify-mac]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -73,14 +121,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: windows-x64
-          path: packages
+          path: artifacts
       - name: Publish verified version tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # 每个平台各有一份校验和，合并后随安装包一起发布。
+          mkdir packages
+          cat artifacts/*/SHA256SUMS.txt > packages/SHA256SUMS.txt
+          mv artifacts/*/Stormic-* packages/
           cd packages
           sha256sum --check SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --generate-notes --title "Stormic $GITHUB_REF_NAME" \
-            Stormic-Setup-*-x64.exe Stormic-*-win-x64.zip SHA256SUMS.txt
+            Stormic-Setup-*-x64.exe Stormic-*-win-x64.zip Stormic-*-mac-arm64.zip Stormic-*-mac-x64.zip SHA256SUMS.txt

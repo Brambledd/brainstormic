@@ -5,10 +5,14 @@
   "author": "Stormic",
   "version": "0.2.1",
   "private": true,
-  "main": "main.cjs",
+  "main": "src/main.cjs",
   "devDependencies": {
     "electron": "45.8.1",
-    "electron-builder": "26.18.0",
+    "electron-builder": "26.18.0"
+  },
+  "optionalDependencies": {
+    "node-bin-darwin-arm64": "24.24.0",
+    "node-darwin-x64": "24.24.0",
     "node-win-x64": "24.24.0"
   }
 }

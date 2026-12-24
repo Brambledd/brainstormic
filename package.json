@@ -15,9 +15,10 @@
   "scripts": {
     "start": "node start.mjs",
     "desktop:setup": "npm --prefix desktop ci --ignore-scripts --no-audit --no-fund && node desktop/node_modules/electron/install.js",
-    "desktop": "node desktop/build.mjs run",
-    "desktop:dist": "node desktop/build.mjs dist",
-    "desktop:test": "node desktop/smoke.mjs",
+    "desktop": "node desktop/scripts/build.mjs run",
+    "desktop:dist": "node desktop/scripts/build.mjs dist",
+    "desktop:preview": "node desktop/scripts/build.mjs preview",
+    "desktop:test": "node desktop/scripts/smoke.mjs",
     "dev": "tsx src/cli/index.ts",
     "web": "tsx src/cli/index.ts web",
     "web:e2e": "node scripts/e2e.mjs --serve",

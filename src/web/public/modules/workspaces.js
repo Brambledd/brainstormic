@@ -911,7 +911,7 @@ export function renderTopbarEnvPills() {
       el.btnEnvPill.classList.remove('hidden');
       el.btnEnvPill.classList.remove('is-wsl');
       el.btnEnvPill.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>${escapeAttr(state.workspaceName + wtTag)}</span>`;
-      el.btnEnvPill.title = `当前工作区：${state.workspaceDisplayPath || state.workspaceName}（点击切换工作区、WSL 或连接手机）`;
+      el.btnEnvPill.title = `当前工作区：${state.workspaceDisplayPath || state.workspaceName}（点击切换工作区${/^Win/.test(navigator.platform) ? '、WSL ' : ''}或连接手机）`;
     } else {
       el.btnEnvPill.classList.add('hidden');
     }

@@ -11,17 +11,22 @@ export function privateAddress(ip: string): boolean {
     (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127));
 }
 
+// macOS 的 Tailscale 网卡名为 utunN，与其他 VPN 相同，只能再看是否属于 100.64.0.0/10。
+function isTailscale({ name, ip }: { readonly name: string; readonly ip: string }): boolean {
+  return /tailscale/i.test(name) || (/^utun\d/.test(name) && ip.startsWith('100.'));
+}
+
 export function phoneAddresses(interfaces = networkInterfaces()) {
   return Object.entries(interfaces).flatMap(([name, items]) =>
     (items ?? []).filter(item => !item.internal && privateAddress(item.address))
       .map(item => ({ name, ip: item.address })))
-    .sort((a, b) => Number(/tailscale/i.test(b.name)) - Number(/tailscale/i.test(a.name)));
+    .sort((a, b) => Number(isTailscale(b)) - Number(isTailscale(a)));
 }
 
 export function phoneHost(requested?: string, interfaces = networkInterfaces()): string {
   const candidates = phoneAddresses(interfaces);
   if (requested && candidates.some(item => item.ip === requested)) return requested;
-  const preferred = candidates.find(item => /tailscale/i.test(item.name) && item.ip.startsWith('100.'));
+  const preferred = candidates.find(item => isTailscale(item) && item.ip.startsWith('100.'));
   if (!requested && preferred) return preferred.ip;
   if (!requested && candidates.length === 1) return candidates[0]!.ip;
   throw new Error('请用 --phone --host 指定本机 Tailscale 或可信局域网 IPv4 地址。可选地址：' +
