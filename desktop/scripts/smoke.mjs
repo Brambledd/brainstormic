@@ -116,6 +116,22 @@ try {
   await page.getByText('DESKTOP_OK', { exact: true }).first().waitFor();
   for (let i = 0; i < 50 && (await state()).isBusy; ++i) await wait(50);
   assert.ok(existsSync(join(project, '.stormic')));
+  const exported = join(root, 'export.md');
+  const download = app.evaluate(({ BrowserWindow }, path) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('Export did not start a download')), 5000);
+    BrowserWindow.getAllWindows()[0].webContents.session.once('will-download', (_event, item) => {
+      clearTimeout(timer);
+      item.setSavePath(path);
+      item.once('done', (_done, result) => resolve([result, item.getFilename()]));
+    });
+  }), exported);
+  await page.locator('#btn-export').click();
+  const [result, filename] = await download;
+  assert.equal(result, 'completed');
+  assert.match(filename, /\.md$/);
+  assert.match(readFileSync(exported, 'utf8'), /DESKTOP_OK/);
+  assert.equal(new URL(page.url()).origin, url);
+  console.log('PASS Markdown export');
   assert.deepEqual(errors, []);
   console.log('PASS native picker bridge (stubbed dialog), workspace switch, busy close guard, bundled Hook and CLI');
   await app.close();

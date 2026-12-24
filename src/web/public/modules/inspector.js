@@ -1367,7 +1367,11 @@ export function bindInspectorEvents() {
 
   el.btnDoctor.addEventListener('click', () => void runDoctorCheck(false));
   el.btnExport.addEventListener('click', () => {
-    window.location.href = '/api/export?' + viewParams();
+    // 桌面版禁止页面跳转，用下载链接才能导出。文件名由服务端提供。
+    const link = document.createElement('a');
+    link.href = '/api/export?' + viewParams();
+    link.download = '';
+    link.click();
   });
   el.btnClearLog.addEventListener('click', clearTelemetry);
 
