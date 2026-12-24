@@ -142,31 +142,84 @@ async function nativeSetup(control: boolean) {
   return { manage, call: (path: string, body?: object) => call(path, token, body), reader, base, headers };
 }
 
-it('pairs a native phone with one desktop room, denies mutations by default and closes on revoke', async () => {
+it('pairs a native phone with workspace scope, denies mutations in read-only mode and closes on revoke', async () => {
   const { manage, call, reader } = await nativeSetup(false);
   try {
     const state = await call('/room?after=0');
     expect(state.json.control).toBe(false);
     expect(JSON.stringify(state.json)).not.toContain('private-config');
+    expect(state.json.memberDetails).toMatchObject([{ id: 'claude', handle: expect.stringMatching(/^@/) }]);
+    const ws = await call('/workspaces');
+    expect(ws.status).toBe(200);
+    expect(ws.json.workspaces).toHaveLength(1);
+    expect(JSON.stringify(ws.json)).not.toContain('rootPath');
+    const sess = await call('/sessions');
+    expect(sess.status).toBe(200);
+    expect(sess.json.sessions.length).toBeGreaterThanOrEqual(1);
     expect((await call('/send', { text: 'blocked', id: randomUUID() })).status).toBe(403);
     expect((await call('/stop', { turn: 'blocked' })).status).toBe(403);
+    expect((await call('/sessions/new', { requestId: randomUUID() })).status).toBe(403);
     expect((await call('/api/config')).status).toBe(403);
     await manage('revoke');
     await expect(call('/room?after=0')).rejects.toThrow();
   } finally { await reader.cancel(); }
 });
 
-it('accepts a phone message once, returns incremental history and blocks sends after switching rooms', async () => {
+it('supports independent phone session switching, creation, history pagination, idempotent sends, and permission ceiling', async () => {
   const { call, base, headers, reader } = await nativeSetup(true);
   try {
-    const body = { text: '@claude mobile', id: randomUUID() };
-    expect((await call('/send', body)).status).toBe(200);
-    expect((await call('/send', body)).status).toBe(200);
+    const initial = await call('/room?after=0');
+    const initialSessionId = initial.json.sessionId;
+    const wsId = initial.json.workspaceId;
+    const epoch1 = initial.json.epoch;
+
+    const sendBody = { text: '@claude mobile', id: randomUUID(), workspaceId: wsId, sessionId: initialSessionId, epoch: epoch1 };
+    expect((await call('/send', sendBody)).status).toBe(200);
+    // Duplicate send with same requestId is idempotent
+    expect((await call('/send', sendBody)).status).toBe(200);
     await expect.poll(async () => (await call('/room?after=0')).json.messages.length).toBe(2);
     expect((await call('/room?after=1')).json.messages).toMatchObject([{ text: 'reply' }]);
-    expect((await fetch(base + '/api/sessions/new', { method: 'POST', headers, body: '{}' })).ok).toBe(true);
-    expect((await call('/send', { ...body, id: randomUUID() })).status).toBe(409);
-    expect((await call('/room?after=0')).status).toBe(409);
+
+    // History pagination with before=2 returns seq 1
+    const older = await call('/room?before=2&limit=1');
+    expect(older.status).toBe(200);
+    expect(older.json.messages).toHaveLength(1);
+    expect(older.json.messages[0].seq).toBe(1);
+
+    // Desktop creating a new session does NOT break or hijack the phone's current session
+    const pcNew = await fetch(base + '/api/sessions/new', { method: 'POST', headers, body: '{}' });
+    expect(pcNew.ok).toBe(true);
+    const afterPcSwitch = await call('/room?after=0');
+    expect(afterPcSwitch.status).toBe(200);
+    expect(afterPcSwitch.json.sessionId).toBe(initialSessionId);
+
+    // Phone can list sessions and see both rooms, then create its own new session (idempotent)
+    const listed = await call('/sessions');
+    expect(listed.json.sessions.length).toBeGreaterThanOrEqual(2);
+    const createReqId = randomUUID();
+    const created1 = await call('/sessions/new', { workspaceId: wsId, requestId: createReqId });
+    expect(created1.status).toBe(200);
+    const created2 = await call('/sessions/new', { workspaceId: wsId, requestId: createReqId });
+    expect(created2.status).toBe(200);
+    expect(created2.json.sessionId).toBe(created1.json.sessionId);
+
+    // Stale send targeting the old session/epoch must be rejected with 409
+    expect((await call('/send', {
+      text: 'stale target',
+      id: randomUUID(),
+      workspaceId: wsId,
+      sessionId: initialSessionId,
+      epoch: epoch1,
+    })).status).toBe(409);
+
+    // Phone can switch back to the original session cleanly
+    const switched = await call('/sessions/switch', { workspaceId: wsId, sessionId: initialSessionId });
+    expect(switched.status).toBe(200);
+    expect(switched.json.sessionId).toBe(initialSessionId);
+
+    // Unauthorized workspace ID is rejected with 403
+    expect((await call('/sessions?workspaceId=unlisted-ws')).status).toBe(403);
+    expect((await call('/sessions/switch', { workspaceId: 'unlisted-ws', sessionId: initialSessionId })).status).toBe(403);
   } finally { await reader.cancel(); }
 });
 

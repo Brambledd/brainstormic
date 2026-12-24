@@ -9,6 +9,9 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -28,6 +31,7 @@ public final class MainActivity extends Activity {
     private static final int SCAN = 1, IMAGE = 2;
     private static final int INK = 0xff24272b, MUTED = 0xff61696e;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService tailnetWorker = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private FrameLayout root;
     private SharedPreferences prefs;
@@ -36,6 +40,10 @@ public final class MainActivity extends Activity {
     private int generation;
     private LinearLayout tailnetCard;
     private Runnable tailnetPoll;
+    private boolean tailnetStarting;
+    private boolean pendingAutoOpenLogin;
+    private String tailnetStartError = "";
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -53,13 +61,35 @@ public final class MainActivity extends Activity {
             });
         }
         setContentView(root);
-        if (TailnetBridge.isAvailable() && TailnetBridge.hasSavedState(this)) {
-            worker.execute(() -> {
-                TailnetBridge.start(this);
-                runOnUiThread(this::refreshTailnetCard);
-            });
-        }
+        TailnetBridge.refreshLanTransport(this);
+        registerNetworkMonitor();
         home("");
+        if (TailnetBridge.isAvailable() && TailnetBridge.hasSavedState(this)) {
+            startEmbeddedTailnet(false);
+        }
+    }
+
+    private void registerNetworkMonitor() {
+        if (!TailnetBridge.isAvailable()) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) { syncTailnetNetworkAsync(); }
+                @Override public void onLinkPropertiesChanged(Network network, LinkProperties lp) { syncTailnetNetworkAsync(); }
+                @Override public void onLost(Network network) { syncTailnetNetworkAsync(); }
+            };
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (Throwable ignored) {
+            networkCallback = null;
+        }
+    }
+
+    private void syncTailnetNetworkAsync() {
+        if (!TailnetBridge.isAvailable() || isDestroyed() || tailnetWorker.isShutdown()) return;
+        try {
+            tailnetWorker.execute(() -> TailnetBridge.syncNetwork(getApplicationContext()));
+        } catch (Throwable ignored) {}
     }
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
@@ -119,42 +149,72 @@ public final class MainActivity extends Activity {
     private void renderTailnetCard() {
         if (tailnetCard == null || !TailnetBridge.isAvailable()) return;
         tailnetCard.removeAllViews();
+        TextView head = label(tailnetCard, "跨网连接 · 内嵌 Tailscale", 14, INK, 0);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+
+        if (tailnetStarting) {
+            label(tailnetCard, "正在启动内嵌 Tailscale…", 13, MUTED, 6);
+            stopTailnetPolling();
+            return;
+        }
+
         JSONObject st = TailnetBridge.status();
         String state = st.optString("state", "stopped");
         String ip = st.optString("ip", "");
         String account = st.optString("account", "");
         String loginUrl = st.optString("loginUrl", "");
         String err = st.optString("error", "");
-
-        TextView head = label(tailnetCard, "跨网连接 · 内嵌 Tailscale", 14, INK, 0);
-        head.setTypeface(Typeface.DEFAULT_BOLD);
+        if ("stopped".equals(state) && !tailnetStartError.isEmpty()) {
+            state = "error";
+            err = tailnetStartError;
+        }
 
         if ("running".equals(state)) {
+            tailnetStartError = "";
+            pendingAutoOpenLogin = false;
             String desc = "已就绪 · " + ip + (account.isEmpty() ? "" : " (" + account + ")");
             label(tailnetCard, desc, 13, 0xff28634e, 6);
             button(tailnetCard, "退出 Tailscale 账号", false, v -> {
-                worker.execute(() -> {
-                    TailnetBridge.logout();
-                    runOnUiThread(this::refreshTailnetCard);
+                tailnetStarting = true;
+                tailnetStartError = "";
+                pendingAutoOpenLogin = false;
+                renderTailnetCard();
+                tailnetWorker.execute(() -> {
+                    TailnetBridge.syncNetwork(getApplicationContext());
+                    JSONObject res = TailnetBridge.logout();
+                    runOnUiThread(() -> {
+                        tailnetStarting = false;
+                        if ("error".equals(res.optString("state", ""))) {
+                            tailnetStartError = res.optString("error", "退出失败");
+                        }
+                        refreshTailnetCard();
+                    });
                 });
             });
             stopTailnetPolling();
         } else if ("needs_login".equals(state)) {
+            tailnetStartError = "";
             label(tailnetCard, loginUrl.isEmpty()
                 ? "正在获取登录链接…"
                 : "首次跨网需登录你的 Tailscale 账号（免安装官方 App），登录后自动返回即可。", 13, 0xff8a5a18, 6);
             if (!loginUrl.isEmpty()) {
                 button(tailnetCard, "前往浏览器登录 Tailscale", true, v -> openExternalUrl(loginUrl));
+                if (pendingAutoOpenLogin) {
+                    pendingAutoOpenLogin = false;
+                    openExternalUrl(loginUrl);
+                }
             }
             scheduleTailnetPoll();
         } else if ("starting".equals(state)) {
             label(tailnetCard, "正在连接 Tailscale 协调网络…", 13, MUTED, 6);
             scheduleTailnetPoll();
         } else if ("error".equals(state)) {
+            pendingAutoOpenLogin = false;
             label(tailnetCard, "连接异常：" + (err.isEmpty() ? "请检查网络后重试" : err), 13, 0xff993921, 6);
             button(tailnetCard, "重试开启内嵌跨网", false, v -> startEmbeddedTailnet(true));
             stopTailnetPolling();
         } else {
+            pendingAutoOpenLogin = false;
             label(tailnetCard, "出门用 4G/5G 连电脑时开启，无需在手机另外下载 Tailscale。", 13, MUTED, 6);
             button(tailnetCard, "开启内嵌跨网连接", false, v -> startEmbeddedTailnet(true));
             stopTailnetPolling();
@@ -168,7 +228,7 @@ public final class MainActivity extends Activity {
             tailnetPoll = null;
             refreshTailnetCard();
         };
-        mainHandler.postDelayed(tailnetPoll, 1500);
+        mainHandler.postDelayed(tailnetPoll, 800);
     }
 
     private void refreshTailnetCard() {
@@ -177,29 +237,21 @@ public final class MainActivity extends Activity {
     }
 
     private void startEmbeddedTailnet(boolean autoOpenBrowser) {
-        if (!TailnetBridge.isAvailable()) return;
-        worker.execute(() -> {
-            TailnetBridge.start(this);
-            runOnUiThread(this::refreshTailnetCard);
-            if (!autoOpenBrowser) return;
-            for (int i = 0; i < 20 && !isDestroyed(); i++) {
-                JSONObject st = TailnetBridge.status();
-                String state = st.optString("state", "");
-                String url = st.optString("loginUrl", "");
-                if ("running".equals(state)) {
-                    runOnUiThread(this::refreshTailnetCard);
-                    return;
+        if (!TailnetBridge.isAvailable() || tailnetStarting) return;
+        tailnetStarting = true;
+        tailnetStartError = "";
+        pendingAutoOpenLogin = autoOpenBrowser;
+        renderTailnetCard();
+        tailnetWorker.execute(() -> {
+            JSONObject res = TailnetBridge.start(getApplicationContext());
+            runOnUiThread(() -> {
+                tailnetStarting = false;
+                if ("error".equals(res.optString("state", ""))) {
+                    tailnetStartError = res.optString("error", "启动失败");
+                    pendingAutoOpenLogin = false;
                 }
-                if ("needs_login".equals(state) && !url.isEmpty()) {
-                    runOnUiThread(() -> {
-                        refreshTailnetCard();
-                        openExternalUrl(url);
-                    });
-                    return;
-                }
-                try { Thread.sleep(400); } catch (InterruptedException ignored) { return; }
-            }
-            runOnUiThread(this::refreshTailnetCard);
+                refreshTailnetCard();
+            });
         });
     }
 
@@ -347,6 +399,7 @@ public final class MainActivity extends Activity {
                         else editor.remove("lanAddress");
                         if (pairing.tailnetAddress != null) editor.putString("tailnetAddress", pairing.tailnetAddress);
                         else editor.remove("tailnetAddress");
+                        editor.putBoolean("preferTailnet", pairing.pairedViaTailnet);
                         editor.apply();
                         open(pairing.address);
                         return;
@@ -384,8 +437,9 @@ public final class MainActivity extends Activity {
             try {
                 String lan = prefs.getString("lanAddress", null);
                 String tailnet = prefs.getString("tailnetAddress", null);
+                boolean preferTailnet = prefs.getBoolean("preferTailnet", false);
                 if (lan == null && tailnet == null) lan = address;
-                RoomClient client = new RoomClient(lan, tailnet, pin, prefs.getString("token", ""));
+                RoomClient client = new RoomClient(lan, tailnet, pin, prefs.getString("token", ""), preferTailnet);
                 nativeRoom = new RoomScreen(this, client, this::home);
                 root.addView(nativeRoom);
                 nativeRoom.resume();
@@ -438,6 +492,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onResume() {
         super.onResume();
+        syncTailnetNetworkAsync();
         if (nativeRoom != null) nativeRoom.resume();
         if (tailnetCard != null) refreshTailnetCard();
     }
@@ -448,8 +503,16 @@ public final class MainActivity extends Activity {
             .setPositiveButton("返回", (d, w) -> home("")).show();
     }
     @Override protected void onDestroy() {
+        if (networkCallback != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+            } catch (Throwable ignored) {}
+            networkCallback = null;
+        }
         clear();
         worker.shutdownNow();
+        tailnetWorker.shutdownNow();
         super.onDestroy();
     }
 }

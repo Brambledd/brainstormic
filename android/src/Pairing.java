@@ -19,6 +19,7 @@ final class Pairing {
     final String tailnetAddress;
     final String pin;
     private final String code;
+    volatile boolean pairedViaTailnet;
 
     private Pairing(String lanAddress, String tailnetAddress, String code, String pin) {
         this.lanAddress = lanAddress;
@@ -74,8 +75,10 @@ final class Pairing {
 
     String login() throws IOException {
         if (pin != null) {
-            String token = new RoomClient(lanAddress, tailnetAddress, pin, code).request("/pair", "{}").optString("token");
+            RoomClient client = new RoomClient(lanAddress, tailnetAddress, pin, code);
+            String token = client.request("/pair", "{}").optString("token");
             if (!token.matches("[a-f0-9]{64}")) throw new IOException("Invalid pairing response");
+            pairedViaTailnet = client.isPreferringTailnet();
             return token;
         }
         HttpURLConnection request = (HttpURLConnection) new URL("http://" + address + "/api/phone/login")

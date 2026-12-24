@@ -1,5 +1,6 @@
 import { closeAllPopovers, renderContextTray, renderMembersPopover, restoreSessionDraft, saveSessionDraft, updatePrimaryButton } from './composer.js';
 import { syncMail } from './room-mail.js';
+import { updateLineageTopbarBadge } from './lineage-map.js';
 import {
   clearTelemetry,
   renderDecisionLedger,
@@ -38,7 +39,7 @@ import {
 } from './timeline.js';
 import { invalidateVisualCache } from './visuals.js';
 import { scheduleWorkflowPreview, syncWorkflowMonitor } from './workflow.js';
-import { renderGoalSupervisorBar, syncGoalProposalCards } from './goal.js';
+import { clearDismissedGoalBar, renderGoalSupervisorBar, syncGoalProposalCards } from './goal.js';
 
 export function applyStateSync(snapshot, patch = false) {
   const prevWorkspaceId = state.workspaceId;
@@ -309,6 +310,7 @@ export function handleWireEvent(ev) {
       });
       if (wsId === state.workspaceId) {
         state.sessions = ev.sessions || [];
+        updateLineageTopbarBadge();
         syncMail();
         const current = state.sessions.find((s) => s.id === state.sessionId);
         const waiting = current?.activity === 'waiting';
@@ -465,8 +467,8 @@ export function handleWireEvent(ev) {
 
     case 'goal_update':
       state.goal = ev.goal || {};
-      if (state.goal?.activeGoal?.status === 'running') {
-        state.dismissedGoalBarId = null;
+      if (state.goal?.activeGoal?.status === 'running' || state.goal?.activeGoal?.status === 'paused') {
+        clearDismissedGoalBar(state.sessionId, state.goal.activeGoal.id);
       }
       renderGoalSupervisorBar();
       syncGoalProposalCards();

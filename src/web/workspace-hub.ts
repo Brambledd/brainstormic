@@ -131,10 +131,17 @@ export class WorkspaceHub {
   private readonly startupRootPath: string;
   private readonly worktreeRegistryDir?: string;
   private phoneLinkProvider?: (workspaceId: string, sessionId: string) => PhoneLinkSummary | null;
+  private phoneVisibleRoomProvider?: () => { readonly workspaceId: string; readonly sessionId: string } | null;
   private disposed = false;
 
   setPhoneLinkProvider(provider: (workspaceId: string, sessionId: string) => PhoneLinkSummary | null): void {
     this.phoneLinkProvider = provider;
+  }
+
+  setPhoneVisibleRoomProvider(
+    provider: () => { readonly workspaceId: string; readonly sessionId: string } | null,
+  ): void {
+    this.phoneVisibleRoomProvider = provider;
   }
   private workspaceListScheduled = false;
 
@@ -240,7 +247,145 @@ export class WorkspaceHub {
         if (room) set.add(room);
       }
     }
+    const phoneActive = this.phoneVisibleRoomProvider?.();
+    if (phoneActive && phoneActive.workspaceId === runtime.id) {
+      const phoneRoom = runtime.rooms.get(phoneActive.sessionId);
+      if (phoneRoom) set.add(phoneRoom);
+    }
     return set;
+  }
+
+  /**
+   * Resolve a room for the paired mobile client without mutating any desktop
+   * browser view binding or changing the desktop's active room selection.
+   */
+  resolvePhoneRoom(
+    workspaceId: string,
+    sessionId: string,
+    requireWritableRoot = false,
+  ): { readonly runtime: WorkspaceRuntime; readonly room: BrainstormRoom; readonly workspaceName: string } {
+    if (this.disposed) {
+      throw new RequestError(409, '服务正在关闭。');
+    }
+    const rec = this.registry.getById(workspaceId);
+    if (!rec) {
+      throw new RequestError(404, '工作区不存在或已被移除。', 'WORKSPACE_NOT_FOUND');
+    }
+    if (requireWritableRoot) {
+      const idCheck = verifyRecordIdentity(rec);
+      if (!idCheck.ok) {
+        throw new RequestError(409, idCheck.reason || '工作区目录不可用，已阻止写入操作。', 'WORKSPACE_UNAVAILABLE');
+      }
+    }
+    const runtime = this.ensureRuntime(workspaceId);
+    if (runtime.draining || runtime.disposed) {
+      throw new RequestError(409, '目标工作区已移除或正在关闭。', 'WORKSPACE_REMOVED');
+    }
+    const room = sessionId ? runtime.resolveRoom(sessionId) : runtime.pickDefaultRoom();
+    if (!room || !room.isAcceptingWork) {
+      throw new RequestError(404, '讨论室不存在或已关闭。', 'SESSION_NOT_FOUND');
+    }
+    return { runtime, room, workspaceName: rec.name };
+  }
+
+  /**
+   * Create a new standard session in the specified workspace on behalf of the
+   * paired mobile client without altering any desktop browser view.
+   */
+  createPhoneSession(
+    workspaceId: string,
+    requestId?: string,
+  ): { readonly runtime: WorkspaceRuntime; readonly room: BrainstormRoom; readonly workspaceName: string } {
+    if (this.disposed) {
+      throw new RequestError(409, '服务正在关闭。');
+    }
+    const receiptKey = requestId ? JSON.stringify(['__phone__', workspaceId, requestId]) : '';
+    if (receiptKey) {
+      const hit = this.createSessionReceipts.get(receiptKey);
+      if (hit) {
+        return this.resolvePhoneRoom(hit.workspaceId, hit.sessionId, false);
+      }
+    }
+    const rec = this.registry.getById(workspaceId);
+    if (!rec) {
+      throw new RequestError(404, '目标工作区不存在或已被移除。', 'WORKSPACE_NOT_FOUND');
+    }
+    const idCheck = verifyRecordIdentity(rec);
+    if (!idCheck.ok) {
+      throw new RequestError(409, idCheck.reason || '工作区目录不可用，无法创建讨论室。', 'WORKSPACE_UNAVAILABLE');
+    }
+    const runtime = this.ensureRuntime(workspaceId);
+    if (runtime.draining || runtime.disposed) {
+      throw new RequestError(409, '目标工作区正在移除中。', 'WORKSPACE_REMOVED');
+    }
+    const room = runtime.createRoom();
+    if (receiptKey) {
+      this.createSessionReceipts.set(receiptKey, { workspaceId, sessionId: room.sessionId });
+      if (this.createSessionReceipts.size > 200) {
+        this.createSessionReceipts.delete(this.createSessionReceipts.keys().next().value!);
+      }
+    }
+    runtime.scheduleActivity();
+    this.broadcastSessionList(runtime);
+    this.scheduleWorkspaceListBroadcast();
+    return { runtime, room, workspaceName: rec.name };
+  }
+
+  /**
+   * List sessions in a workspace for the mobile client, merging persisted
+   * sessions with any live in-memory empty rooms so newly created rooms appear
+   * immediately in the phone drawer.
+   */
+  getPhoneWorkspaceSessions(workspaceId: string): {
+    readonly workspaceName: string;
+    readonly sessions: Array<{
+      readonly id: string;
+      readonly title: string;
+      readonly updatedAt: number;
+      readonly messageCount: number;
+      readonly preview: string;
+      readonly activity: string;
+    }>;
+  } {
+    const listing = this.getWorkspaceSessions(workspaceId);
+    const rec = this.registry.getById(workspaceId);
+    const merged = new Map<
+      string,
+      { id: string; title: string; updatedAt: number; messageCount: number; preview: string; activity: string }
+    >();
+    for (const s of listing.sessions) {
+      merged.set(s.id, {
+        id: s.id,
+        title: s.displayTitle || s.title || '新讨论室',
+        updatedAt: s.updatedAt,
+        messageCount: s.messageCount,
+        preview: (s.preview || '').slice(0, 120),
+        activity: s.activity || 'idle',
+      });
+    }
+    const runtime = this.runtimes.get(workspaceId);
+    if (runtime) {
+      for (const [id, room] of runtime.rooms) {
+        if (runtime.deleting.has(id) || !room.isAcceptingWork || merged.has(id)) continue;
+        const msgs = room.getMessages();
+        const last = msgs[msgs.length - 1];
+        merged.set(id, {
+          id,
+          title: room.getTitle() || '新讨论室',
+          updatedAt: last?.timestamp ?? Date.now(),
+          messageCount: msgs.length,
+          preview: (last?.content ?? '').slice(0, 120),
+          activity: runtime.busy(room) ? 'running' : 'idle',
+        });
+      }
+    }
+    const sessions = [...merged.values()]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 100);
+    return {
+      workspaceName: rec?.name || workspaceId,
+      sessions,
+    };
   }
 
   private ensureRuntime(workspaceId: string): WorkspaceRuntime {

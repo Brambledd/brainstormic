@@ -1,5 +1,6 @@
 package com.brainstormic.companion;
 
+import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -21,19 +22,32 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class RoomClient {
+    private static final String TAG = "BsPhone";
+    private static final long LAN_COOLDOWN_MS = 60_000L;
     private final String lanAddress, tailnetAddress, pin, token;
     private final SSLSocketFactory sockets;
     private volatile boolean preferTailnet;
+    private volatile long lastLanFailAt;
 
     static final class Expired extends IOException {}
-    static final class Rejected extends IOException {}
+    static final class Rejected extends IOException {
+        final int status;
+        Rejected(int status, String message) {
+            super(message != null && !message.isEmpty() ? message : "操作未执行");
+            this.status = status;
+        }
+    }
     static final class TailnetLoginRequired extends IOException {}
 
     RoomClient(String address, String pin, String token) throws IOException {
-        this(address, null, pin, token);
+        this(address, null, pin, token, false);
     }
 
     RoomClient(String lanAddress, String tailnetAddress, String pin, String token) throws IOException {
+        this(lanAddress, tailnetAddress, pin, token, false);
+    }
+
+    RoomClient(String lanAddress, String tailnetAddress, String pin, String token, boolean initialPreferTailnet) throws IOException {
         if ((lanAddress == null || lanAddress.isEmpty()) && (tailnetAddress == null || tailnetAddress.isEmpty())) {
             throw new IOException("Missing target address");
         }
@@ -41,7 +55,11 @@ final class RoomClient {
         this.tailnetAddress = (tailnetAddress != null && !tailnetAddress.isEmpty()) ? tailnetAddress : null;
         this.pin = pin;
         this.token = token;
-        this.preferTailnet = (this.lanAddress == null);
+        boolean cellularTailnet = this.tailnetAddress != null
+            && TailnetBridge.isRunning()
+            && !TailnetBridge.hasLanTransport();
+        this.preferTailnet = (this.lanAddress == null)
+            || (this.tailnetAddress != null && (initialPreferTailnet || cellularTailnet));
         if (pin == null || !pin.matches("[0-9a-f]{64}")) throw new IOException("Missing certificate pin");
         byte[] fingerprint = new byte[32];
         for (int i = 0; i < fingerprint.length; i++)
@@ -90,7 +108,20 @@ final class RoomClient {
             }
             int status = conn.getResponseCode();
             if (status == 401) throw new Expired();
-            if (status != 200) throw new Rejected();
+            if (status != 200) {
+                String errMsg = "";
+                try (InputStream errStream = conn.getErrorStream()) {
+                    if (errStream != null) {
+                        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                        byte[] chunk = new byte[2048];
+                        int n;
+                        while ((n = errStream.read(chunk)) != -1 && buf.size() < 16384) buf.write(chunk, 0, n);
+                        JSONObject errJson = new JSONObject(buf.toString("UTF-8"));
+                        errMsg = errJson.optString("error", "");
+                    }
+                } catch (Throwable ignored) {}
+                throw new Rejected(status, errMsg);
+            }
             try (InputStream in = conn.getInputStream()) {
                 ByteArrayOutputStream buffer = new ByteArrayOutputStream();
                 byte[] chunk = new byte[8192];
@@ -102,19 +133,35 @@ final class RoomClient {
                 return new JSONObject(buffer.toString("UTF-8"));
             }
         } catch (JSONException e) { throw new IOException(e); }
-        finally { conn.disconnect(); }
+    }
+
+    boolean isPreferringTailnet() {
+        return preferTailnet;
     }
 
     private JSONObject tailnetRequest(String path, String json) throws IOException {
         if (TailnetBridge.isRunning()) {
-            JSONObject res = TailnetBridge.request(tailnetAddress, path, pin, token, json, 8000);
+            long t0 = System.currentTimeMillis();
+            JSONObject res = TailnetBridge.request(tailnetAddress, path, pin, token, json, 14000);
+            long elapsed = System.currentTimeMillis() - t0;
             String code = res.optString("code", "");
-            if ("expired".equals(code)) throw new Expired();
-            if ("rejected".equals(code)) throw new Rejected();
-            if ("tls".equals(code)) throw new SSLException(res.optString("error", "TLS pin mismatch"));
+            if ("expired".equals(code)) {
+                Log.i(TAG, path + " via=tailnet ms=" + elapsed + " expired");
+                throw new Expired();
+            }
+            if ("rejected".equals(code)) {
+                Log.i(TAG, path + " via=tailnet ms=" + elapsed + " rejected=" + res.optInt("status", 409));
+                throw new Rejected(res.optInt("status", 409), res.optString("error", ""));
+            }
+            if ("tls".equals(code)) {
+                Log.w(TAG, path + " via=tailnet ms=" + elapsed + " tls=" + res.optString("error"));
+                throw new SSLException(res.optString("error", "TLS pin mismatch"));
+            }
             if (res.optInt("status", 0) != 200) {
+                Log.w(TAG, path + " via=tailnet ms=" + elapsed + " err=" + res.optString("error"));
                 throw new IOException(res.optString("error", "Tailnet request failed"));
             }
+            Log.i(TAG, path + " via=tailnet ms=" + elapsed + " ok");
             try {
                 return new JSONObject(res.optString("body", "{}"));
             } catch (JSONException e) {
@@ -134,14 +181,25 @@ final class RoomClient {
         }
     }
 
+    private boolean shouldSkipLanRetry() {
+        if (lanAddress == null) return true;
+        if (!TailnetBridge.hasLanTransport()) return true;
+        return lastLanFailAt > 0 && (System.currentTimeMillis() - lastLanFailAt) < LAN_COOLDOWN_MS;
+    }
+
     JSONObject request(String path, String json) throws IOException {
         boolean hasBoth = (lanAddress != null && tailnetAddress != null);
         if (!preferTailnet && lanAddress != null) {
+            long t0 = System.currentTimeMillis();
             try {
-                return directRequest(lanAddress, path, json, hasBoth ? 2200 : 4500);
+                JSONObject res = directRequest(lanAddress, path, json, hasBoth ? 1200 : 4500);
+                Log.i(TAG, path + " via=lan ms=" + (System.currentTimeMillis() - t0) + " ok");
+                return res;
             } catch (Expired | Rejected | SSLException fatal) {
                 throw fatal;
             } catch (IOException lanErr) {
+                lastLanFailAt = System.currentTimeMillis();
+                Log.w(TAG, path + " via=lan ms=" + (lastLanFailAt - t0) + " fail");
                 if (tailnetAddress == null) throw lanErr;
                 JSONObject res = tailnetRequest(path, json);
                 preferTailnet = true;
@@ -153,12 +211,15 @@ final class RoomClient {
         } catch (Expired | Rejected | SSLException fatal) {
             throw fatal;
         } catch (IOException tailnetErr) {
-            if (lanAddress == null) throw tailnetErr;
+            if (shouldSkipLanRetry()) throw tailnetErr;
+            long t0 = System.currentTimeMillis();
             try {
-                JSONObject res = directRequest(lanAddress, path, json, 2500);
+                JSONObject res = directRequest(lanAddress, path, json, 1400);
                 preferTailnet = false;
+                Log.i(TAG, path + " via=lan-fallback ms=" + (System.currentTimeMillis() - t0) + " ok");
                 return res;
             } catch (IOException lanErr) {
+                lastLanFailAt = System.currentTimeMillis();
                 throw tailnetErr;
             }
         }

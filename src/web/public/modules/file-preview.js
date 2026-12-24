@@ -356,6 +356,7 @@ function bindRevealButton(snapshotRef) {
         method: 'POST',
         body: JSON.stringify({ messageId: snapshotRef.messageId, reference: snapshotRef.fileRef }),
       });
+      toast('已在系统文件管理器中打开');
     } catch (err) {
       toast(
         err.status === 405

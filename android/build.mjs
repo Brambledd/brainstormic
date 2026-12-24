@@ -33,6 +33,11 @@ const requestedAbis = (process.env.BRAINSTORMIC_ANDROID_ABIS || '')
   .map(s => s.trim())
   .filter(Boolean);
 const output = process.env.BRAINSTORMIC_APK_OUT || 'release/Brainstormic-Android-preview.apk';
+const stagedAssets = join(dir, 'assets');
+mkdirSync(stagedAssets, { recursive: true });
+cpSync('assets', stagedAssets, { recursive: true });
+cpSync('../src/web/public/markdown.js', join(stagedAssets, 'markdown.js'));
+cpSync('../src/web/public/vendor/katex', join(stagedAssets, 'vendor', 'katex'), { recursive: true });
 android('aapt2', 'compile', '--dir', 'res', '-o', join(dir, 'res.zip'));
 android('aapt2', 'link', '-I', platform, '--manifest', 'AndroidManifest.xml', '-o', unsigned, join(dir, 'res.zip'));
 java('javac', '-encoding', 'UTF-8', '-source', '8', '-target', '8', '-bootclasspath', join(tools, 'core-lambda-stubs.jar') + delimiter + platform,
@@ -61,7 +66,7 @@ if (existsSync(jniSource)) {
     console.log('Bundling native tsnet ABIs:', abis.join(', '));
   }
 }
-java('jar', 'uf', unsigned, '-C', dir, 'classes.dex', '-C', '.', 'NOTICE.txt', ...nativeArgs);
+java('jar', 'uf', unsigned, '-C', dir, 'classes.dex', '-C', dir, 'assets', '-C', '.', 'NOTICE.txt', ...nativeArgs);
 android('zipalign', '-p', '4', unsigned, aligned);
 const keyDir = join(homedir(), '.android');
 mkdirSync(keyDir, { recursive: true });

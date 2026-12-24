@@ -5,6 +5,7 @@ import { bindMessageTools, registerMessageTools, resetMessageTools } from './mes
 import { renderLiveText, renderMarkdown } from '../markdown.js';
 import { renderMermaidBlocks } from './mermaid.js';
 import { bindReceiptQuote, openMail, renderReceipts } from './room-mail.js';
+import { openLineageMap, updateLineageTopbarBadge } from './lineage-map.js';
 import { registerFileReferences, resetFilePreview } from './file-preview.js';
 import { minimap } from './minimap.js';
 import { scrollController } from './scroll-controller.js';
@@ -262,6 +263,7 @@ export function renderHeaderAndConsole() {
       el.btnCopySessionId.classList.add('hidden');
     }
   }
+  updateLineageTopbarBadge();
 
   const busy = state.isBusy || state.activeTurns.size > 0;
   if (state.executionRootId !== 'primary' && state.executionAvailable === false) {
@@ -852,6 +854,27 @@ function appendMessageCard(msg, scroll = true, retained) {
       ? `<div class="msg-quote-block"><span class="msg-quote-ref">↩ 引用${quoteData.senderName ? ` ${escapeAttr(quoteData.senderName)}` : ''}${quoteData.seq != null ? ` #${String(quoteData.seq).padStart(3, '0')}` : ''}${quoteData.kind === 'selection' ? ' · 用户摘录' : quoteData.kind === 'receipt' ? ' · 跨室回执' : ''}${quoteData.truncated ? ' · 已按预算截断' : ''}</span><span class="msg-quote-text">「${escapeAttr(quoteData.excerpt.slice(0, 300))}」</span></div>`
       : '';
 
+  const branchRefData = msg.meta?.branchRef;
+  const branchRefHtml =
+    branchRefData && branchRefData.sourceSessionId && branchRefData.snapshot
+      ? (() => {
+          const fromTag = `#${String(branchRefData.fromSeq).padStart(3, '0')}`;
+          const toTag = `#${String(branchRefData.toSeq).padStart(3, '0')}`;
+          const rangeText = branchRefData.fromSeq === branchRefData.toSeq ? fromTag : `${fromTag}~${toTag}`;
+          const lcaTag = `#${String(branchRefData.lcaSeq).padStart(3, '0')}`;
+          const countText = `${branchRefData.includedCount ?? branchRefData.messageCount}/${branchRefData.messageCount} 条`;
+          const truncText = branchRefData.truncated ? ' · 按预算截断' : '';
+          return `<details class="msg-branch-ref-block">
+            <summary class="msg-branch-ref-head">
+              <span class="msg-branch-ref-tag">⎇ 跨分支参考 · ${escapeAttr(branchRefData.sourceTitle || branchRefData.sourceSessionId)}</span>
+              <span class="msg-branch-ref-meta">分叉点 ${lcaTag} 后 ${rangeText}（${countText}${truncText}）</span>
+              <button type="button" class="msg-branch-ref-map-btn" data-open-lineage="${escapeAttr(branchRefData.sourceSessionId)}">地图中查看</button>
+            </summary>
+            <pre class="msg-branch-ref-snapshot">${escapeAttr(branchRefData.snapshot)}</pre>
+          </details>`;
+        })()
+      : '';
+
   const proc = msg.meta?.process;
   let processHtml = '';
   if (proc && (proc.thinking || proc.thinkingTokens || (proc.steps && proc.steps.length > 0))) {
@@ -936,6 +959,7 @@ function appendMessageCard(msg, scroll = true, retained) {
       </div>
     </div>
     ${quoteHtml}
+    ${branchRefHtml}
     ${processHtml}
     <div class="md-body">${msg.meta?.evaluation && msg.meta?.runId && turnStatus !== 'failed' && turnStatus !== 'canceled'
       ? '<details><summary>查看评审原文</summary><pre>' + escapeAttr(msg.content) + '</pre></details>'
@@ -998,6 +1022,13 @@ function appendMessageCard(msg, scroll = true, retained) {
       minimap.scheduleRefresh();
     });
   }
+
+  card.querySelector('[data-open-lineage]')?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const sid = e.currentTarget.dataset.openLineage;
+    openLineageMap({ focusSessionId: sid });
+  });
 
   card.querySelector('[data-hover="fork"]')?.addEventListener('click', async () => {
     if (!state.sessionId) return;

@@ -179,7 +179,6 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
         : s.mailUnread ? '<span class="mail-badge">' + Number(s.mailUnread) + ' 未读</span>' : ''}
       <div class="session-item-actions">${actionsHtml}</div>
     </div>
-    <div class="session-item-preview"></div>
     <div class="session-item-meta">
       ${activity ? `<span class="session-activity ${s.activity}">${activity}</span>` : `<span class="session-dots">${dotsHtml}</span>`}
       ${s.executionRootId && s.executionRootId !== 'primary' ? `<span class="session-wt-badge${s.worktreeAvailable === false ? ' removed' : ''}" title="${escapeAttr(s.worktreeBranch || s.executionRootId)}">${escapeAttr((s.worktreeBranch || s.executionRootId).replace(/^brainstormic\//, ''))}${s.worktreeAvailable === false ? '·已移除' : ''}</span>` : ''}
@@ -199,7 +198,6 @@ function buildSessionCard(s, { workspaceId = state.workspaceId, isCurrentWorkspa
     if (badge) badge.title = state.worktree.rootPath || state.cwd || badge.title;
   }
   item.querySelector('.session-item-title').textContent = s.displayTitle || '新讨论室';
-  item.querySelector('.session-item-preview').textContent = s.messageCount ? s.preview || '' : '';
 
   item.addEventListener('click', async (e) => {
     const actBtn = e.target.closest('[data-act]');

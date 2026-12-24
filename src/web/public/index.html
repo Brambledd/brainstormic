@@ -11,6 +11,7 @@
     <link rel="stylesheet" href="/room-mail.css" />
     <link rel="stylesheet" href="/pass.css" />
     <link rel="stylesheet" href="/discussion.css" />
+    <link rel="stylesheet" href="/lineage-map.css" />
   </head>
   <body>
     <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -34,6 +35,7 @@
       <symbol id="i-pen" viewBox="0 0 24 24"><path d="m4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1zM14 6l4 4"/></symbol>
       <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></symbol>
       <symbol id="i-git" viewBox="0 0 24 24"><path d="M6 3v12m0 0q12 0 12-6"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></symbol>
+      <symbol id="i-lineage" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 12h3.5q2 0 2-3t1.5-3M12 12q2 0 2 3t1.5 3"/></symbol>
       <symbol id="i-doc" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h5"/></symbol>
       <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-5L3 9m0-5v5h5M4 13a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/></symbol>
     </svg>
@@ -61,6 +63,11 @@
             新讨论室
           </button>
           <button id="btn-copy-session-id" class="session-id-pill hidden" type="button" title="点击复制完整 Session ID"></button>
+          <button id="btn-lineage-map" class="lineage-map-btn hidden" type="button" title="打开会话分叉管理地图（查看谱系树并跨分支输入提示词）">
+            <svg class="icon" aria-hidden="true"><use href="#i-lineage"/></svg>
+            <span>分叉地图</span>
+            <span class="lineage-map-count hidden" id="lineage-map-count"></span>
+          </button>
           <button id="btn-env-pill" class="topbar-env-pill hidden" type="button" title="当前工作区与运行环境，点击切换"></button>
           <button id="btn-phone-pill" class="topbar-phone-pill hidden" type="button" title="当前讨论室手机连接状态，点击管理或撤销"></button>
         </div>

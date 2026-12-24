@@ -21,6 +21,7 @@ import type {
   DecisionLedger,
   Message,
   ModelTokenBreakdown,
+  SessionBranchRefSummary,
   SessionCompaction,
   SessionMeta,
   SessionRecord,
@@ -29,6 +30,7 @@ import type {
   TurnRecord,
   TurnStatus,
 } from './types.js';
+import { isMessageBranchRef } from './lineage.js';
 
 const GREETING_ONLY_RE = /^(?:你好|您好|hi|hello|hey|在吗|测试|test|ping|ok|好的)[!！。.?？\s]*$/i;
 // A leading `@handle` in any script (handles are not restricted to ASCII) — not an email's `@`.
@@ -119,7 +121,7 @@ function isSafeSessionId(sessionId: string): boolean {
   return /^(?!\.\.?$)[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(sessionId) && !sessionId.includes('..');
 }
 
-const SESSION_INDEX_VERSION = 2;
+const SESSION_INDEX_VERSION = 3;
 const SESSION_INDEX_FILE = '.session-index.json';
 const TAIL_ANCHOR_BYTES = 64;
 
@@ -133,6 +135,7 @@ interface SessionIndexEntry {
   messageCount: number;
   lastMessageTimestamp?: number;
   participants: string[];
+  branchRefs: SessionBranchRefSummary[];
   seenFirstUser: boolean;
   firstUserTitle: string | null;
   hasSubstantiveUser: boolean;
@@ -190,6 +193,7 @@ export class SessionStore {
         this.index.set(id, {
           ...entry,
           participants: Array.isArray(entry.participants) ? [...entry.participants] : [],
+          branchRefs: Array.isArray(entry.branchRefs) ? [...entry.branchRefs] : [],
         });
       }
     } catch {
@@ -247,6 +251,28 @@ export class SessionStore {
           const prefix = m.role === 'user' ? 'You: ' : `${m.senderName}: `;
           const previewLine = `${prefix}${flat}`;
           entry.lastPreview = previewLine.length > 56 ? `${previewLine.slice(0, 56).trimEnd()}…` : previewLine;
+        }
+      }
+      const rawRef = m.meta?.branchRef;
+      if (isMessageBranchRef(rawRef)) {
+        const ownerId = entry.meta?.id;
+        if (!ownerId || rawRef.targetSessionId === ownerId) {
+          if (!entry.branchRefs.some((r) => r.messageId === m.id)) {
+            const promptFlat = m.content.replace(/\s+/g, ' ').trim();
+            entry.branchRefs.push({
+              messageId: m.id,
+              seq: m.seq,
+              targetSessionId: rawRef.targetSessionId,
+              sourceSessionId: rawRef.sourceSessionId,
+              sourceTitle: rawRef.sourceTitle,
+              lcaSeq: rawRef.lcaSeq,
+              fromSeq: rawRef.fromSeq,
+              toSeq: rawRef.toSeq,
+              messageCount: rawRef.messageCount,
+              promptPreview: promptFlat.length > 80 ? `${promptFlat.slice(0, 80).trimEnd()}…` : promptFlat,
+              timestamp: m.timestamp,
+            });
+          }
         }
       }
     }
@@ -320,6 +346,7 @@ export class SessionStore {
         const entry: SessionIndexEntry = {
           ...prev,
           participants: [...prev.participants],
+          branchRefs: [...prev.branchRefs],
         };
         const consumed = this.consumeJournalChunk(entry, chunk.subarray(anchorLen));
         const totalChunkConsumed = anchorLen + consumed;
@@ -344,6 +371,7 @@ export class SessionStore {
       meta: null,
       messageCount: 0,
       participants: [],
+      branchRefs: [],
       seenFirstUser: false,
       firstUserTitle: null,
       hasSubstantiveUser: false,
@@ -375,6 +403,7 @@ export class SessionStore {
       candidateTitle ||
       (entry.meta.pinnedBrief?.trim() ? deriveSessionTitle(entry.meta.pinnedBrief) : null) ||
       '新讨论室';
+    const ownedBranchRefs = entry.branchRefs.filter((r) => r.targetSessionId === entry.meta!.id);
     return {
       ...entry.meta,
       updatedAt: Math.max(entry.lastMessageTimestamp ?? 0, entry.meta.updatedAt),
@@ -382,6 +411,7 @@ export class SessionStore {
       preview: entry.lastPreview ?? '尚无对话内容',
       messageCount: entry.messageCount,
       participants: [...entry.participants],
+      ...(ownedBranchRefs.length > 0 ? { branchRefs: ownedBranchRefs } : {}),
     };
   }
 

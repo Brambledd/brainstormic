@@ -29,6 +29,7 @@ import {
   setRightPanelMode,
 } from './modules/inspector.js';
 import { connectSse } from './modules/sse.js';
+import { bindLineageMapEvents } from './modules/lineage-map.js';
 import { openWorkflow, openWorkflowRun } from './modules/workflow.js';
 import { getRoomAgents, state, toast } from './modules/state.js';
 import { bindStudioEvents, closeNodeStudio, initStudio, openNodeStudio, openRolePresets } from './modules/studio.js';
@@ -115,6 +116,7 @@ bindTimelineEvents();
 bindInspectorEvents();
 bindComposerEvents();
 bindStudioEvents();
+bindLineageMapEvents();
 document.getElementById('btn-workflows').addEventListener('click', () => {
   closeAllPopovers();
   openWorkflow();

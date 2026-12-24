@@ -47,6 +47,7 @@ import type { ExternalReceiptInput, GoalState, ResumeGoalOptions, SessionGoalSna
 import { DEFAULT_CONTEXT_POLICY, resolveSecretValue } from './config.js';
 import { PassLoopTracker } from './guards.js';
 import { TurnInboxManager } from './inbox.js';
+import { formatUserMessagePayload } from './lineage.js';
 import { extractDecisionLedger, mergeLedgerIntoPinnedBrief } from './ledger.js';
 import { loadProjectMemory } from './memory.js';
 import { changeMemory, digest, evidence, suggestMemory, readMemories, readEvidence, recallMemories, type MemoryInput } from './memory-store.js';
@@ -85,6 +86,7 @@ import {
   type InboxItem,
   type InboxPriority,
   type Message,
+  type MessageBranchRef,
   type MessageQuote,
   type NativeSessionBinding,
   type PermissionMode,
@@ -942,6 +944,15 @@ export class BrainstormRoom {
 
   getMessages(): readonly Message[] {
     return this.messages;
+  }
+
+  /** Readonly committed snapshot of this room (never includes live streaming drafts). */
+  getCommittedSessionRecord(): SessionRecord {
+    return {
+      meta: { ...this.meta },
+      messages: [...this.messages],
+      agentStates: {},
+    };
   }
 
   getConfig(): BrainstormConfig {
@@ -1917,6 +1928,7 @@ export class BrainstormRoom {
     quote?: MessageQuote,
     images?: Message['images'],
     attachments?: Message['attachments'],
+    branchRef?: MessageBranchRef,
   ): Promise<void> {
     // Checked before joining the queue as well as after leaving it: a room that is
     // sealing must not be left with a steer that only fails once it reaches the front.
@@ -1948,7 +1960,7 @@ export class BrainstormRoom {
         // room was being switched: run the stale steer now would be a surprise.
         throw new TaskNotAcceptedError('这条消息因房间切换已被取消，请重新发送。');
       }
-      await this.sendUserMessage(text, markAcquired, quote, images, attachments);
+      await this.sendUserMessage(text, markAcquired, quote, images, attachments, branchRef);
     } finally {
       // Never keep later steers waiting, even if this one was rejected before acquiring.
       markAcquired();
@@ -3818,6 +3830,7 @@ export class BrainstormRoom {
     quote?: MessageQuote,
     images?: Message['images'],
     attachments?: Message['attachments'],
+    branchRef?: MessageBranchRef,
   ): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) return;
@@ -3861,7 +3874,14 @@ export class BrainstormRoom {
           ...(images && { images }),
           ...(attachments && { attachments }),
           targets: initialTargets.map((a) => a.id),
-          ...(quote ? { meta: { quote } } : {}),
+          ...(quote || branchRef
+            ? {
+                meta: {
+                  ...(quote ? { quote } : {}),
+                  ...(branchRef ? { branchRef } : {}),
+                },
+              }
+            : {}),
         }).seq;
         onAcquired?.();
       },
@@ -3881,7 +3901,7 @@ export class BrainstormRoom {
    */
   async dispatchUserMessage(
     text: string,
-    options: { mode?: 'auto' | 'steer'; priority?: InboxPriority; quote?: MessageQuote } = {},
+    options: { mode?: 'auto' | 'steer'; priority?: InboxPriority; quote?: MessageQuote; branchRef?: MessageBranchRef } = {},
   ) {
     return this.acceptUserMessage(text, options).completion;
   }
@@ -3913,6 +3933,7 @@ export class BrainstormRoom {
     mode?: 'auto' | 'steer';
     priority?: InboxPriority;
     quote?: MessageQuote;
+    branchRef?: MessageBranchRef;
   } = {}) {
     const mode = options.mode ?? 'auto';
     const trimmed = text.trim();
@@ -3936,12 +3957,17 @@ export class BrainstormRoom {
           goalId: this.goalSnapshot.activeGoal.id,
           supervisorNote: true,
           ...(options.quote ? { quote: options.quote } : {}),
+          ...(options.branchRef ? { branchRef: options.branchRef } : {}),
         },
       });
       const resolvedAttach = attachments?.map((a) => readAttachment(this.memoryCwd, a));
+      const formattedSupervisor = formatUserMessagePayload(trimmed, {
+        ...(options.quote ? { quote: options.quote } : {}),
+        ...(options.branchRef ? { branchRef: options.branchRef, branchRefMode: 'full' } : {}),
+      });
       const supervisorText = resolvedAttach?.length
-        ? trimmed + attachmentInstructions(resolvedAttach, false)
-        : trimmed;
+        ? formattedSupervisor + attachmentInstructions(resolvedAttach, false)
+        : formattedSupervisor;
       this.goalSnapshot.activeGoal.supervisorNotes.push({
         seq: userMsg.seq,
         content: supervisorText,
@@ -3955,7 +3981,7 @@ export class BrainstormRoom {
         if (!agent) continue;
         const isHttp = agent.adapter === 'openai-api' || agent.adapter === 'anthropic-api';
         const noteBody =
-          trimmed +
+          formattedSupervisor +
           (resolvedAttach?.length ? attachmentInstructions(resolvedAttach, isHttp) : '');
         const ok = this.enqueueToRunningAgent(agent, {
           seq: userMsg.seq,
@@ -4009,7 +4035,7 @@ export class BrainstormRoom {
     }
     const busyTargets = resolvedTargets.filter(a => mode === 'auto' && this.busyTurnByAgent.has(a.id));
     const idleTargets = resolvedTargets.filter(a => !busyTargets.includes(a));
-    if (this.blindPhase === 'strict' && (idleTargets.length || options.quote || !resolved.hasExplicitTargets)) {
+    if (this.blindPhase === 'strict' && (idleTargets.length || options.quote || options.branchRef || !resolved.hasExplicitTargets)) {
       throw new TaskNotAcceptedError('严格盲发期间仅支持直接 @ 正在思考的成员递纸条，旁路与引用请等到交叉质询。');
     }
     if (this.hasRoundtableRunning() || this.config.permissionMode === 'read-only') {
@@ -4025,7 +4051,7 @@ export class BrainstormRoom {
     const images = options.images && saveImages(this.memoryCwd, options.images);
     const attachments = options.attachments && saveAttachments(this.memoryCwd, options.attachments);
     const completion = this.executeAcceptedMessage(trimmed, enabled, resolvedTargets, busyTargets, idleTargets,
-      resolved.hasExplicitTargets, mode, options.priority ?? 'normal', options.quote, images, attachments);
+      resolved.hasExplicitTargets, mode, options.priority ?? 'normal', options.quote, images, attachments, options.branchRef);
     return { inboxTargets: busyTargets.map(a => a.id), startedTargets: idleTargets.map(a => a.id), completion };
   }
 
@@ -4034,6 +4060,7 @@ export class BrainstormRoom {
     idleTargets: AgentConfig[], hasExplicitTargets: boolean, mode: 'auto' | 'steer', priority: InboxPriority, quote?: MessageQuote,
     images?: Message['images'],
     attachments?: Message['attachments'],
+    branchRef?: MessageBranchRef,
   ): Promise<{ mode: 'started' | 'concurrent' | 'inbox' | 'mixed' | 'steered'; inboxTargets: string[]; startedTargets: string[] }> {
     if (mode === 'steer') {
       const otherBusyNow = [...this.busyTurnByAgent.keys()].some(
@@ -4101,10 +4128,11 @@ export class BrainstormRoom {
                 ...(attachments && { attachments }),
                 targets: targetIds,
                 ...(asideAfterWait ? { phase: 'roundtable:aside' } : {}),
-                ...(quote || asideAfterWait
+                ...(quote || branchRef || asideAfterWait
                   ? {
                       meta: {
                         ...(quote ? { quote } : {}),
+                        ...(branchRef ? { branchRef } : {}),
                         ...(asideAfterWait ? { aside: true } : {}),
                       },
                     }
@@ -4120,13 +4148,13 @@ export class BrainstormRoom {
         }
       }
 
-      await this.steerUserMessage(trimmed, quote, images, attachments);
+      await this.steerUserMessage(trimmed, quote, images, attachments, branchRef);
       return { mode: 'steered', inboxTargets: [], startedTargets: resolvedTargets.map((a) => a.id) };
     }
 
     // Normal idle room start
     if (this.activeWaves.size === 0 && busyTargets.length === 0) {
-      await this.sendUserMessage(trimmed, undefined, quote, images, attachments);
+      await this.sendUserMessage(trimmed, undefined, quote, images, attachments, branchRef);
       return { mode: 'started', inboxTargets: [], startedTargets: idleTargets.map((a) => a.id) };
     }
 
@@ -4144,6 +4172,7 @@ export class BrainstormRoom {
     const userMsgMeta: Record<string, unknown> = {
       ...busyMeta,
       ...(quote ? { quote } : {}),
+      ...(branchRef ? { branchRef } : {}),
       ...(isRoundtableAside ? { aside: true } : {}),
     };
     const userMsg = this.addMessage({
@@ -4159,9 +4188,10 @@ export class BrainstormRoom {
     });
 
     const deliveredInboxIds: string[] = [];
-    const inboxContent = quote?.excerpt
-      ? `> [引用${quote.kind === 'selection' ? '·用户摘录' : ''}${quote.seq != null ? ` #${String(quote.seq).padStart(3, '0')}` : ''}${quote.senderName ? ` ${quote.senderName}` : ''}] ${quote.excerpt}\n\n${trimmed}`
-      : trimmed;
+    const inboxContent = formatUserMessagePayload(trimmed, {
+      ...(quote ? { quote } : {}),
+      ...(branchRef ? { branchRef, branchRefMode: 'full' } : {}),
+    });
     const resolvedAttach = attachments?.map((a) => readAttachment(this.memoryCwd, a));
     for (const target of busyTargets) {
       const isHttp = target.adapter === 'openai-api' || target.adapter === 'anthropic-api';

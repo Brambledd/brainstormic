@@ -5,6 +5,7 @@ extern char* BsTsnetStart(char* stateDir, char* hostname, char* controlURL);
 extern char* BsTsnetStatus(void);
 extern char* BsTsnetLogout(void);
 extern void BsTsnetStop(void);
+extern void BsTsnetUpdateNetwork(char* interfacesJSON, char* defaultIfName);
 extern char* BsTsnetRequest(char* address, char* path, char* pin, char* token, char* bodyJSON, int timeoutMs);
 extern void BsTsnetFree(char* ptr);
 
@@ -48,6 +49,17 @@ Java_com_brainstormic_companion_TailnetBridge_nativeStop(JNIEnv* env, jclass cla
     (void)env;
     (void)clazz;
     BsTsnetStop();
+}
+
+JNIEXPORT void JNICALL
+Java_com_brainstormic_companion_TailnetBridge_nativeUpdateNetwork(
+    JNIEnv* env, jclass clazz, jstring interfacesJson, jstring defaultIfName) {
+    (void)clazz;
+    const char* sIfs = interfacesJson ? (*env)->GetStringUTFChars(env, interfacesJson, NULL) : "[]";
+    const char* sDef = defaultIfName ? (*env)->GetStringUTFChars(env, defaultIfName, NULL) : "";
+    BsTsnetUpdateNetwork((char*)sIfs, (char*)sDef);
+    if (interfacesJson) (*env)->ReleaseStringUTFChars(env, interfacesJson, sIfs);
+    if (defaultIfName) (*env)->ReleaseStringUTFChars(env, defaultIfName, sDef);
 }
 
 JNIEXPORT jstring JNICALL

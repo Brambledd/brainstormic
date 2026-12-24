@@ -1,8 +1,141 @@
 import { messageCharLimit, truncateHeadTail } from '../core/context.js';
+import {
+  BranchRefError,
+  buildBranchRefSnapshot,
+  computeExactBranchDivergence,
+  MAX_BRANCH_REF_SNAPSHOT_CHARS,
+} from '../core/lineage.js';
 import type { BrainstormRoom } from '../core/room.js';
-import type { MessageQuote } from '../core/types.js';
+import type { MessageBranchRef, MessageQuote, SessionRecord, SessionSummary } from '../core/types.js';
 import type { RoomMessenger } from './room-messenger.js';
 import { RequestError } from './workspace-runtime.js';
+
+export interface NormalizedBranchRefInput {
+  readonly sessionId: string;
+  readonly throughSeq?: number;
+  readonly throughMessageId?: string;
+}
+
+export function normalizeBranchRefInput(input: unknown): NormalizedBranchRefInput | undefined {
+  if (input === undefined || input === null) return undefined;
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    throw new RequestError(400, '跨分支引用参数无效。');
+  }
+  const raw = input as Record<string, unknown>;
+  const sessionId = typeof raw.sessionId === 'string' ? raw.sessionId.trim() : '';
+  if (!sessionId) throw new RequestError(400, '跨分支引用缺少来源会话编号。');
+  const throughSeq = raw.throughSeq;
+  const throughMessageId = raw.throughMessageId;
+  if (throughSeq !== undefined || throughMessageId !== undefined) {
+    if (
+      typeof throughSeq !== 'number' ||
+      !Number.isSafeInteger(throughSeq) ||
+      throughSeq < 1 ||
+      typeof throughMessageId !== 'string' ||
+      !throughMessageId.trim()
+    ) {
+      throw new RequestError(400, '跨分支快照锚点无效。');
+    }
+    return { sessionId, throughSeq, throughMessageId: throughMessageId.trim() };
+  }
+  return { sessionId };
+}
+
+export function resolveBranchRef(
+  room: BrainstormRoom,
+  input: NormalizedBranchRefInput | undefined,
+  text: string,
+  loader: {
+    readonly loadSourceRecord: (sessionId: string) => SessionRecord;
+    readonly listSummaries: () => readonly SessionSummary[];
+  },
+): MessageBranchRef | undefined {
+  if (!input) return undefined;
+  if (room.strictBlind) {
+    throw new RequestError(409, '严格盲发期间暂停跨分支引用。');
+  }
+  const sourceRecord = loader.loadSourceRecord(input.sessionId);
+  const currentRecord = room.getCommittedSessionRecord();
+  try {
+    const divergence = computeExactBranchDivergence({
+      current: currentRecord,
+      source: sourceRecord,
+      allSessions: loader.listSummaries(),
+      ...(input.throughSeq !== undefined ? { throughSeq: input.throughSeq } : {}),
+      ...(input.throughMessageId !== undefined ? { throughMessageId: input.throughMessageId } : {}),
+    });
+    return buildBranchRefSnapshot({
+      targetSessionId: room.sessionId,
+      sourceSessionId: input.sessionId,
+      divergence,
+      promptText: text,
+      contextBudgetChars: room.getConfig().contextBudgetChars,
+    });
+  } catch (err) {
+    if (err instanceof BranchRefError) {
+      throw new RequestError(err.status, err.message);
+    }
+    throw err;
+  }
+}
+
+export function previewBranchRef(
+  room: BrainstormRoom,
+  sourceSessionId: string,
+  loader: {
+    readonly loadSourceRecord: (sessionId: string) => SessionRecord;
+    readonly listSummaries: () => readonly SessionSummary[];
+    readonly isSourceRunning: (sessionId: string) => boolean;
+  },
+) {
+  if (!sourceSessionId.trim()) {
+    throw new RequestError(400, '缺少来源分支编号。');
+  }
+  if (room.strictBlind) {
+    throw new RequestError(409, '严格盲发期间暂停跨分支引用。');
+  }
+  const sourceRecord = loader.loadSourceRecord(sourceSessionId);
+  const currentRecord = room.getCommittedSessionRecord();
+  try {
+    const divergence = computeExactBranchDivergence({
+      current: currentRecord,
+      source: sourceRecord,
+      allSessions: loader.listSummaries(),
+    });
+    const maxBudgetChars = Math.min(
+      MAX_BRANCH_REF_SNAPSHOT_CHARS,
+      Math.max(0, messageCharLimit(room.getConfig().contextBudgetChars) - 420),
+    );
+    const tail = divergence.deltaMessages.slice(-4).map((m) => {
+      const flat = m.content.replace(/```[\s\S]*?```/g, '[代码]').replace(/\s+/g, ' ').trim();
+      return {
+        seq: m.seq,
+        role: m.role,
+        senderName: m.role === 'user' ? 'You' : m.senderName,
+        excerpt: flat.length > 120 ? `${flat.slice(0, 120).trimEnd()}…` : flat,
+      };
+    });
+    return {
+      sourceSessionId,
+      sourceTitle: divergence.sourceTitle,
+      lcaSessionId: divergence.lcaSessionId,
+      lcaSeq: divergence.lcaSeq,
+      deltaCount: divergence.totalDeltaCount,
+      fromSeq: divergence.fromSeq,
+      toSeq: divergence.toSeq,
+      throughSeq: divergence.throughSeq,
+      throughMessageId: divergence.throughMessageId,
+      maxBudgetChars,
+      sourceRunning: loader.isSourceRunning(sourceSessionId),
+      tail,
+    };
+  } catch (err) {
+    if (err instanceof BranchRefError) {
+      throw new RequestError(err.status, err.message);
+    }
+    throw err;
+  }
+}
 
 export function resolveQuote(
   room: BrainstormRoom, input: unknown, text: string, mail: RoomMessenger,

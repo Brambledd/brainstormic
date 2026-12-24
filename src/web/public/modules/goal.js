@@ -1,4 +1,56 @@
-import { apiFetch, el, escapeAttr, getRoomAgents, state, toast } from './state.js';
+import { apiFetch, el, escapeAttr, getRoomAgents, state, storagePrefix, toast } from './state.js';
+
+const DISMISSED_GOALS_KEY = `${storagePrefix}brainstormic.dismissedGoalBars`;
+const MAX_DISMISSED_GOALS = 200;
+
+function goalDismissKey(sessionId, goalId) {
+  return `${sessionId || ''}:${goalId}`;
+}
+
+function readDismissedGoalKeys() {
+  try {
+    const raw = localStorage.getItem(DISMISSED_GOALS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((k) => typeof k === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeDismissedGoalKeys(keys) {
+  try {
+    localStorage.setItem(DISMISSED_GOALS_KEY, JSON.stringify(keys.slice(-MAX_DISMISSED_GOALS)));
+  } catch {
+    // ignore storage quota/privacy failures
+  }
+}
+
+export function isGoalBarDismissed(sessionId, goalId) {
+  if (!goalId) return false;
+  if (state.dismissedGoalBarId === goalId) return true;
+  const key = goalDismissKey(sessionId, goalId);
+  return readDismissedGoalKeys().includes(key);
+}
+
+export function dismissGoalBar(sessionId, goalId) {
+  if (!goalId) return;
+  state.dismissedGoalBarId = goalId;
+  const key = goalDismissKey(sessionId, goalId);
+  const keys = readDismissedGoalKeys().filter((k) => k !== key);
+  keys.push(key);
+  writeDismissedGoalKeys(keys);
+}
+
+export function clearDismissedGoalBar(sessionId, goalId) {
+  if (!goalId) return;
+  if (state.dismissedGoalBarId === goalId) state.dismissedGoalBarId = null;
+  const key = goalDismissKey(sessionId, goalId);
+  const keys = readDismissedGoalKeys();
+  if (keys.includes(key)) {
+    writeDismissedGoalKeys(keys.filter((k) => k !== key));
+  }
+}
 
 const STATUS_LABEL = {
   running: '自主推进中',
@@ -49,7 +101,7 @@ export function renderGoalSupervisorBar() {
   if (!bar) return;
 
   const goal = state.goal?.activeGoal;
-  if (!goal || (goal.status !== 'running' && goal.status !== 'paused' && state.dismissedGoalBarId === goal.id)) {
+  if (!goal || (goal.status !== 'running' && goal.status !== 'paused' && isGoalBarDismissed(state.sessionId, goal.id))) {
     bar.classList.add('hidden');
     bar.innerHTML = '';
     return;
@@ -427,7 +479,7 @@ export function renderGoalSupervisorBar() {
   });
 
   bar.querySelector('[data-goal-hide]')?.addEventListener('click', () => {
-    state.dismissedGoalBarId = goal.id;
+    dismissGoalBar(state.sessionId, goal.id);
     renderGoalSupervisorBar();
   });
 }

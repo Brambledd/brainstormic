@@ -595,14 +595,31 @@ async function showDistributions(environment) {
 }
 
 async function openPhone() {
+  const wsName = state.workspaceName || '当前工作区';
+  const totalWs = Math.max(1, (state.workspaces || []).length);
+  const isFullAuto = state.config?.permissionMode === 'full';
   el.wsDialogTitle.textContent = '连接 Android 手机';
-  el.wsDialogContext.textContent = '仅共享当前讨论室 · ' + state.sessionTitle;
+  el.wsDialogContext.textContent = '手机可独立切换讨论室，不干扰电脑当前页面';
   el.wsDialogBody.innerHTML = `
     <div class="ws-phone">
       <label>局域网 / 本机网络地址<select aria-label="电脑网络地址"></select></label>
-      <label><input type="checkbox"> 允许发送消息和停止任务</label>
+      <div class="ws-phone-group">
+        <span class="ws-phone-label">操作权限</span>
+        <div class="ws-phone-segmented" role="radiogroup" aria-label="手机操作权限">
+          <label class="ws-phone-opt"><input type="radio" name="ws-phone-control" value="control" checked> <span>允许远程操作<small>发消息、新建会话、停任务</small></span></label>
+          <label class="ws-phone-opt"><input type="radio" name="ws-phone-control" value="readonly"> <span>仅查看<small>浏览和切换会话，不可发言</small></span></label>
+        </div>
+        ${isFullAuto ? '<p class="ws-phone-warn">注意：当前工作区处于「全自动」权限，允许远程操作后手机可直接指挥智能体改文件或执行命令。</p>' : ''}
+      </div>
+      <div class="ws-phone-group">
+        <span class="ws-phone-label">授权工作区范围</span>
+        <div class="ws-phone-segmented" role="radiogroup" aria-label="授权工作区范围">
+          <label class="ws-phone-opt"><input type="radio" name="ws-phone-scope" value="current" checked> <span>仅当前工作区<small>${escapeAttr(wsName)} 下全部讨论室</small></span></label>
+          <label class="ws-phone-opt"><input type="radio" name="ws-phone-scope" value="all" ${totalWs <= 1 ? 'disabled' : ''}> <span>全部已添加工作区<small>共 ${totalWs} 个工作区</small></span></label>
+        </div>
+      </div>
       <div class="ws-phone-tailnet" id="ws-phone-tailnet"></div>
-      <p>默认仅查看。允许发送后，手机可按当前讨论室权限指挥智能体。开启内嵌跨网后，二维码会同时携带局域网与 Tailscale 地址，手机自动优选连接。</p>
+      <p>开启内嵌跨网后，二维码会同时携带局域网与 Tailscale 地址，手机优先直连局域网，切 4G/5G 自动走跨网。</p>
       <div class="ws-phone-code"></div>
       <output role="status"></output>
     </div>`;
@@ -613,7 +630,16 @@ async function openPhone() {
   const [back, revoke, pair] = el.wsDialogFoot.querySelectorAll('button');
   const form = el.wsDialogBody.firstElementChild;
   const select = form.querySelector('select');
-  const control = form.querySelector('input');
+  const controlRadios = [...form.querySelectorAll('input[name="ws-phone-control"]')];
+  const scopeRadios = [...form.querySelectorAll('input[name="ws-phone-scope"]')];
+  const getControl = () => controlRadios.find(r => r.checked)?.value === 'control';
+  const setControl = (val) => {
+    for (const r of controlRadios) r.checked = (r.value === (val ? 'control' : 'readonly'));
+  };
+  const getScopeMode = () => scopeRadios.find(r => r.checked)?.value === 'all' ? 'all' : 'current';
+  const setScopeMode = (val) => {
+    for (const r of scopeRadios) r.checked = (r.value === (val === 'all' ? 'all' : 'current'));
+  };
   const tailnetBox = form.querySelector('#ws-phone-tailnet');
   const status = form.querySelector('output');
   const qr = form.querySelector('.ws-phone-code');
@@ -751,7 +777,13 @@ async function openPhone() {
       const useTailnet = action === 'pair' && includeTailnet && lastTailnet?.state === 'running';
       const { addresses, link, payload, tailnet } = await apiFetch('/api/phone/room', {
         method: 'POST',
-        body: JSON.stringify({ action, ip: select.value, control: control.checked, useTailnet }),
+        body: JSON.stringify({
+          action,
+          ip: select.value,
+          control: getControl(),
+          scopeMode: getScopeMode(),
+          useTailnet,
+        }),
       });
       if (!visible()) return;
       if (!select.length || (action === 'status' && !link && !addresses.some(a => a.ip === select.value))) {
@@ -759,11 +791,13 @@ async function openPhone() {
       }
       renderTailnetPanel(tailnet, link);
       if (link) {
-        control.checked = link.control;
+        setControl(link.control);
+        setScopeMode(link.scopeMode);
         if (link.lanAddress) select.value = link.lanAddress.split(':')[0];
         if (link.tailnetAddress) includeTailnet = true;
       } else if (select.disabled) {
-        control.checked = false;
+        setControl(true);
+        setScopeMode('current');
       }
       if (payload) {
         const { renderSVG } = await import('../vendor/uqr/uqr-0.1.2.js');
@@ -771,15 +805,18 @@ async function openPhone() {
         qr.innerHTML = renderSVG(payload, { border: 4 });
       }
       if (!link || link.paired || deadline !== link.expires) qr.replaceChildren();
-      select.disabled = control.disabled = Boolean(link);
+      select.disabled = Boolean(link);
+      for (const r of controlRadios) r.disabled = Boolean(link);
+      for (const r of scopeRadios) r.disabled = Boolean(link) || (r.value === 'all' && totalWs <= 1);
       pair.classList.toggle('hidden', Boolean(link));
       const tailnetReady = includeTailnet && tailnet?.state === 'running';
       pair.disabled = !select.value && !tailnetReady;
       revoke.classList.toggle('hidden', !link);
       revoke.textContent = link?.paired ? '撤销授权' : '取消配对';
       const addrSummary = [link?.lanAddress, link?.tailnetAddress].filter(Boolean).join(' / ') || link?.address || '';
+      const scopeLabel = link?.scopeMode === 'all' ? `全部 ${link.workspaceCount || totalWs} 个工作区` : wsName;
       status.textContent = link?.paired
-        ? '已配对 · ' + link.title + (link.control ? ' · 可操作' : ' · 仅查看') + '。切换讨论室、刷新或更改权限后需重新配对。'
+        ? `已配对 · ${scopeLabel} · ${link.control ? '允许远程操作' : '仅查看'}（手机当前在：${link.title}）。电脑与手机可各自独立切换会话。`
         : link ? (qr.firstChild ? addrSummary + ' · 请在 5 分钟内扫码，勿分享二维码。' : '已有待扫描的二维码，可取消后重新生成。')
           : (select.value || tailnetReady) ? '请使用新版 Android 应用扫码。' : '没有可用私网地址，请先连接 Wi-Fi 或开启内嵌跨网连接。';
     } catch (error) {

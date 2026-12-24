@@ -56,7 +56,11 @@ export async function resolvePreviewFilePath(root: string, reference: string): P
 
 // Fixed PowerShell helper calling Win32 SHOpenFolderAndSelectItems (same API as
 // Electron's shell.showItemInFolder). The target path arrives via UTF-8 stdin so
-// spaces, commas, quotes and Unicode paths never face shell/argument escaping issues.
+// commas, percent signs, quotes and Unicode paths never face explorer.exe CLI
+// parsing issues. Because Node spawns PowerShell with windowsHide: true
+// (STARTUPINFO.wShowWindow = SW_HIDE), SHOpenFolderAndSelectItems inherits
+// SW_HIDE and may create an invisible Explorer window; we explicitly show and
+// activate the opened Explorer window via user32 ShowWindow/SetForegroundWindow.
 const WINDOWS_REVEAL_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
@@ -72,6 +76,14 @@ public static class WinShellReveal {
     static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr apidl, uint dwFlags);
     [DllImport("shell32.dll")]
     static extern void ILFree(IntPtr pidl);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
     public static int Reveal(string path) {
         IntPtr pidl;
         uint attr;
@@ -85,9 +97,56 @@ public static class WinShellReveal {
     }
 }
 '@
+$shell = $null
+$before = @{}
+try {
+    $shell = New-Object -ComObject Shell.Application
+    foreach ($w in @($shell.Windows())) {
+        if ($w.HWND) { $before[[string]$w.HWND] = $true }
+    }
+} catch {}
 $hr = [WinShellReveal]::Reveal($target)
 if ($hr -ne 0) { exit 2 }
+if ($shell) {
+    $dirUri = ''
+    try {
+        $dir = [System.IO.Path]::GetDirectoryName($target)
+        if ($dir) { $dirUri = [Uri]::new($dir).AbsoluteUri.TrimEnd('/').ToLowerInvariant() }
+    } catch {}
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        $matched = $false
+        try {
+            foreach ($w in @($shell.Windows())) {
+                $hwndVal = $w.HWND
+                if (-not $hwndVal) { continue }
+                $u = if ($w.LocationURL) { $w.LocationURL.TrimEnd('/').ToLowerInvariant() } else { '' }
+                if (-not $before.ContainsKey([string]$hwndVal) -or ($dirUri -and $u -eq $dirUri)) {
+                    $h = [IntPtr]$hwndVal
+                    if (-not [WinShellReveal]::IsWindowVisible($h)) {
+                        [void][WinShellReveal]::ShowWindow($h, 1)
+                    } elseif ([WinShellReveal]::IsIconic($h)) {
+                        [void][WinShellReveal]::ShowWindow($h, 9)
+                    }
+                    [void][WinShellReveal]::SetForegroundWindow($h)
+                    $matched = $true
+                }
+            }
+        } catch {}
+        if ($matched) { break }
+        Start-Sleep -Milliseconds 150
+    }
+}
 `;
+
+/**
+ * Return whether a normalized Windows file path is safe to pass directly to
+ * `explorer.exe /select,"<path>"` (faster and natively visible without spawning
+ * PowerShell). Paths with commas, quotes, or percent signs fall back to
+ * Win32 SHOpenFolderAndSelectItems via PowerShell stdin.
+ */
+export function canUseWindowsExplorerSelect(winPath: string): boolean {
+  return Boolean(winPath) && !/[\x00-\x1f,"%]/u.test(winPath);
+}
 
 function revealOnWindowsViaShellApi(filePath: string): Promise<void> {
   const ps = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -130,15 +189,16 @@ export async function revealFileInFolder(filePath: string): Promise<void> {
   try {
     if (process.platform === 'win32') {
       const winPath = resolve(filePath).replace(/\//g, '\\');
-      try {
-        await revealOnWindowsViaShellApi(winPath);
-        return;
-      } catch {
-        // Fallback to explorer.exe with visible window if PowerShell is restricted.
-        if (winPath.includes('"')) throw new Error('quoted path');
-        const explorer = join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe');
-        await launch(explorer, [`/select,"${winPath}"`], { verbatim: true, hide: false });
+      if (canUseWindowsExplorerSelect(winPath)) {
+        try {
+          const explorer = join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe');
+          await launch(explorer, [`/select,"${winPath}"`], { verbatim: true, hide: false });
+          return;
+        } catch {
+          // Fall through to Shell API helper if explorer.exe launch fails.
+        }
       }
+      await revealOnWindowsViaShellApi(winPath);
     } else if (process.platform === 'darwin') {
       await launch('open', ['-R', filePath]);
     } else {

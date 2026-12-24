@@ -3,6 +3,7 @@ import { canAutoRecall, canRecall, recallData, trackCoverage } from './context-c
 import { GOAL_PROPOSAL_RULE } from './goal-ops.js';
 import { createHash } from 'node:crypto';
 import { isAside, isSummary } from './compaction.js';
+import { formatUserMessagePayload, isMessageBranchRef } from './lineage.js';
 import {
   VERIFIED_NATIVE_DEDUP_ADAPTERS,
   type ActiveTurnSnapshot,
@@ -236,10 +237,40 @@ function padSeq(seq: number): string {
   return `#${String(seq).padStart(3, '0')}`;
 }
 
-function buildMessageSource(msg: Message): { readonly header: string; readonly trimmed: string } {
+function resolveActiveBranchRefSeqs(
+  input: AssemblePromptInput,
+  candidates: readonly Message[],
+): ReadonlySet<number> {
+  const seqs = new Set<number>();
+  for (const seq of input.requiredSeqs ?? []) seqs.add(seq);
+  for (const seq of input.relaySeqs ?? []) seqs.add(seq);
+  if (seqs.size === 0 && candidates.length > 0) {
+    const last = candidates[candidates.length - 1]!;
+    if (last.role === 'user' && isMessageBranchRef(last.meta?.branchRef)) {
+      seqs.add(last.seq);
+    }
+  }
+  return seqs;
+}
+
+function buildMessageSource(
+  msg: Message,
+  expandBranchRef = false,
+): { readonly header: string; readonly trimmed: string } {
   const tag = msg.phase ? ` [${msg.phase}]` : '';
   const header = `### ${msg.senderName}${tag}`;
   const rawQuote = msg.meta?.quote as { kind?: string; seq?: number; senderName?: string; excerpt?: string } | undefined;
+  const rawBranchRef = msg.meta?.branchRef;
+  if (isMessageBranchRef(rawBranchRef)) {
+    return {
+      header,
+      trimmed: formatUserMessagePayload(msg.content, {
+        ...(rawQuote ? { quote: rawQuote as import('./types.js').MessageQuote } : {}),
+        branchRef: rawBranchRef,
+        branchRefMode: expandBranchRef ? 'full' : 'compact',
+      }),
+    };
+  }
   const quotePrefix =
     rawQuote && typeof rawQuote.excerpt === 'string' && rawQuote.excerpt.trim()
       ? `> [引用${rawQuote.kind === 'selection' ? '·用户摘录' : ''}${rawQuote.seq != null ? ` ${padSeq(rawQuote.seq)}` : ''}${rawQuote.senderName ? ` ${rawQuote.senderName}` : ''}] ${rawQuote.excerpt.trim()}\n\n`
@@ -350,7 +381,11 @@ export function messageCharLimit(budget: number) {
   return Math.min(budget, Math.max(800, Math.floor(budget * 0.45)));
 }
 
-function selectWindowedMessages(messages: readonly Message[], budgetChars: number): WindowSelectionResult {
+function selectWindowedMessages(
+  messages: readonly Message[],
+  budgetChars: number,
+  activeBranchRefSeqs?: ReadonlySet<number>,
+): WindowSelectionResult {
   const safeBudget = Math.max(0, Math.floor(budgetChars));
   if (messages.length === 0 || safeBudget === 0) {
     return {
@@ -370,7 +405,8 @@ function selectWindowedMessages(messages: readonly Message[], budgetChars: numbe
   const sourceAt = (index: number) => {
     let source = sources.get(index);
     if (!source) {
-      source = buildMessageSource(messages[index]!);
+      const m = messages[index]!;
+      source = buildMessageSource(m, Boolean(activeBranchRefSeqs?.has(m.seq)));
       sources.set(index, source);
     }
     return source;
@@ -953,7 +989,9 @@ function collectTimeline(input: AssemblePromptInput) {
  */
 export function assemblePrompt(input: AssemblePromptInput): string {
   const decision = decideStaticDelivery(input, { includeStructured: false });
-  const window = selectWindowedMessages(collectTimeline(input).candidates, input.budgetChars);
+  const candidates = collectTimeline(input).candidates;
+  const activeBranchRefSeqs = resolveActiveBranchRefSeqs(input, candidates);
+  const window = selectWindowedMessages(candidates, input.budgetChars, activeBranchRefSeqs);
   return renderPrompt(input, window, renderSystem(input, decision));
 }
 
@@ -1006,7 +1044,9 @@ function renderPrompt(
  */
 export function assembleStructuredPrompt(input: AssemblePromptInput): StructuredPrompt {
   const decision = decideStaticDelivery(input, { includeStructured: true });
-  const window = selectWindowedMessages(collectTimeline(input).candidates, input.budgetChars);
+  const candidates = collectTimeline(input).candidates;
+  const activeBranchRefSeqs = resolveActiveBranchRefSeqs(input, candidates);
+  const window = selectWindowedMessages(candidates, input.budgetChars, activeBranchRefSeqs);
   return renderStructured(input, window, renderSystem(input, decision));
 }
 
@@ -1093,8 +1133,9 @@ function protectedWindow(input: AssembleTurnPromptsInput, candidates: readonly M
   if (input.requireComplete && candidates.length !== (input.view?.total ?? input.messages.length)) {
     throw new ContextCapacityError('压缩输入与快照不符，已保留原边界。');
   }
+  const activeBranchRefSeqs = resolveActiveBranchRefSeqs(input, candidates);
   if (!input.requireComplete && input.optionalChars === undefined && budget >= 0) {
-    const ordinary = selectWindowedMessages(candidates, budget);
+    const ordinary = selectWindowedMessages(candidates, budget, activeBranchRefSeqs);
     if (!mandatory.length) return ordinary;
     const intact = new Set(ordinary.messages.filter(w => !w.truncated).map(w => w.message.seq));
     if (mandatory.every(m => intact.has(m.seq))) return ordinary;
@@ -1103,7 +1144,7 @@ function protectedWindow(input: AssembleTurnPromptsInput, candidates: readonly M
   let remaining = budget;
   const items: WindowedMessage[] = [];
   for (const m of mandatory) {
-    const { header, trimmed: body } = buildMessageSource(m);
+    const { header, trimmed: body } = buildMessageSource(m, activeBranchRefSeqs.has(m.seq));
     const block = header + '\n' + body;
     remaining -= block.length + (items.length ? 2 : 0);
     if (remaining < 0) break;
@@ -1116,7 +1157,7 @@ function protectedWindow(input: AssembleTurnPromptsInput, candidates: readonly M
       : '本轮必需的指令、引用、传球或验证记录超过上下文预算，请缩短请求或提高预算。');
   }
   const allowance = Math.min(input.optionalChars ?? remaining, remaining) - (items.length ? 2 : 0);
-  const optional = allowance <= 0 ? [] : selectWindowedMessages(candidates.filter(m => !protectedSet.has(m)), allowance).messages;
+  const optional = allowance <= 0 ? [] : selectWindowedMessages(candidates.filter(m => !protectedSet.has(m)), allowance, activeBranchRefSeqs).messages;
   const selected = new Map([...items, ...optional].map(item => [item.message, item]));
   const ordered: WindowedMessage[] = [];
   candidates.forEach((m, index) => {

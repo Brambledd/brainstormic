@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -41,6 +42,13 @@ type RequestResult struct {
 	Error  string `json:"error,omitempty"`
 }
 
+type cachedTransport struct {
+	key       string
+	transport *http.Transport
+}
+
+var errTLSPinVerify = errors.New("tls pin verification failed")
+
 type Manager struct {
 	mu           sync.Mutex
 	srv          *tsnet.Server
@@ -56,6 +64,9 @@ type Manager struct {
 	fwdAddress   string
 	fwdPort      int
 	loginStarted bool
+	starting     bool
+	startGen     uint64
+	httpPool     *cachedTransport
 }
 
 func NewManager() *Manager {
@@ -84,7 +95,8 @@ func (m *Manager) emitStatusLocked(next Status) {
 
 func (m *Manager) Start(stateDir, hostname, controlURL string, onStatus func(Status)) error {
 	m.mu.Lock()
-	if m.srv != nil {
+	// If a previous instance is healthy or already starting, reuse it.
+	if m.starting || (m.srv != nil && m.status.State != "error") {
 		m.onStatus = onStatus
 		cur := m.status
 		m.mu.Unlock()
@@ -93,45 +105,89 @@ func (m *Manager) Start(stateDir, hostname, controlURL string, onStatus func(Sta
 		}
 		return nil
 	}
+	// If a previous instance ended in error, tear it down before restarting.
+	oldCancel := m.cancel
+	oldSrv := m.srv
+	m.cancel = nil
+	m.srv = nil
+	m.loginStarted = false
+
 	if strings.TrimSpace(stateDir) == "" {
+		err := errors.New("missing stateDir")
+		m.emitStatusLocked(Status{State: "error", Error: err.Error()})
 		m.mu.Unlock()
-		return errors.New("missing stateDir")
+		if oldCancel != nil {
+			oldCancel()
+		}
+		if oldSrv != nil {
+			_ = oldSrv.Close()
+		}
+		return err
 	}
 	if strings.TrimSpace(hostname) == "" {
 		hostname = "brainstormic"
 	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+	controlURL = strings.TrimSpace(controlURL)
+	m.starting = true
+	m.startGen++
+	gen := m.startGen
+	m.onStatus = onStatus
+	m.stateDir = stateDir
+	m.hostname = hostname
+	m.controlURL = controlURL
+	m.emitStatusLocked(Status{State: "starting"})
+	m.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldSrv != nil {
+		_ = oldSrv.Close()
+	}
+
+	failStart := func(err error) error {
+		m.mu.Lock()
+		if m.startGen == gen {
+			m.starting = false
+			m.emitStatusLocked(Status{State: "error", Error: err.Error()})
+		}
 		m.mu.Unlock()
 		return err
+	}
+
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return failStart(err)
 	}
 
 	srv := &tsnet.Server{
 		Dir:        stateDir,
 		Hostname:   hostname,
-		ControlURL: strings.TrimSpace(controlURL),
+		ControlURL: controlURL,
 		Logf:       func(string, ...any) {},
 		UserLogf:   func(string, ...any) {},
 	}
 	if err := srv.Start(); err != nil {
-		m.mu.Unlock()
-		return err
+		return failStart(err)
 	}
 	lc, err := srv.LocalClient()
 	if err != nil {
 		_ = srv.Close()
-		m.mu.Unlock()
-		return err
+		return failStart(err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	m.mu.Lock()
+	if m.startGen != gen {
+		// Stop() was called while srv.Start() was in flight.
+		m.mu.Unlock()
+		cancel()
+		_ = srv.Close()
+		return nil
+	}
+	m.starting = false
 	m.srv = srv
 	m.cancel = cancel
-	m.onStatus = onStatus
-	m.stateDir = stateDir
-	m.hostname = hostname
-	m.controlURL = strings.TrimSpace(controlURL)
 	m.loginStarted = false
-	m.emitStatusLocked(Status{State: "starting"})
 	m.mu.Unlock()
 
 	go m.watchLoop(ctx, srv, lc)
@@ -430,12 +486,19 @@ func (m *Manager) Stop() {
 	m.mu.Lock()
 	cancel := m.cancel
 	srv := m.srv
+	pool := m.httpPool
 	m.cancel = nil
 	m.srv = nil
+	m.httpPool = nil
+	m.starting = false
+	m.startGen++
 	m.loginStarted = false
 	m.emitStatusLocked(Status{State: "stopped"})
 	m.mu.Unlock()
 
+	if pool != nil {
+		pool.transport.CloseIdleConnections()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -453,6 +516,60 @@ func isAllowedRemoteIP(host string) bool {
 	return a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) || (a == 100 && b >= 64 && b <= 127)
 }
 
+func (m *Manager) getOrCreateTransport(srv *tsnet.Server, host, address string, pinBytes []byte, pinHex string) *http.Transport {
+	key := fmt.Sprintf("%p|%s|%s", srv, address, pinHex)
+	m.mu.Lock()
+	if m.httpPool != nil && m.httpPool.key == key {
+		tr := m.httpPool.transport
+		m.mu.Unlock()
+		return tr
+	}
+	old := m.httpPool
+	pinCopy := append([]byte(nil), pinBytes...)
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return srv.Dial(ctx, network, addr)
+		},
+		DisableKeepAlives:     false,
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true,
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) != 1 {
+					return fmt.Errorf("%w: unexpected certificate chain", errTLSPinVerify)
+				}
+				sum := sha256.Sum256(rawCerts[0])
+				if subtle.ConstantTimeCompare(sum[:], pinCopy) != 1 {
+					return fmt.Errorf("%w: certificate pin mismatch", errTLSPinVerify)
+				}
+				leaf, parseErr := x509.ParseCertificate(rawCerts[0])
+				if parseErr != nil {
+					return fmt.Errorf("%w: %v", errTLSPinVerify, parseErr)
+				}
+				now := time.Now()
+				if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+					return fmt.Errorf("%w: certificate expired or not yet valid", errTLSPinVerify)
+				}
+				if verifyErr := leaf.VerifyHostname(host); verifyErr != nil {
+					return fmt.Errorf("%w: %v", errTLSPinVerify, verifyErr)
+				}
+				return nil
+			},
+		},
+	}
+	m.httpPool = &cachedTransport{key: key, transport: tr}
+	m.mu.Unlock()
+	if old != nil {
+		old.transport.CloseIdleConnections()
+	}
+	return tr
+}
+
 func (m *Manager) PinnedHTTPSRequest(address, path, pinHex, token, bodyJSON string, timeoutMs int) RequestResult {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || port == "" || !isAllowedRemoteIP(host) {
@@ -461,12 +578,13 @@ func (m *Manager) PinnedHTTPSRequest(address, path, pinHex, token, bodyJSON stri
 	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, " \r\n") {
 		return RequestResult{Code: "network", Error: "invalid request path"}
 	}
-	pinBytes, err := hex.DecodeString(strings.ToLower(strings.TrimSpace(pinHex)))
+	normPin := strings.ToLower(strings.TrimSpace(pinHex))
+	pinBytes, err := hex.DecodeString(normPin)
 	if err != nil || len(pinBytes) != 32 {
 		return RequestResult{Code: "tls", Error: "invalid certificate pin"}
 	}
 	if timeoutMs <= 0 || timeoutMs > 30000 {
-		timeoutMs = 8000
+		timeoutMs = 12000
 	}
 
 	m.mu.Lock()
@@ -477,45 +595,7 @@ func (m *Manager) PinnedHTTPSRequest(address, path, pinHex, token, bodyJSON stri
 		return RequestResult{Code: "network", Error: "tailnet not connected"}
 	}
 
-	tlsFailed := false
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return srv.Dial(ctx, network, addr)
-		},
-		DisableKeepAlives: true,
-		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true,
-			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-				if len(rawCerts) != 1 {
-					tlsFailed = true
-					return errors.New("unexpected certificate chain")
-				}
-				sum := sha256.Sum256(rawCerts[0])
-				if subtle.ConstantTimeCompare(sum[:], pinBytes) != 1 {
-					tlsFailed = true
-					return errors.New("certificate pin mismatch")
-				}
-				leaf, parseErr := x509.ParseCertificate(rawCerts[0])
-				if parseErr != nil {
-					tlsFailed = true
-					return parseErr
-				}
-				now := time.Now()
-				if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
-					tlsFailed = true
-					return errors.New("certificate expired or not yet valid")
-				}
-				if verifyErr := leaf.VerifyHostname(host); verifyErr != nil {
-					tlsFailed = true
-					return verifyErr
-				}
-				return nil
-			},
-		},
-	}
-	defer transport.CloseIdleConnections()
-
+	transport := m.getOrCreateTransport(srv, host, address, pinBytes, normPin)
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   time.Duration(timeoutMs) * time.Millisecond,
@@ -524,24 +604,33 @@ func (m *Manager) PinnedHTTPSRequest(address, path, pinHex, token, bodyJSON stri
 		},
 	}
 
-	method := http.MethodGet
-	var bodyReader io.Reader
-	if bodyJSON != "" {
-		method = http.MethodPost
-		bodyReader = bytes.NewBufferString(bodyJSON)
-	}
-	req, err := http.NewRequest(method, "https://"+address+path, bodyReader)
-	if err != nil {
-		return RequestResult{Code: "network", Error: err.Error()}
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if bodyJSON != "" {
-		req.Header.Set("Content-Type", "application/json")
+	doOnce := func() (*http.Response, error) {
+		method := http.MethodGet
+		var bodyReader io.Reader
+		if bodyJSON != "" {
+			method = http.MethodPost
+			bodyReader = bytes.NewBufferString(bodyJSON)
+		}
+		req, reqErr := http.NewRequest(method, "https://"+address+path, bodyReader)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if bodyJSON != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return client.Do(req)
 	}
 
-	resp, err := client.Do(req)
+	resp, err := doOnce()
+	// If a pooled Keep-Alive connection was dropped by an idle NAT/proxy (EOF/reset),
+	// clear idle sockets and retry once on a fresh connection.
+	if err != nil && !errors.Is(err, errTLSPinVerify) && (errors.Is(err, io.EOF) || strings.Contains(err.Error(), "EOF") || strings.Contains(err.Error(), "reset by peer")) {
+		transport.CloseIdleConnections()
+		resp, err = doOnce()
+	}
 	if err != nil {
-		if tlsFailed {
+		if errors.Is(err, errTLSPinVerify) {
 			return RequestResult{Code: "tls", Error: err.Error()}
 		}
 		return RequestResult{Code: "network", Error: err.Error()}
@@ -549,10 +638,20 @@ func (m *Manager) PinnedHTTPSRequest(address, path, pinHex, token, bodyJSON stri
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return RequestResult{Status: 401, Code: "expired", Error: "unauthorized"}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return RequestResult{Status: resp.StatusCode, Code: "rejected", Error: fmt.Sprintf("status %d", resp.StatusCode)}
+		errMsg := fmt.Sprintf("status %d", resp.StatusCode)
+		if rawErr, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096)); readErr == nil && len(rawErr) > 0 {
+			var parsed struct {
+				Error string `json:"error"`
+			}
+			if jsonErr := json.Unmarshal(rawErr, &parsed); jsonErr == nil && parsed.Error != "" {
+				errMsg = parsed.Error
+			}
+		}
+		return RequestResult{Status: resp.StatusCode, Code: "rejected", Error: errMsg}
 	}
 	const maxBody = 8 * 1024 * 1024
 	limited := io.LimitReader(resp.Body, maxBody+1)

@@ -6,6 +6,7 @@ import { runDoctor } from '../adapters/registry.js';
 import { loadConfig, sanitizeAgentForClient, saveConfig } from '../core/config.js';
 import { GitService, type GitChangedEvent } from '../core/git/index.js';
 import { ensureAdapterHooks, type EnsureAdapterHooksResult, type HookInstallScope } from '../core/hooks.js';
+import { buildSessionLineageTree, type SessionLineageTree } from '../core/lineage.js';
 import { loadProjectMemory } from '../core/memory.js';
 import { TEAM_PRESETS } from '../core/presets.js';
 import { BrainstormRoom, type WorkspaceLease } from '../core/room.js';
@@ -859,6 +860,59 @@ export class WorkspaceRuntime {
         this.scheduleActivity();
         this.releaseIdle();
       });
+  }
+
+  getLineageTree(currentRoom: BrainstormRoom): SessionLineageTree {
+    const listed = this.sessionList();
+    const activityById = new Map<string, string>();
+    const worktreeById = new Map<string, { readonly branch?: string; readonly available?: boolean }>();
+    for (const s of listed) {
+      if (s.activity) activityById.set(s.id, s.activity);
+      if (s.worktreeBranch !== undefined || s.worktreeAvailable !== undefined) {
+        worktreeById.set(s.id, {
+          ...(s.worktreeBranch !== undefined ? { branch: s.worktreeBranch } : {}),
+          ...(s.worktreeAvailable !== undefined ? { available: s.worktreeAvailable } : {}),
+        });
+      }
+    }
+    return buildSessionLineageTree(listed, currentRoom.sessionId, { activityById, worktreeById });
+  }
+
+  listSessionSummariesForLineage(): SessionSummary[] {
+    return this.listSessionsSafe();
+  }
+
+  isSessionRunning(sessionId: string): boolean {
+    const live = this.rooms.get(sessionId);
+    return Boolean(live && this.busy(live));
+  }
+
+  /**
+   * Read committed messages for `sessionId` without instantiating a live room.
+   * Rejects deleting/unavailable/strict-blind rooms.
+   */
+  loadCommittedSessionRecord(sessionId: string): SessionRecord {
+    if (this.draining || this.disposed) {
+      throw new RequestError(409, '工作区当前不可用，请稍后重试。');
+    }
+    if (this.deleting.has(sessionId)) {
+      throw new RequestError(409, '来源分支正在删除，无法引用。');
+    }
+    const live = this.rooms.get(sessionId);
+    if (live) {
+      if (!live.isAcceptingWork) {
+        throw new RequestError(409, '来源分支已失效，请重新选择。');
+      }
+      if (live.strictBlind) {
+        throw new RequestError(409, '严格盲发期间暂停跨分支引用。');
+      }
+      return live.getCommittedSessionRecord();
+    }
+    const record = this.store.loadSession(sessionId);
+    if (!record) {
+      throw new RequestError(404, '未找到来源分支会话。');
+    }
+    return record;
   }
 
   sessionList(): Array<

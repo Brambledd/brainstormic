@@ -4,6 +4,7 @@ export * from './context.js';
 export * from './guards.js';
 export * from './vote.js';
 export * from './store.js';
+export * from './lineage.js';
 export * from './memory.js';
 export * from './checkpoint.js';
 export * from './verifier.js';

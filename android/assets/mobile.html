@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Brainstormic</title>
+  <link rel="stylesheet" href="./vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="./mobile.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar">
+      <button type="button" id="btn-drawer" class="icon-btn" aria-label="打开会话列表" title="会话列表">☰</button>
+      <button type="button" id="btn-title" class="title-btn" aria-label="切换讨论室">
+        <span id="room-title" class="room-title">正在连接…</span>
+        <span id="room-sub" class="room-sub">连接电脑讨论室中</span>
+      </button>
+      <button type="button" id="btn-new-top" class="icon-btn" aria-label="新建讨论室" title="新建讨论室" hidden>＋</button>
+    </header>
+
+    <div id="banner" class="banner" hidden role="status"></div>
+
+    <main id="timeline-scroll" class="timeline-scroll">
+      <div class="timeline-inner">
+        <button type="button" id="btn-load-more" class="load-more-btn" hidden>加载更早消息</button>
+        <div id="empty-state" class="empty-state" hidden>
+          <p class="empty-title">讨论室还没有消息</p>
+          <p class="empty-sub">点击下方成员标签或直接输入问题开始讨论</p>
+        </div>
+        <div id="history" class="message-list"></div>
+        <div id="live" class="message-list"></div>
+      </div>
+    </main>
+
+    <button type="button" id="btn-jump-bottom" class="jump-bottom" hidden>↓ 回到最新</button>
+
+    <footer id="composer-wrap" class="composer-wrap">
+      <div id="readonly-bar" class="readonly-bar" hidden></div>
+      <div id="composer-box" class="composer-box" hidden>
+        <div id="mention-bar" class="mention-bar" hidden></div>
+        <div class="composer-row">
+          <textarea id="editor" class="editor" rows="1" maxlength="12000" placeholder="输入消息，点上方标签可 @ 成员"></textarea>
+          <button type="button" id="btn-send" class="send-btn" disabled>发送</button>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="drawer" class="drawer" aria-label="讨论室导航" hidden>
+    <div class="drawer-head">
+      <div class="drawer-head-info">
+        <strong id="drawer-ws-name">工作区</strong>
+        <span id="drawer-ws-meta" class="drawer-meta"></span>
+      </div>
+      <button type="button" id="btn-drawer-close" class="icon-btn" aria-label="关闭">✕</button>
+    </div>
+
+    <div id="drawer-ws-section" class="drawer-ws-section" hidden>
+      <div class="drawer-sec-label">已授权工作区</div>
+      <div id="drawer-ws-list" class="drawer-ws-list"></div>
+    </div>
+
+    <div class="drawer-actions">
+      <button type="button" id="btn-drawer-new" class="primary-btn" hidden>＋ 新建讨论室</button>
+    </div>
+
+    <div class="drawer-sec-label">讨论室列表</div>
+    <div id="drawer-session-list" class="drawer-session-list"></div>
+
+    <div class="drawer-foot">
+      <button type="button" id="btn-drawer-leave" class="ghost-btn">返回连接页</button>
+    </div>
+  </aside>
+
+  <div id="toast" class="toast" hidden role="status"></div>
+  <script type="module" src="./mobile.js"></script>
+</body>
+</html>

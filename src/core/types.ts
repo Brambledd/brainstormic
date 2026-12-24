@@ -129,6 +129,37 @@ export interface MessageQuote {
   readonly excerpt: string;
 }
 
+export interface MessageBranchRef {
+  readonly targetSessionId: string;
+  readonly sourceSessionId: string;
+  readonly sourceTitle: string;
+  readonly lcaSessionId: string;
+  readonly lcaSeq: number;
+  readonly fromSeq: number;
+  readonly toSeq: number;
+  readonly throughSeq: number;
+  readonly throughMessageId: string;
+  readonly messageCount: number;
+  readonly includedCount: number;
+  readonly omittedCount?: number;
+  readonly truncated?: boolean;
+  readonly snapshot: string;
+}
+
+export interface SessionBranchRefSummary {
+  readonly messageId: string;
+  readonly seq: number;
+  readonly targetSessionId: string;
+  readonly sourceSessionId: string;
+  readonly sourceTitle: string;
+  readonly lcaSeq: number;
+  readonly fromSeq: number;
+  readonly toSeq: number;
+  readonly messageCount: number;
+  readonly promptPreview: string;
+  readonly timestamp: number;
+}
+
 export interface MessageImage {
   readonly hash: string;
   readonly mime: 'image/png' | 'image/jpeg' | 'image/webp';
@@ -767,6 +798,7 @@ export interface SessionSummary extends SessionMeta {
   readonly preview: string;
   readonly messageCount: number;
   readonly participants: readonly string[];
+  readonly branchRefs?: readonly SessionBranchRefSummary[];
 }
 
 export interface TurnWorkspaceChangeSummary {

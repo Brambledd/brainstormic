@@ -5,7 +5,12 @@ import { isIP } from 'node:net';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeAgentForClient } from '../core/config.js';
-import { resolveQuote } from './message-reference.js';
+import {
+  normalizeBranchRefInput,
+  previewBranchRef,
+  resolveBranchRef,
+  resolveQuote,
+} from './message-reference.js';
 import { MemoryError, changeMemory, evidence, readEvidence, readMemories, withMemoryLock, type MemoryInput } from '../core/memory-store.js';
 import { getProjectMemoryPath, loadProjectMemory, saveProjectMemory } from '../core/memory.js';
 import { TaskNotAcceptedError } from '../core/room.js';
@@ -315,6 +320,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       });
   if (roomPhone) {
     hub.setPhoneLinkProvider((wsId, sessionId) => roomPhone.getLinkSummary(wsId, sessionId));
+    hub.setPhoneVisibleRoomProvider(() => roomPhone.getActivePhoneRoom());
   }
   // Bound replay state to this server, workspace, and session. Never cache message plaintext.
   const admissions = new Map<string, { digest: string; receipt: object }>();
@@ -1134,9 +1140,10 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 409, { error: '会话已经切换，请检查发送目标。', code: 'VIEW_CHANGED' });
           return;
         }
+        const branchRefInput = normalizeBranchRefInput(body.branchRef);
         const key = id ? JSON.stringify([runtime.id, room.sessionId, id]) : '';
         const digest = key
-          ? createHash('sha256').update(JSON.stringify([text, requestedMode, priority, body.quote, expectedAgentId, expectedTurnId,
+          ? createHash('sha256').update(JSON.stringify([text, requestedMode, priority, body.quote, branchRefInput, expectedAgentId, expectedTurnId,
               images?.map(image => image.hash), attachments?.map(a => a.hash)])).digest('hex')
           : '';
         const previous = admissions.get(key);
@@ -1147,8 +1154,12 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         }
         const quote = resolveQuote(room, body.quote, text, runtime.messenger,
           (workspaceId, sessionId) => hub.resolveQuoteRoom(capturedScope, workspaceId, sessionId));
+        const branchRef = resolveBranchRef(room, branchRefInput, text, {
+          loadSourceRecord: (sid) => runtime.loadCommittedSessionRecord(sid),
+          listSummaries: () => runtime.listSessionSummariesForLineage(),
+        });
         const { completion, ...routes } = room.acceptUserMessage(text, {
-          mode: requestedMode, priority, quote, images, attachments,
+          mode: requestedMode, priority, quote, branchRef, images, attachments,
           expectedAgentId: expectedAgentId as string | undefined,
           expectedTurnId: expectedTurnId as string | undefined,
         });
@@ -1156,6 +1167,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           ok: true,
           mode: requestedMode,
           ...(quote?.truncated && { quoteTruncated: true }),
+          ...(branchRef?.truncated && { branchRefTruncated: true }),
           steered: requestedMode === 'steer',
           ...routes,
           clientRequestId: id,
@@ -1863,6 +1875,23 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           memberIds: targetRoom.getRoomMemberIds(),
           state: hub.getSnapshotFor(runtime, targetRoom, capturedScope.epoch),
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/sessions/lineage') {
+        const lineage = runtime.getLineageTree(room);
+        sendJson(res, 200, { ok: true, lineage });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/sessions/lineage/preview') {
+        const sourceSessionId = parsedUrl.searchParams.get('sourceSessionId')?.trim() ?? '';
+        const preview = previewBranchRef(room, sourceSessionId, {
+          loadSourceRecord: (sid) => runtime.loadCommittedSessionRecord(sid),
+          listSummaries: () => runtime.listSessionSummariesForLineage(),
+          isSourceRunning: (sid) => runtime.isSessionRunning(sid),
+        });
+        sendJson(res, 200, { ok: true, preview });
         return;
       }
 
