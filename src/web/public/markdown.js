@@ -122,6 +122,49 @@ function documentLink(path, label, image) {
   return `<span title="${target}">${caption}</span>`;
 }
 
+function splitTableRow(row) {
+  let trimmed = row.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !/(?:^|[^\\])(?:\\\\)*\\\|$/.test(trimmed)) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  const cells = [];
+  let cur = '';
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+    if (ch === '`') {
+      let ticks = 1;
+      while (trimmed[i + ticks] === '`') ticks += 1;
+      const open = '`'.repeat(ticks);
+      const end = trimmed.indexOf(open, i + ticks);
+      if (end >= 0) {
+        cur += trimmed.slice(i, end + ticks);
+        i = end + ticks;
+        continue;
+      }
+      cur += open;
+      i += ticks;
+      continue;
+    }
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      cur += '|';
+      i += 2;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(cur.trim());
+      cur = '';
+      i += 1;
+      continue;
+    }
+    cur += ch;
+    i += 1;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
 function renderInline(text, files, formulas, filePreview) {
   // Keep generated markup out of the emphasis and mention passes.
   const parts = [];
@@ -142,8 +185,11 @@ function renderInline(text, files, formulas, filePreview) {
       if (filePreview) return hold(documentLink(path, label, match.startsWith('!')));
       return hold(fileButton(path, label.replace(/^`(.+)`$/, '$1'), { explicit: true }) || escapeHtml(match));
     });
+  // Allow strict attribute-free <br> / <br/> / <br /> line breaks (common in GFM tables)
+  // while keeping code spans untouched and all other HTML escaped.
+  out = out.replace(/<br\s*\/?>/gi, '\u0000BR\u0000');
   if (files) {
-    out = out.replace(/(^|[\s(（【「，。、：；"'*])([^\s\x00`<>"'()（）【】「」，。、：；！？*]+)/gu,
+    out = out.replace(/(^|[\s\x00(（【「，。、：；"'*])([^\s\x00`<>"'()（）【】「」，。、：；！？*]+)/gu,
       (match, prefix, word) => {
         const raw = word.replace(/[.,;!?]+$/, '');
         const link = fileButton(raw, raw);
@@ -152,13 +198,15 @@ function renderInline(text, files, formulas, filePreview) {
   }
   out = escapeHtml(out);
 
-  // Bold & italic
+  // Bold, italic & strikethrough
   out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+  out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
 
-  if (filePreview) {
-    out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
-  } else {
+  // Restore safe <br /> before mention highlighting so `line1<br>@handle` works.
+  out = out.replace(/\u0000BR\u0000/g, '<br />');
+
+  if (!filePreview) {
     // Highlight @handles in messages only.
     out = out.replace(/(^|[\s(>])(@[^\s,.:;!?()[\]{}<>，。！？、：；（）【】《》「」『』〈〉]+)/gu, '$1<span class="md-mention">$2</span>');
   }
@@ -228,23 +276,23 @@ export function renderMarkdown(markdown, { files = false, filePreview = false } 
 
     // Markdown table
     if (trimmed.includes('|') && i + 1 < lines.length && /^\|?[\s:-]+\|[\s|:-]+$/.test((lines[i + 1] ?? '').trim())) {
-      const parseRow = (r) =>
-        r
-          .trim()
-          .replace(/^\|/, '')
-          .replace(/\|$/, '')
-          .split('|')
-          .map((c) => c.trim());
-      const headers = parseRow(trimmed);
+      const headers = splitTableRow(trimmed);
+      const alignments = splitTableRow(lines[i + 1] ?? '').map((spec) => {
+        if (/^:-+:$/.test(spec)) return ' style="text-align:center"';
+        if (/^-+:$/.test(spec)) return ' style="text-align:right"';
+        return '';
+      });
       i += 2;
       const bodyRows = [];
       while (i < lines.length && (lines[i] ?? '').trim().includes('|')) {
-        bodyRows.push(parseRow(lines[i] ?? ''));
+        const cells = splitTableRow(lines[i] ?? '');
+        while (cells.length < headers.length) cells.push('');
+        bodyRows.push(cells);
         i += 1;
       }
-      const thead = `<thead><tr>${headers.map((h) => `<th>${inline(h)}</th>`).join('')}</tr></thead>`;
+      const thead = `<thead><tr>${headers.map((h, idx) => `<th${alignments[idx] ?? ''}>${inline(h)}</th>`).join('')}</tr></thead>`;
       const tbody = `<tbody>${bodyRows
-        .map((row) => `<tr>${row.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`)
+        .map((row) => `<tr>${row.map((c, idx) => `<td${alignments[idx] ?? ''}>${inline(c)}</td>`).join('')}</tr>`)
         .join('')}</tbody>`;
       html.push(`<div class="md-table-wrap"><table>${thead}${tbody}</table></div>`);
       continue;

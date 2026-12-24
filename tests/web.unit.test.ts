@@ -101,6 +101,27 @@ it('renders tricky markdown lines (***bold***, --- prefix, ##### heading) withou
   expect(html).toContain('@氖基米');
 });
 
+it('renders safe <br> breaks and preserves pipes inside code or escaped cells in Markdown tables', () => {
+  const md = [
+    '| 阶段 | 能力说明 | 关键文件 |',
+    '| :--- | :--- | ---: |',
+    '| **阶段二**<br>放大优势 | 禁止自动传球<br>支持 `running | paused` 与 A \\| B<br>@codex | src/a.ts<br>src/b.ts |',
+    '| 安全边界 | `<br>` 字面量与 <br onclick="alert(1)"> 保持转义<br/>~~旧方案~~ | |',
+  ].join('\n');
+  const html = renderMarkdown(md, { files: true });
+  expect(html).toContain('<strong>阶段二</strong><br />放大优势');
+  expect(html).toContain('禁止自动传球<br />支持 <code class="inline-code">running | paused</code> 与 A | B<br /><span class="md-mention">@codex</span>');
+  expect(html).toContain('data-file-ref="src/a.ts"');
+  expect(html).toContain('data-file-ref="src/b.ts"');
+  expect(html).toContain('<code class="inline-code">&lt;br&gt;</code>');
+  expect(html).toContain('&lt;br onclick=&quot;alert(1)&quot;&gt;');
+  expect(html).not.toContain('onclick="alert(1)"');
+  expect(html).toContain('<br /><del>旧方案</del>');
+  expect(html).toContain('style="text-align:right"');
+  expect(html.match(/<tr>/g)).toHaveLength(3);
+  expect(html.match(/<td/g)).toHaveLength(6);
+});
+
 it('summarizes per-model token breakdown accurately across turns', () => {
   const summary = summarizeTokenBreakdown([
     {
