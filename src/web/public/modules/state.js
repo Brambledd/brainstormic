@@ -8,20 +8,21 @@ export const distro = wslId !== null ? environmentParams.get('distro') || 'WSL' 
 export const storagePrefix = distro ? 'wsl.' + distro + '.' : '';
 
 export const COMMAND_ITEMS = [
-  { id: 'rt', cmd: '/rt', title: '圆桌脑暴 (RT-3)', desc: '全员盲发防锚定 → 交叉质询 → 扇入综合', tag: 'PROTOCOL' },
-  { id: 'vote', cmd: '/vote', title: '独立投票 (VOTE)', desc: '各模型独立论证并自动计票表决', tag: 'PROTOCOL' },
-  { id: 'workflow', cmd: '/workflow', title: '工作流', desc: '搭建顺序与并行分支，汇集回答或交给成员综合', tag: 'PROTOCOL' },
-  { id: 'mail', cmd: '/mail', title: '跨室消息', desc: '通知同工作区的其他讨论室，或请求一位成员回答', tag: 'ACTION' },
-  { id: 'sum', cmd: '/sum', title: '一键提炼总结', desc: '梳理当前讨论的共识、分歧与下一步', tag: 'ACTION' },
-  { id: 'compact', cmd: '/compact', title: '非破坏性里程碑压缩', desc: '全室重建上下文，最多 4 批加 1 次合并，保留全部原文', tag: 'CONTEXT' },
-  { id: 'recall', cmd: '/recall', title: '按序号补读', desc: '空闲时输入 /recall @成员 #12 #15 和问题，最多补读 4 条', tag: 'CONTEXT' },
-  { id: 'handoff', cmd: '/handoff', title: '单成员交接', desc: '/handoff @成员 本轮任务，成功后仅切换该成员的原生会话', tag: 'CONTEXT' },
-  { id: 'verify', cmd: '/verify', title: '运行客观验证器', desc: '执行 typecheck/test 等白名单验证并锚定讨论证据', tag: 'VERIFY' },
-  { id: 'git', cmd: '/git', title: 'Git 审查与本地提交', desc: '查看仓库变更、本轮快照、引用差异并提交暂存区', tag: 'GIT' },
-  { id: 'nodes', cmd: '/nodes', title: '智能体管理', desc: '添加智能体、编辑角色或测试连接', tag: 'CONNECT' },
-  { id: 'brief', cmd: '/brief', title: '钉住背景 / 硬约束', desc: '置顶注入每轮上下文，长对话永不截断', tag: 'CONTEXT' },
-  { id: 'preset', cmd: '/preset', title: '选择角色预设', desc: '架构评审 / 红蓝对抗 / 产品发散 / 均衡', tag: 'TEAM' },
-  { id: 'perm', cmd: '/perm', title: '切换执行权限档位', desc: '只读 / 编辑文件 / 全自动放行命令', tag: 'SAFETY' },
+  { id: 'rt', cmd: '/rt', title: '圆桌脑暴', desc: '全员盲发防锚定 → 交叉质询 → 扇入综合', group: '讨论' },
+  { id: 'vote', cmd: '/vote', title: '独立投票', desc: '各模型独立论证并自动计票表决', group: '讨论' },
+  { id: 'workflow', cmd: '/workflow', title: '工作流', desc: '搭建顺序与并行分支，汇集回答或交给成员综合', group: '讨论' },
+  { id: 'mail', cmd: '/mail', title: '跨室消息', desc: '通知同工作区的其他讨论室，或请求一位成员回答', group: '会话' },
+  { id: 'sum', cmd: '/sum', title: '总结本次讨论', desc: '梳理当前讨论的共识、分歧与下一步', group: '会话' },
+  { id: 'map', cmd: '/map', title: '分叉地图', desc: '查看会话分支，参考其他分支的新增对话', group: '会话' },
+  { id: 'brief', cmd: '/brief', title: '管理视野', desc: '讨论背景、硬约束、项目记忆、历史窗口与成员线程', group: '上下文' },
+  { id: 'compact', cmd: '/compact', title: '压缩会话历史', desc: '全室重建上下文，最多 4 批加 1 次合并，保留全部原文', group: '上下文' },
+  { id: 'recall', cmd: '/recall', title: '按序号补读', desc: '空闲时输入 /recall @成员 #12 #15 和问题，最多补读 4 条', group: '上下文' },
+  { id: 'handoff', cmd: '/handoff', title: '单成员交接', desc: '/handoff @成员 本轮任务，成功后仅切换该成员的原生会话', group: '上下文' },
+  { id: 'verify', cmd: '/verify', title: '运行验证', desc: '执行 typecheck/test 等白名单验证并锚定讨论证据', group: '工程' },
+  { id: 'git', cmd: '/git', title: 'Git 审查与本地提交', desc: '查看仓库变更、本轮快照、引用差异并提交暂存区', group: '工程' },
+  { id: 'nodes', cmd: '/nodes', title: '智能体管理', desc: '添加智能体、编辑角色或测试连接', group: '成员与权限' },
+  { id: 'preset', cmd: '/preset', title: '选择角色预设', desc: '架构评审 / 红蓝对抗 / 产品发散 / 均衡', group: '成员与权限' },
+  { id: 'perm', cmd: '/perm', title: '切换执行权限档位', desc: '只读 / 编辑文件 / 全自动放行命令', group: '成员与权限' },
 ];
 
 export const EFFORT_LABELS = {

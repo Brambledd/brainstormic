@@ -22,8 +22,8 @@
 #timeline:is([data-density=brief],[data-density=milestones]) { gap: 7px; }
 #timeline:is([data-density=brief],[data-density=milestones]) .density-foldable:not(.density-open,.search-active) .density-toggle { display: inline-block; }
 #timeline[data-density=brief] .density-foldable:not(.density-open,.search-active) > .md-body { max-height: 4.8em; overflow: hidden; }
-#timeline[data-density=milestones] .density-foldable:not(.density-open,.search-active) > :not(.msg-head,.mail-receipts) { display: none; }
-#timeline[data-density=milestones] .density-foldable:not(.density-open,.search-active) .msg-head { margin-bottom: -10px; }
+#timeline[data-density=milestones] .density-foldable:not(.density-open,.search-active) > :not(.msg-head,.msg-telemetry,.mail-receipts) { display: none; }
+#timeline[data-density=milestones] .density-foldable:not(.density-open,.search-active):not(:has(.msg-telemetry:not([hidden]))) .msg-head { margin-bottom: -10px; }
 #wf-outline {
   width: min(650px, 94vw);
   max-height: 86dvh;

@@ -223,21 +223,23 @@
             <div class="composer-shell" id="composer-shell">
               <!-- Popovers anchored directly above the Composer -->
               <div class="popover hidden" id="mention-popover" role="listbox"></div>
-              <div class="popover hidden" id="command-popover" role="listbox"></div>
+              <div class="popover hidden" id="command-popover">
+                <input id="command-search" type="search" placeholder="搜索能力或指令" aria-label="搜索能力或指令" autocomplete="off" hidden>
+                <div id="command-results" role="group" aria-label="可用操作"></div>
+              </div>
               <div class="popover popover-members hidden" id="members-popover" role="dialog" aria-label="编辑当前讨论室智能体"></div>
               <div class="popover popover-compact hidden" id="perm-popover"></div>
               <div class="popover popover-compact hidden" id="verify-popover"></div>
               <div class="popover popover-compact hidden" id="effort-popover"></div>
               <div class="popover popover-compact hidden" id="health-popover"></div>
-              <div class="popover popover-brief popover-tray hidden" id="brief-popover">
+              <div class="popover popover-brief popover-tray hidden" id="brief-popover" role="dialog" aria-label="视野">
                 <div class="brief-pop-head">
-                  <span>AI 本轮视野 · 讨论背景与上下文</span>
-                  <button type="button" class="mini-link" data-close-popovers>ESC</button>
+                  <strong>视野</strong>
+                  <button type="button" class="mini-link" data-close-popovers aria-label="关闭视野">Esc</button>
                 </div>
-                <div class="tray-section">
-                  <div class="tray-sec-head">
-                    <span class="tray-sec-title">1. 讨论背景 / 硬约束（每轮置顶注入，永不截断）</span>
-                  </div>
+                <details class="tray-section" id="tray-brief">
+                  <summary>讨论背景 <span id="tray-brief-preview"></span></summary>
+                  <label class="tray-meta" for="brief-input">硬约束会置顶加入每轮上下文</label>
                   <textarea
                     id="brief-input"
                     class="brief-textarea"
@@ -248,10 +250,27 @@
                     <button type="button" id="btn-clear-brief" class="mini-link">清空</button>
                     <button type="button" id="btn-save-brief" class="top-btn top-btn-accent">保存约束</button>
                   </div>
+                </details>
+                <div class="tray-section" id="tray-memory-sec">
+                  <div class="tray-sec-head">
+                    <span class="tray-sec-title" id="tray-memory-label">项目记忆</span>
+                    <div class="tray-sec-actions">
+                      <button type="button" id="tray-memory-toggle" class="tray-pill-btn" aria-label="项目记忆"></button>
+                      <button type="button" id="tray-memory-manage" class="mini-link">管理记忆 →</button>
+                    </div>
+                  </div>
                 </div>
-                <div class="tray-section" id="tray-memory-sec"></div>
-                <div class="tray-section" id="tray-window-sec"></div>
-                <div class="tray-section" id="tray-threads-sec"></div>
+                <details class="tray-section" id="tray-context">
+                  <summary><span id="tray-context-label"></span></summary>
+                  <div id="tray-window-sec">
+                    <div class="tray-sec-head">
+                      <span class="tray-sec-title">会话历史窗口</span>
+                      <button type="button" class="tray-pill-btn" id="tray-compact">压缩全室历史</button>
+                    </div>
+                    <div class="tray-meta" id="tray-window-meta"></div>
+                  </div>
+                  <div id="tray-threads-sec"></div>
+                </details>
               </div>
 
               <!-- Pinned Brief Active Strip (only visible when non-empty in Free mode) -->

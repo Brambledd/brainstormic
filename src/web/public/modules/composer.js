@@ -1,3 +1,4 @@
+import { openLineageMap } from './lineage-map.js';
 import { scrollController } from './scroll-controller.js';
 import { matchMentionTrigger } from '../mention-trigger.js';
 import { crossRoomQuote, openMail, mailTargets } from './room-mail.js';
@@ -237,6 +238,8 @@ export function closeAllPopovers(restoreFocus = false) {
   el.effortPopover?.classList.add('hidden');
   el.healthPopover?.classList.add('hidden');
   el.briefPopover.classList.add('hidden');
+  if (restoreFocus && prev === 'catalog') el.btnCmdTrigger.focus({ preventScroll: true });
+  if (restoreFocus && prev === 'brief') el.btnBriefTrigger.focus({ preventScroll: true });
   if (restoreFocus && prev === 'members') {
     el.btnOpenStudio?.focus();
   }
@@ -459,6 +462,7 @@ function renderMentionPopover(query) {
     el.mentionPopover.appendChild(btn);
   });
 
+  el.mentionPopover.scrollTop = 0;
   el.mentionPopover.classList.remove('hidden');
   el.commandPopover.classList.add('hidden');
   el.membersPopover?.classList.add('hidden');
@@ -628,76 +632,129 @@ async function applyMentionChoice(item) {
   updatePrimaryButton();
 }
 
+const commandSearch = document.getElementById('command-search');
+const commandResults = document.getElementById('command-results');
+
 function getCommandCandidates(query) {
-  if (state.activePopover === 'rooms') return roomChoices;
-  const q = (query || '').toLowerCase();
+  const q = query.trim().replace(/^\//, '').toLowerCase();
   if (!q) return COMMAND_ITEMS;
-  return COMMAND_ITEMS.filter(
-    (c) => c.cmd.toLowerCase().includes(q) || c.title.toLowerCase().includes(q) || c.desc.toLowerCase().includes(q),
-  );
+  const exact = COMMAND_ITEMS.find(item => item.cmd === '/' + q);
+  if (exact) return [exact];
+  const matches = COMMAND_ITEMS.filter(item =>
+    item.cmd.includes(q) || item.title.toLowerCase().includes(q) || item.group.includes(q));
+  return matches.length ? matches : COMMAND_ITEMS.filter(item => item.desc.toLowerCase().includes(q));
 }
 
-let roomChoices = [];
-function renderCommandPopover(query = '', rooms = false) {
-  state.activePopover = rooms ? 'rooms' : 'command';
-  const items = getCommandCandidates(query);
-  if (items.length === 0) {
+function renderCommandPopover(query = '', mode = 'command') {
+  const rooms = mode === 'rooms';
+  const searching = mode === 'catalog';
+  const items = rooms
+    ? mailTargets().filter(s => s.label.toLowerCase().includes(query.toLowerCase()))
+        .map(s => ({ to: s.id, cmd: '#', title: s.label, desc: '打开跨室消息，确认后发送' }))
+    : getCommandCandidates(query);
+  if (!items.length && !searching) {
     closeAllPopovers();
     return;
   }
-  state.popoverIndex = Math.max(0, Math.min(state.popoverIndex, items.length - 1));
-
-  el.commandPopover.innerHTML = rooms ? '<div class="pop-head">同工作区讨论室 · 回车起草消息</div>'
-    : '<div class="pop-head">能力与协议 · ↑↓ 选择 · ENTER 激活</div>';
+  if (state.activePopover !== mode) closeAllPopovers();
+  state.activePopover = mode;
+  state.popoverIndex = 0;
+  commandSearch.hidden = !searching;
+  commandResults.replaceChildren();
+  if (!items.length) commandResults.textContent = '没有匹配的能力';
+  let group;
   items.forEach((item, idx) => {
+    const label = rooms ? '同工作区讨论室' : item.group;
+    if (group !== label) {
+      group = label;
+      const heading = document.createElement('div');
+      heading.className = 'pop-head';
+      heading.textContent = group;
+      commandResults.appendChild(heading);
+    }
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = `pop-item ${idx === state.popoverIndex ? 'selected' : ''}`;
+    btn.className = 'pop-item' + (idx === 0 ? ' selected' : '');
     btn.innerHTML = `
       <div class="pop-item-main">
-        <div class="pop-item-title">
-          <span style="color:var(--accent-ink)">${escapeAttr(item.cmd)}</span>
-          <span>${escapeAttr(item.title)}</span>
-        </div>
+        <div class="pop-item-title">${escapeAttr(item.title)}</div>
         <div class="pop-item-sub">${escapeAttr(item.desc)}</div>
       </div>
-      <span class="pop-item-tag">${item.tag}</span>
+      <span class="pop-item-tag">${escapeAttr(item.cmd)}</span>
     `;
-    btn.addEventListener('click', (e) => {
-      e.preventDefault();
-      void applyCommandChoice(item);
-    });
-    el.commandPopover.appendChild(btn);
+    btn.addEventListener('click', () => void applyCommandChoice(item, searching));
+    commandResults.appendChild(btn);
   });
-
   el.commandPopover.classList.remove('hidden');
-  el.mentionPopover.classList.add('hidden');
-  el.permPopover.classList.add('hidden');
-  el.verifyPopover?.classList.add('hidden');
-  el.effortPopover?.classList.add('hidden');
-  el.briefPopover.classList.add('hidden');
+  commandResults.scrollTop = 0;
 }
 
-async function applyCommandChoice(item) {
+// Activate the same button that was displayed, even if room state changed meanwhile.
+function navigateChoices(e, list) {
+  const buttons = list.querySelectorAll('.pop-item');
+  if (!buttons.length) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    buttons[state.popoverIndex]?.classList.remove('selected');
+    const step = e.key === 'ArrowDown' ? 1 : -1;
+    state.popoverIndex = (state.popoverIndex + step + buttons.length) % buttons.length;
+    const selected = buttons[state.popoverIndex];
+    selected.classList.add('selected');
+    selected.scrollIntoView({ block: 'nearest' });
+  } else if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+    const chosen = buttons[state.popoverIndex];
+    const editMembers = list === el.mentionPopover && state.popoverIndex === buttons.length - 1;
+    if (e.key === 'Tab' && (list !== el.mentionPopover || editMembers)) {
+      closeAllPopovers();
+      return;
+    }
+    e.preventDefault();
+    if (editMembers && buttons.length === 1) {
+      closeAllPopovers();
+      toast('未找到匹配的智能体，已保留输入');
+      return;
+    }
+    const bounds = list.getBoundingClientRect();
+    const rect = chosen.getBoundingClientRect();
+    if (rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1) {
+      chosen.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    chosen.click();
+  }
+}
+
+async function compactHistory() {
+  try {
+    await apiFetch('/api/compact', { method: 'POST', body: '{}' });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function applyCommandChoice(item, searching) {
   if (item.to || item.id === 'mail') {
     closeAllPopovers();
     const query = el.msgInput.value;
     openMail({ write: true, to: item.to, onSent() {
-      if (el.msgInput.value !== query) return;
-      el.msgInput.value = item.to ? '' : query.replace(/^\s*\/mail\b\s*/i, '');
+      if (searching || el.msgInput.value !== query) return;
+      el.msgInput.value = '';
       resizeComposerInput();
       updatePrimaryButton();
     } });
     return;
   }
-  if (el.msgInput.value.trimStart().startsWith('/')) {
-    const idx = el.msgInput.value.indexOf('/');
-    const space = el.msgInput.value.indexOf(' ', idx);
-    el.msgInput.value = space === -1 ? '' : el.msgInput.value.slice(space + 1);
+  if (!searching) {
+    el.msgInput.value = '';
+    resizeComposerInput();
+    updatePrimaryButton();
   }
   closeAllPopovers();
 
   switch (item.id) {
+    case 'map':
+      openLineageMap();
+      break;
     case 'workflow':
       updatePrimaryButton();
       hooks.openWorkflow();
@@ -727,12 +784,7 @@ async function applyCommandChoice(item) {
       break;
     }
     case 'compact':
-      try {
-        await apiFetch('/api/compact', { method: 'POST', body: JSON.stringify({}) });
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-      break;
+      return compactHistory();
     case 'verify':
       openVerifyPopover();
       break;
@@ -831,7 +883,9 @@ const briefDrafts = new Map();
 
 function computeContextTrayMetrics() {
   const latest = (state.messages || []).findLast(m => m.role === 'agent' && m.meta?.diagnostics?.promptSummary);
-  const summary = latest?.meta?.diagnostics?.promptSummary || null;
+  const compacted = latest && (latest.seq <= (state.compaction?.upToSeq || 0) ||
+    state.messages.findLast(m => m.phase === 'session:compaction')?.seq > latest.seq);
+  const summary = compacted ? null : latest?.meta?.diagnostics?.promptSummary;
   const sample = summary?.windowSample || null;
   const ratio = sample && sample.windowTokens > 0 ? sample.usedTokens / sample.windowTokens : 0;
   const dropped = summary?.droppedMessages || 0;
@@ -875,158 +929,114 @@ export function renderContextTray() {
   }
 }
 
+const trayBrief = document.getElementById('tray-brief');
+const trayContext = document.getElementById('tray-context');
+const memoryToggle = document.getElementById('tray-memory-toggle');
+const compactButton = document.getElementById('tray-compact');
+
+function renderBriefPreview() {
+  const draft = briefDrafts.get(scopeKey());
+  const text = (draft ?? state.pinnedBrief ?? '').trim().replace(/\s+/g, ' ');
+  const preview = text.length > 46 ? text.slice(0, 46) + '…' : text;
+  document.getElementById('tray-brief-preview').textContent =
+    draft !== undefined ? '未保存 · ' + (preview || '空白') : preview || '未设置';
+}
+
 function renderContextTraySections(metrics = computeContextTrayMetrics()) {
-  const memSec = document.getElementById('tray-memory-sec');
-  const winSec = document.getElementById('tray-window-sec');
+  renderBriefPreview();
+  const pm = state.projectMemory;
+  const enabled = pm?.enabled !== false;
+  const scope = state.executionRootId === 'primary' ? '主目录共享' : '仅当前工作树';
+  document.getElementById('tray-memory-label').textContent = '项目记忆 · ' + scope +
+    (pm?.content?.trim() ? ' · 已加载手写规范' : '');
+  memoryToggle.disabled = state.strictBlind || memoryToggle.hasAttribute('aria-busy');
+  memoryToggle.classList.toggle('is-on', enabled && !state.strictBlind);
+  memoryToggle.setAttribute('aria-pressed', String(enabled && !state.strictBlind));
+  memoryToggle.textContent = state.strictBlind ? '盲发期暂停' : enabled ? '已开启' : '已关闭';
+
+  const label = document.getElementById('tray-context-label');
+  const percent = Math.round(metrics.ratio * 100) + '%';
+  const notices = [];
+  if (metrics.dropped) notices.push(`上轮省略 ${metrics.dropped} 条`);
+  if (metrics.ratio >= 0.78) notices.push(`窗口占用 ${percent}`);
+  if (metrics.hasHeavyThread) notices.push('成员线程偏重');
+  label.textContent = notices.length ? notices.join(' · ') : '上下文详情';
+  label.classList.toggle('is-warn', metrics.needsAttention);
+  compactButton.disabled = state.isBusy || !state.messages.length || state.strictBlind;
+  const parts = [`共 ${state.messages.length} 条消息`];
+  if (metrics.sample?.windowTokens > 0) {
+    parts.push(`占用 ${percent}（${formatTokenCount(metrics.sample.usedTokens)} / ${formatTokenCount(metrics.sample.windowTokens)}）`);
+  }
+  if (state.compaction?.upToSeq) parts.push(`已压缩至 #${state.compaction.upToSeq}`);
+  if (metrics.dropped) parts.push('可用 /recall 按序号补读');
+  document.getElementById('tray-window-meta').textContent = parts.join(' · ');
+
   const thrSec = document.getElementById('tray-threads-sec');
-  if (!memSec || !winSec || !thrSec) return;
-
-  // Section 2: Project Memory & Handwritten Rules
-  const pm = state.projectMemory || { content: '', enabled: true };
-  const memEnabled = pm.enabled !== false;
-  const scopeText = state.executionRootId === 'primary' ? '主目录共享' : '仅当前工作树';
-  const hasRules = Boolean((pm.content || '').trim());
-  memSec.innerHTML = '';
-  const memHead = document.createElement('div');
-  memHead.className = 'tray-sec-head';
-  const memTitle = document.createElement('span');
-  memTitle.className = 'tray-sec-title';
-  memTitle.textContent = '2. 项目记忆与手写规范';
-  const memActions = document.createElement('div');
-  memActions.className = 'tray-sec-actions';
-  const memToggle = document.createElement('button');
-  memToggle.type = 'button';
-  memToggle.className = `tray-pill-btn ${memEnabled ? 'is-on' : ''}`;
-  memToggle.disabled = state.strictBlind;
-  memToggle.textContent = memEnabled ? '已开启' : '已关闭';
-  memToggle.addEventListener('click', async () => {
-    memToggle.disabled = true;
-    try {
-      await apiFetch('/api/memory/toggle', {
-        method: 'POST',
-        body: JSON.stringify({ enabled: !memEnabled }),
-      });
-    } catch (err) {
-      toast(err.message, 'error');
-    } finally {
-      memToggle.disabled = false;
-    }
-  });
-  const memManage = document.createElement('button');
-  memManage.type = 'button';
-  memManage.className = 'mini-link';
-  memManage.textContent = '管理记忆 →';
-  memManage.addEventListener('click', () => {
-    closeAllPopovers();
-    hooks.openInspectorTab('panel-memory');
-  });
-  memActions.append(memToggle, memManage);
-  memHead.append(memTitle, memActions);
-  const memMeta = document.createElement('div');
-  memMeta.className = 'tray-meta';
-  memMeta.textContent = `${scopeText} · ${hasRules ? '已加载手写规范' : '无手写规范'}${state.strictBlind ? ' · 严格盲发期暂停' : ''}`;
-  memSec.append(memHead, memMeta);
-
-  // Section 3: Session Context Window & Compact
-  winSec.innerHTML = '';
-  const winHead = document.createElement('div');
-  winHead.className = 'tray-sec-head';
-  const winTitle = document.createElement('span');
-  winTitle.className = 'tray-sec-title';
-  winTitle.textContent = '3. 会话历史窗口';
-  const btnCompact = document.createElement('button');
-  btnCompact.type = 'button';
-  btnCompact.className = 'tray-pill-btn';
-  btnCompact.textContent = '压缩全室历史';
-  btnCompact.disabled = state.isBusy || !(state.messages || []).length || state.strictBlind;
-  btnCompact.addEventListener('click', async () => {
-    btnCompact.disabled = true;
-    closeAllPopovers();
-    try {
-      await apiFetch('/api/compact', { method: 'POST', body: '{}' });
-    } catch (err) {
-      toast(err.message, 'error');
-    }
-  });
-  winHead.append(winTitle, btnCompact);
-  const winMeta = document.createElement('div');
-  winMeta.className = `tray-meta ${metrics.ratio >= 0.78 || metrics.dropped >= 8 ? 'is-warn' : ''}`;
-  const parts = [];
-  if (metrics.sample && metrics.sample.windowTokens > 0) {
-    parts.push(`窗口占用 ${Math.round(metrics.ratio * 100)}%（${formatTokenCount(metrics.sample.usedTokens)} / ${formatTokenCount(metrics.sample.windowTokens)}）`);
-  }
-  if (metrics.dropped > 0) {
-    parts.push(`上轮省略 ${metrics.dropped} 条`);
-  }
-  if (state.compaction?.upToSeq) {
-    parts.push(`已压缩至 #${state.compaction.upToSeq}`);
-  }
-  winMeta.textContent = parts.length ? parts.join(' · ') : `当前共 ${(state.messages || []).length} 条消息，上下文轻盈`;
-  winSec.append(winHead, winMeta);
-
-  // Section 4: Member Native Threads
-  thrSec.innerHTML = '';
+  thrSec.replaceChildren();
+  if (!metrics.boundThreads.length) return;
   const thrHead = document.createElement('div');
   thrHead.className = 'tray-sec-head';
   const thrTitle = document.createElement('span');
   thrTitle.className = 'tray-sec-title';
-  thrTitle.textContent = '4. 成员原生线程';
+  thrTitle.textContent = '成员原生线程';
   thrHead.append(thrTitle);
   thrSec.append(thrHead);
 
-  if (!metrics.boundThreads.length) {
-    const empty = document.createElement('div');
-    empty.className = 'tray-meta';
-    empty.textContent = '当前成员均为新线程，无需单独重置。';
-    thrSec.append(empty);
-  } else {
-    const list = document.createElement('div');
-    list.className = 'tray-thread-list';
-    for (const item of metrics.boundThreads) {
-      const visual = resolveAgentVisual(item.agent.id);
-      const row = document.createElement('div');
-      row.className = 'tray-thread-row';
-      const left = document.createElement('span');
-      left.className = 'tray-thread-name';
-      const dot = document.createElement('span');
-      dot.className = 'led';
-      dot.style.background = visual.color;
-      const nameSpan = document.createElement('span');
-      nameSpan.textContent = visual.name;
-      const tokSpan = document.createElement('span');
-      tokSpan.className = `tray-thread-tok ${item.heavy ? 'is-warn' : ''}`;
-      tokSpan.textContent = item.tokens > 0 ? `累计 ${formatTokenCount(item.tokens)}` : '已续聊';
-      left.append(dot, nameSpan, tokSpan);
+  const list = document.createElement('div');
+  list.className = 'tray-thread-list';
+  for (const item of metrics.boundThreads) {
+    const visual = resolveAgentVisual(item.agent.id);
+    const row = document.createElement('div');
+    row.className = 'tray-thread-row';
+    const left = document.createElement('span');
+    left.className = 'tray-thread-name';
+    const dot = document.createElement('span');
+    dot.className = 'led';
+    dot.style.background = visual.color;
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = visual.name;
+    const tokSpan = document.createElement('span');
+    tokSpan.className = `tray-thread-tok ${item.heavy ? 'is-warn' : ''}`;
+    tokSpan.textContent = item.tokens > 0 ? `累计 ${formatTokenCount(item.tokens)}` : '已续聊';
+    left.append(dot, nameSpan, tokSpan);
 
-      const resetBtn = document.createElement('button');
-      resetBtn.type = 'button';
-      resetBtn.className = 'mini-link';
-      resetBtn.textContent = '重开线程';
-      resetBtn.disabled = state.activeTurns.has(item.agent.id);
-      resetBtn.addEventListener('click', async () => {
-        resetBtn.disabled = true;
-        try {
-          await resetAgentNativeContext(item.agent.id, visual.name);
-          renderContextTray();
-        } catch (err) {
-          resetBtn.disabled = false;
-          toast(err.message, 'error');
-        }
-      });
-      row.append(left, resetBtn);
-      list.append(row);
-    }
-    thrSec.append(list);
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'mini-link';
+    resetBtn.textContent = '重开线程';
+    resetBtn.disabled = state.activeTurns.has(item.agent.id);
+    resetBtn.addEventListener('click', async () => {
+      resetBtn.disabled = true;
+      try {
+        await resetAgentNativeContext(item.agent.id, visual.name);
+        renderContextTray();
+      } catch (err) {
+        resetBtn.disabled = false;
+        toast(err.message, 'error');
+      }
+    });
+    row.append(left, resetBtn);
+    list.append(row);
   }
+  thrSec.append(list);
 }
 
-export function openBriefPopover() {
+export function openBriefPopover(edit = false) {
   closeAllPopovers();
   state.activePopover = 'brief';
   el.briefInput.value = briefDrafts.get(scopeKey()) ?? state.pinnedBrief ?? '';
-  renderContextTraySections();
+  const metrics = computeContextTrayMetrics();
+  // Reorder only on open. Live updates must not move controls or collapse an editor.
+  const prioritize = metrics.needsAttention && !edit;
+  trayBrief.open = edit;
+  trayContext.open = prioritize;
+  if (prioritize) trayBrief.before(trayContext);
+  else el.briefPopover.append(trayContext);
+  renderContextTraySections(metrics);
   el.briefPopover.classList.remove('hidden');
-  requestAnimationFrame(() => el.briefInput.focus());
+  el.briefPopover.scrollTop = 0;
+  const first = prioritize ? trayContext : trayBrief;
+  (edit ? el.briefInput : first.querySelector('summary')).focus({ preventScroll: true });
 }
 
 export async function appendPinnedBrief(rawText) {
@@ -1566,14 +1576,12 @@ function detectTriggers() {
   const prefix = val.slice(0, caret);
 
   if (state.composerMode === 'free' && /^#[^#\s]*$/.test(val) && caret === val.length) {
-    roomChoices = mailTargets().filter(s => s.label.toLowerCase().includes(val.slice(1).toLowerCase()))
-      .map(s => ({ to: s.id, cmd: '#', title: s.label, desc: '打开跨室消息，确认后发送', tag: '讨论室' }));
-    renderCommandPopover('', true);
+    renderCommandPopover(val.slice(1), 'rooms');
     return;
   }
 
-  const slashMatch = /^\s*\/([a-z0-9_-]*)$/i.exec(prefix);
-  if (slashMatch && state.composerMode === 'free') {
+  const slashMatch = /^\s*\/([\p{L}\p{N}_-]*)$/u.exec(val);
+  if (slashMatch && caret === val.length && state.composerMode === 'free') {
     state.mentionRange = null;
     state.popoverIndex = 0;
     renderCommandPopover(slashMatch[1] || '');
@@ -1632,54 +1640,8 @@ export function bindComposerEvents() {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && e.repeat && !e.shiftKey) { e.preventDefault(); return; }
     if (['mention', 'command', 'rooms'].includes(state.activePopover)) {
-      const items =
-        state.activePopover === 'mention'
-          ? [
-              ...getMentionCandidates(state.mentionRange?.query || ''),
-              {
-                id: '__edit_members__',
-                handle: (state.config?.agents || []).length > 0 ? '✎ 编辑智能体' : '+ 添加智能体',
-                name: '',
-                desc: '',
-                color: '#755e44',
-                enabled: true,
-              },
-            ]
-          : getCommandCandidates((/^\s*\/([a-z0-9_-]*)/i.exec(el.msgInput.value) || [])[1] || '');
-
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        state.popoverIndex = (state.popoverIndex + 1) % Math.max(1, items.length);
-        if (state.activePopover === 'mention') renderMentionPopover(state.mentionRange?.query || '');
-        else renderCommandPopover((/^\s*\/([a-z0-9_-]*)/i.exec(el.msgInput.value) || [])[1] || '', state.activePopover === 'rooms');
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        state.popoverIndex = (state.popoverIndex - 1 + items.length) % Math.max(1, items.length);
-        if (state.activePopover === 'mention') renderMentionPopover(state.mentionRange?.query || '');
-        else renderCommandPopover((/^\s*\/([a-z0-9_-]*)/i.exec(el.msgInput.value) || [])[1] || '', state.activePopover === 'rooms');
-        return;
-      }
-      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
-        const chosen = items[state.popoverIndex];
-        if (e.key === 'Tab' && (state.activePopover !== 'mention' || chosen?.id === '__edit_members__')) {
-          closeAllPopovers();
-          return;
-        }
-        if (items.length === 1 && chosen?.id === '__edit_members__') {
-          e.preventDefault();
-          closeAllPopovers();
-          toast('未找到匹配的智能体，已保留输入');
-          return;
-        }
-        if (chosen) {
-          e.preventDefault();
-          if (state.activePopover === 'mention') void applyMentionChoice(chosen);
-          else void applyCommandChoice(chosen);
-          return;
-        }
-      }
+      navigateChoices(e, state.activePopover === 'mention' ? el.mentionPopover : commandResults);
+      if (e.defaultPrevented || e.key === 'Tab') return;
       if (e.key === 'Escape') {
         e.preventDefault();
         closeAllPopovers();
@@ -1732,11 +1694,18 @@ export function bindComposerEvents() {
 
   el.btnCmdTrigger.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (state.activePopover === 'command') closeAllPopovers();
-    else {
-      state.popoverIndex = 0;
-      renderCommandPopover('');
-    }
+    if (state.activePopover === 'catalog') return closeAllPopovers(true);
+    commandSearch.value = '';
+    renderCommandPopover('', 'catalog');
+    commandSearch.focus({ preventScroll: true });
+  });
+  commandSearch.addEventListener('input', () => renderCommandPopover(commandSearch.value, 'catalog'));
+  commandSearch.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229 || (e.key === 'Enter' && e.repeat)) return;
+    if (e.key !== 'Tab') navigateChoices(e, commandResults);
+  });
+  el.msgInput.addEventListener('focus', () => {
+    if (state.activePopover === 'catalog') closeAllPopovers();
   });
 
   el.btnPermTrigger.addEventListener('click', (e) => {
@@ -1753,10 +1722,41 @@ export function bindComposerEvents() {
 
   el.briefStrip.addEventListener('click', (e) => {
     e.stopPropagation();
-    openBriefPopover();
+    openBriefPopover(true);
   });
 
-  el.briefInput.addEventListener('input', () => briefDrafts.set(scopeKey(), el.briefInput.value));
+  trayBrief.addEventListener('toggle', () => {
+    if (trayBrief.open && state.activePopover === 'brief' &&
+        document.activeElement === trayBrief.querySelector('summary')) el.briefInput.focus();
+  });
+  el.briefInput.addEventListener('input', () => {
+    briefDrafts.set(scopeKey(), el.briefInput.value);
+    renderBriefPreview();
+  });
+
+  memoryToggle.addEventListener('click', async () => {
+    memoryToggle.setAttribute('aria-busy', 'true');
+    memoryToggle.disabled = true;
+    try {
+      await apiFetch('/api/memory/toggle', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: state.projectMemory?.enabled === false }),
+      });
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      memoryToggle.removeAttribute('aria-busy');
+      memoryToggle.disabled = state.strictBlind;
+    }
+  });
+  document.getElementById('tray-memory-manage').addEventListener('click', () => {
+    closeAllPopovers();
+    hooks.openInspectorTab('panel-memory');
+  });
+  compactButton.addEventListener('click', () => {
+    closeAllPopovers();
+    void compactHistory();
+  });
 
   async function saveBrief(clear) {
     const key = scopeKey();

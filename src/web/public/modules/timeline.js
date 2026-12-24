@@ -809,7 +809,7 @@ function appendMessageCard(msg, scroll = true, retained) {
   if (diag?.timing?.firstActivityMs != null) {
     telemParts.push(`首次活动 ${(diag.timing.firstActivityMs / 1000).toFixed(1)}s`);
   } else if (typeof diag?.ttftMs === 'number') telemParts.push(`TTFT ${(diag.ttftMs / 1000).toFixed(2)}s`);
-  if (typeof durationMs === 'number') telemParts.push(`${(durationMs / 1000).toFixed(1)}s`);
+  if (typeof durationMs === 'number') telemParts.push(`耗时 ${(durationMs / 1000).toFixed(1)}s`);
   if (usage?.totalTokens) {
     telemParts.push(
       usage.totalTokens >= 1000 ? `${(usage.totalTokens / 1000).toFixed(1)}k tok` : `${usage.totalTokens} tok`,
@@ -840,7 +840,11 @@ function appendMessageCard(msg, scroll = true, retained) {
     }
     details.push(`本轮省略 ${summary.droppedMessages} 条，截断 ${summary.truncatedMessages} 条`);
   }
-  const telemHtml = telemParts.length > 0 ? `<span class="msg-telemetry" title="${escapeAttr(details.join(' · '))}">${telemParts.join(' · ')}</span>` : '';
+  const telemetry = escapeAttr([...telemParts, ...details].join(' · '));
+  const time = formatTime(msg.timestamp);
+  const timeHtml = telemetry
+    ? `<button type="button" class="msg-time" title="${telemetry}" aria-label="${time}，查看本轮详情" aria-expanded="false">${time}</button>`
+    : `<span class="msg-time">${time}</span>`;
 
   const isLongCard =
     msg.role !== 'user' && (msg.content.length > 480 || msg.content.split('\n').length > 14);
@@ -953,11 +957,12 @@ function appendMessageCard(msg, scroll = true, retained) {
         ${inboxBadgeHtml}
       </div>
       <div class="msg-head-right">
-        ${telemHtml}
-        <span class="msg-time">${formatTime(msg.timestamp)}</span>
+        ${hoverBarHtml}
+        ${timeHtml}
         ${collapseBtnHtml}
       </div>
     </div>
+    ${telemetry ? `<div class="msg-telemetry" hidden>${telemetry}</div>` : ''}
     ${quoteHtml}
     ${branchRefHtml}
     ${processHtml}
@@ -971,8 +976,13 @@ function appendMessageCard(msg, scroll = true, retained) {
         )}</div>
     ${deltaCardHtml}
     ${isLongCard ? '<button type="button" class="msg-expand-footer hidden">展开完整内容 ▾</button>' : ''}
-    ${hoverBarHtml}
   `;
+
+  card.querySelector('button.msg-time')?.addEventListener('click', (event) => {
+    const info = card.querySelector('.msg-telemetry');
+    info.hidden = !info.hidden;
+    event.currentTarget.setAttribute('aria-expanded', String(!info.hidden));
+  });
 
   if (['workflow:call', 'workflow:end', 'workflow:approval'].includes(msg.phase) && msg.meta?.runId) {
     const button = document.createElement('button');

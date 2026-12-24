@@ -183,6 +183,28 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     console.log('PASS 智能体入口、编辑角色仅提交改动、预设取消、面板导航与草稿保留');
 
     const draftInput = page.locator('#msg-input');
+    await draftInput.fill('/');
+    for (const key of ['ArrowUp', ...Array(10).fill('ArrowDown')]) {
+      await draftInput.press(key);
+      assert.ok(await page.locator('#command-results .selected').evaluate(button => {
+        const box = button.getBoundingClientRect();
+        const list = button.parentElement.getBoundingClientRect();
+        return box.top >= list.top - 1 && box.bottom <= list.bottom + 1;
+      }), '键盘选中项应完整可见');
+    }
+    await draftInput.fill('/圆桌');
+    await draftInput.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+    assert.equal(await draftInput.inputValue(), '/圆桌');
+    await draftInput.press('Enter');
+    assert.equal(await page.evaluate(async () => (await import('/modules/state.js')).state.composerMode), 'roundtable');
+    await draftInput.press('Escape');
+    await draftInput.fill('保留普通草稿');
+    await page.click('#btn-cmd-trigger');
+    await page.fill('#command-search', '分叉');
+    await page.press('#command-search', 'Enter');
+    await page.locator('#lineage-map-modal .lineage-node').first().waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(await draftInput.inputValue(), '保留普通草稿');
     await draftInput.fill('/sum');
     await draftInput.press('Tab');
     assert.equal(await draftInput.inputValue(), '/sum');
@@ -192,11 +214,19 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     assert.equal(await draftInput.inputValue(), '@unknown_member_xyz');
     await draftInput.fill('');
     await page.locator('#btn-brief-trigger').click();
+    assert.ok(await page.locator('#brief-input').isHidden());
+    assert.ok(await page.locator('#tray-compact').isHidden());
+    await page.locator('#tray-context summary').click();
+    assert.ok(await page.locator('#tray-compact').isDisabled());
+    await page.locator('#tray-brief summary').click();
     await page.locator('#brief-input').fill('尚未保存的约束');
     await page.keyboard.press('Escape');
     await page.locator('#btn-brief-trigger').click();
+    assert.match(await page.locator('#tray-brief-preview').innerText(), /未保存/);
+    await page.locator('#tray-brief summary').click();
     assert.equal(await page.locator('#brief-input').inputValue(), '尚未保存的约束');
     await page.keyboard.press('Escape');
+    console.log('PASS 方向键可见性、中文能力检索、地图入口和视野草稿');
 
     async function idle() {
       const deadline = Date.now() + 10000;
@@ -241,6 +271,15 @@ await withFixture('room', async ({ dir, shotsDir, gates, release, waitForSignal 
     );
     assert.ok(await page.locator('#context-ribbon').isHidden(), '普通接力不应自动推荐投票或导出');
     const firstCard = page.locator('.msg-card.role-agent').first();
+    const shortCard = page.locator('.msg-card.role-agent').last();
+    const shortHeight = await shortCard.evaluate(node => node.offsetHeight);
+    await shortCard.hover();
+    assert.equal(await shortCard.evaluate(node => node.offsetHeight), shortHeight);
+    await shortCard.locator('button.msg-time').click();
+    await shortCard.locator('.msg-telemetry').waitFor();
+    await shortCard.locator('button.msg-time').click();
+    assert.ok(await shortCard.locator('.msg-telemetry').isHidden());
+    assert.ok(await shortCard.locator('.msg-head .msg-hover-bar').isVisible());
     assert.doesNotMatch(await firstCard.locator('.msg-head').innerText(), /🦊/);
     await firstCard.hover();
     assert.deepEqual(await firstCard.locator('.msg-hover-bar button').allTextContents(), ['复制', '⑂ 分叉']);
