@@ -6,7 +6,7 @@
 
 ### 方式一 · 桌面版（Windows x64）
 
-打开 [最新版本](https://github.com/Brambledd/brainstormic/releases/latest)，在 **Assets** 中任选一种下载。桌面版已内置 Node.js。
+打开 [最新版本](https://github.com/Brambledd/brainstormic/releases/latest)，在 **Assets** 中任选一种下载。桌面版已内置 Node.js 与内嵌 Tailscale 跨网组件。
 
 - **安装版** 下载并运行 `Brainstormic-Setup-<版本>-x64.exe`，从开始菜单打开。
 - **免安装版** 下载 `Brainstormic-<版本>-win-x64.zip`，完整解压后双击 `Brainstormic.exe`。
@@ -23,7 +23,9 @@ node start.mjs
 
 浏览器会自动打开 [本地讨论室](http://127.0.0.1:3737)。使用期间保持终端开启，按 `Ctrl+C` 停止服务。下次启动时，在项目目录运行 `node start.mjs` 即可，Windows 也可以双击 `start.cmd`。
 
-**用 Android 手机连接电脑（预览）**　安装 [Android 客户端](android/README.md)，在新版桌面预览版或本机 Web 版打开讨论室，点击「工作区 → 连接手机 → 生成二维码」，用应用扫码即可。跨网使用时，两端先接入同一 Tailscale 网络。
+### 搭配 Android 手机跨网使用
+
+从 [最新版本](https://github.com/Brambledd/brainstormic/releases/latest) 下载 `Brainstormic-Android-<版本>.apk` 安装（详见 [Android 说明](android/README.md)）。在电脑端点击「工作区 → 连接手机 → 生成二维码」，手机扫码即可接入；开启内嵌跨网后，电脑与手机**无需另装 Tailscale App** 也能在 4G/5G 下安全直连。
 
 ## 基础用法
 
@@ -60,3 +62,17 @@ node start.mjs
 这次最多跑 3 轮。第一轮，评审追问「服务器已保存，但客户端没收到回执，重试会怎样？」第二轮，方案补上了「重试沿用同一请求编号」，评审判定达标，工作流提前结束。点「查看运行图」可以逐轮对比回答。
 
 ![第 2 轮评审确认重试不会重复创建笔记，工作流达标后标出最佳回答](docs/images/rsi-review.png)
+
+### 用分叉地图并行探索方案并跨分支汇总
+
+面对多个备选方案时，可以在任意一条回答处点击 **分叉**，把主线拆成多层互不干扰的分支独立推演。点击顶栏 **分叉地图**，即可在全画布谱系树中查看所有分支的血缘关系与跨分支参考连线。
+
+点击任意其他分支节点，系统会自动计算两者的**共同分叉点**，只把该分支分叉后的增量内容带入当前会话，避免重复塞入冗长前文。图中我们从「离线保存方案」并行拆出客户端、服务端和交互三条主线，并继续细分出 10 个分支、4 条跨分支参考；在「终版 · 端云联合验收清单」里选中「B2 · 弱网压测与重复率基准」后，系统自动定位共同分叉点 `#002`，仅附带 `#003~#006` 增量压测结论交给林墨合入验收标准。
+
+![会话分叉地图展示 4 层共 10 个分支、4 条跨分支参考虚线与基于共同分叉点的增量发送栏](docs/images/lineage-map.png)
+
+### 在 Android 手机上随时续聊与查看公式
+
+外出时用 Android 客户端扫码连接电脑，即可在局域网或 4G/5G（内嵌 Tailscale）下独立切换、新建讨论室，并通过底部的快捷 `@成员` 标签发送消息或停止任务，不影响电脑端当前打开的会话。讨论室与手机端均内置离线 KaTeX，完整渲染 Markdown、表格、代码块和行内 / 独立数学公式。
+
+![Android 客户端渲染 Markdown、KaTeX 公式、表格、代码块，并支持独立切换与新建讨论室](docs/images/mobile-companion.png)
